@@ -74,13 +74,28 @@ Do not commit real passwords. The app does not ship credentials.
 
 After connecting, Items lists tables and views. Click a relation to open a paged grid (50/100/200/500 rows). Drag a column edge to resize it. Select a row to fill the inspector. **New query** opens an editor tab bound to the selected live connection. Statements land in the console and in History.
 
+### Import
+
+**Import data** opens a full-screen wizard. The source sits on the left and the target on the right.
+
+Working sources:
+
+- **CSV files.** Paste one path per line. Delimiter can auto-detect comma, semicolon, tab, or pipe, or you can pick one. **Has header row** uses the first row as column names.
+- **Database.** Pick a saved connection (or the current one), connect it, then copy tables or preview a query result.
+
+JSON / NDJSON, Excel, XML, Query, and Archive appear in the source menu and stay marked “coming soon”.
+
+The target is the current connection or another saved one. Postgres, MySQL/MariaDB, and SQLite are all accepted. Each mapping row chooses **Create table** or **Append rows**, plus the destination table name.
+
+**Generate script** writes `CREATE TABLE` and `INSERT` statements and does not run them. **Run** executes that script on the connected target, one statement at a time, and stops on the first error. Previews and scripts carry at most 2,000 rows per source.
+
 ## Tests
 
 ```bash
 cargo test
 ```
 
-Unit tests cover URL parsing, identifier quoting, and the connection file round-trip (including the password redaction in `Debug`). Integration tests open a temporary SQLite file through the driver and through the background engine: create tables, list them, page rows, run SQL, and reject a table name that tries to break out of a quoted identifier.
+Unit tests cover URL parsing, identifier quoting, CSV import planning, and the connection file round-trip (including the password redaction in `Debug`). Integration tests open a temporary SQLite file through the driver and through the background engine: create tables, list them, page rows, run SQL, reject a table name that tries to break out of a quoted identifier, and import a CSV into a new table.
 
 PostgreSQL and MySQL are implemented and wired through the same trait and the same connection form. They are not started in the test suite, because that needs a server.
 
@@ -91,7 +106,8 @@ Out of scope for v1, and not implemented:
 - Redis, MongoDB, and other non-SQL engines
 - SSH tunnels and jump hosts
 - ER diagrams
-- Inline cell editing, multi-row commit, import, and export
+- Inline cell editing, multi-row commit, and export
+- JSON, Excel, XML, and archive import (CSV and database copy are implemented)
 - Autocomplete and a full SQL language service (highlighting is lexical)
 - Virtualized grids (results are paged instead; history is kept for the session)
 - Cancelling a running query

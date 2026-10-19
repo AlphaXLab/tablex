@@ -66,6 +66,7 @@ impl TableXApp {
         let mut backup = false;
         let mut restore = false;
         let mut demo = false;
+        let mut import = false;
         if widgets::wide_button(ui, Icon::Backup, "Backup database…").clicked() {
             backup = true;
         }
@@ -76,6 +77,10 @@ impl TableXApp {
         ui.add_space(theme::SPACE_3);
         if widgets::wide_button(ui, Icon::Plus, "Create connection…").clicked() {
             create = true;
+        }
+        ui.add_space(theme::SPACE_3);
+        if widgets::wide_button(ui, Icon::Import, "Import data…").clicked() {
+            import = true;
         }
         ui.add_space(theme::SPACE_3);
         if widgets::wide_button(ui, Icon::Table, "Open demo database").clicked() {
@@ -129,13 +134,20 @@ impl TableXApp {
         if demo {
             self.open_demo();
         }
+        if import {
+            self.open_import();
+        }
     }
 
     fn welcome_list(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
         let mut create = false;
+        let mut import = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            if widgets::icon_button(ui, Icon::Import, "Import", false, 32.0).clicked() {
+                import = true;
+            }
             if widgets::icon_button(ui, Icon::Plus, "New connection", false, 32.0).clicked() {
                 create = true;
             }
@@ -232,6 +244,9 @@ impl TableXApp {
 
         if create {
             self.begin_new_connection();
+        }
+        if import {
+            self.open_import();
         }
         if let Some(group) = toggle_group {
             if !self.collapsed_groups.remove(&group) {

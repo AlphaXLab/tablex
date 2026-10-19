@@ -28,6 +28,7 @@ pub enum Icon {
     Home,
     History,
     Query,
+    Import,
 }
 
 pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -184,6 +185,14 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             line(painter, rect, 0.36, 0.38, 0.64, 0.38, stroke);
             line(painter, rect, 0.36, 0.52, 0.64, 0.52, stroke);
             line(painter, rect, 0.36, 0.66, 0.54, 0.66, stroke);
+        }
+        Icon::Import => {
+            line(painter, rect, 0.22, 0.58, 0.22, 0.82, stroke);
+            line(painter, rect, 0.22, 0.82, 0.78, 0.82, stroke);
+            line(painter, rect, 0.78, 0.82, 0.78, 0.58, stroke);
+            line(painter, rect, 0.5, 0.14, 0.5, 0.62, stroke);
+            line(painter, rect, 0.34, 0.46, 0.5, 0.64, stroke);
+            line(painter, rect, 0.66, 0.46, 0.5, 0.64, stroke);
         }
     }
 }

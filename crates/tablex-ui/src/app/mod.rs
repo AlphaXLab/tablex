@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::theme;
 
 mod form;
+mod import;
 mod welcome;
 mod workspace;
 
@@ -54,12 +55,14 @@ pub struct TableXApp {
     highlight_sql: bool,
     editor_ratio: f32,
     selected_rows: HashMap<u64, usize>,
+    import: import::ImportState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Welcome,
     Workspace,
+    Import,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,6 +240,7 @@ impl TableXApp {
             highlight_sql: true,
             editor_ratio: 0.42,
             selected_rows: HashMap::new(),
+            import: import::ImportState::default(),
         }
     }
 
@@ -246,6 +250,7 @@ impl TableXApp {
 
     fn busy(&self) -> bool {
         self.demo_pending.is_some()
+            || self.import.is_busy()
             || self.tabs.iter().any(|tab| tab.loading)
             || self.live.values().any(|live| {
                 matches!(live.state, LiveState::Connecting)
@@ -332,8 +337,11 @@ impl TableXApp {
                         },
                     );
                     self.status = format!("Connected in {elapsed_ms} ms");
-                    self.screen = Screen::Workspace;
                     let open_demo = self.demo_pending == Some(connection_id);
+                    self.import.note_connected(elapsed_ms);
+                    if open_demo || self.screen != Screen::Import {
+                        self.screen = Screen::Workspace;
+                    }
                     if open_demo {
                         self.demo_pending = None;
                         self.sidebar_tab = SidebarTab::Items;
@@ -355,6 +363,7 @@ impl TableXApp {
                     if self.demo_pending == Some(connection_id) {
                         self.demo_pending = None;
                     }
+                    self.import.note_connect_failed(&message);
                     self.status = message;
                 }
                 EngineEvent::Disconnected { connection_id } => {
@@ -378,6 +387,24 @@ impl TableXApp {
                             })
                             .collect();
                     }
+                    if self.import.take_awaiting_schemas()
+                        && self.import_source_id() == Some(connection_id)
+                    {
+                        let names = self
+                            .live
+                            .get(&connection_id)
+                            .map(|live| {
+                                live.schemas
+                                    .iter()
+                                    .map(|schema| schema.name.clone())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        for schema in names {
+                            self.load_schema(connection_id, &schema);
+                        }
+                        self.import.mark_loading_tables();
+                    }
                     self.status = "Schemas refreshed".into();
                 }
                 EngineEvent::Relations {
@@ -390,9 +417,10 @@ impl TableXApp {
                         {
                             node.loading = false;
                             node.error = None;
-                            node.relations = Some(relations);
+                            node.relations = Some(relations.clone());
                         }
                     }
+                    self.import_note_relations(connection_id, &schema, &relations);
                 }
                 EngineEvent::Failed {
                     connection_id,
@@ -436,6 +464,22 @@ impl TableXApp {
                     }
                     self.push_log(format!("-- {message}"), true);
                     self.status = message;
+                }
+                EngineEvent::ImportReady { request_id, sheets } => {
+                    self.import_on_ready(request_id, sheets);
+                }
+                EngineEvent::ImportFinished {
+                    request_id,
+                    statements,
+                    elapsed_ms,
+                } => {
+                    self.import_on_finished(request_id, statements, elapsed_ms);
+                }
+                EngineEvent::ImportFailed {
+                    request_id,
+                    message,
+                } => {
+                    self.import_on_failed(request_id, message);
                 }
             }
         }
@@ -917,11 +961,14 @@ impl eframe::App for TableXApp {
         if self.busy() {
             self.request_tick();
         }
-        self.handle_shortcut();
+        if self.screen == Screen::Workspace {
+            self.handle_shortcut();
+        }
         self.sync_selection();
         match self.screen {
             Screen::Welcome => self.show_welcome(ui),
             Screen::Workspace => self.show_workspace(ui),
+            Screen::Import => self.show_import(ui),
         }
         self.overlays();
     }

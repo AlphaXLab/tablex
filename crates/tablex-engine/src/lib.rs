@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use tablex_core::{ConnectionConfig, DatabaseSession, RelationInfo, SchemaInfo, StatementOutcome};
+use tablex_core::{
+    qualified_name, sheet_from_cells, ConnectionConfig, DatabaseSession, ParsedSheet, RelationInfo,
+    SchemaInfo, StatementOutcome, IMPORT_ROW_CAP,
+};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
@@ -52,6 +55,19 @@ pub enum EngineEvent {
         request_id: u64,
         message: String,
     },
+    ImportReady {
+        request_id: u64,
+        sheets: Vec<ParsedSheet>,
+    },
+    ImportFinished {
+        request_id: u64,
+        statements: usize,
+        elapsed_ms: u128,
+    },
+    ImportFailed {
+        request_id: u64,
+        message: String,
+    },
 }
 
 enum Job {
@@ -82,6 +98,28 @@ enum Job {
         connection_id: Uuid,
         sql: String,
         max_rows: u64,
+    },
+    PreviewCsv {
+        request_id: u64,
+        paths: Vec<String>,
+        delimiter: Option<u8>,
+        has_header: bool,
+    },
+    PreviewQuery {
+        request_id: u64,
+        connection_id: Uuid,
+        sql: String,
+        label: String,
+    },
+    PreviewTables {
+        request_id: u64,
+        connection_id: Uuid,
+        tables: Vec<(String, String)>,
+    },
+    RunScript {
+        request_id: u64,
+        connection_id: Uuid,
+        statements: Vec<String>,
     },
 }
 
@@ -167,6 +205,57 @@ impl EngineHandle {
             connection_id,
             sql: sql.into(),
             max_rows,
+        });
+    }
+
+    pub fn preview_csv(
+        &self,
+        request_id: u64,
+        paths: Vec<String>,
+        delimiter: Option<u8>,
+        has_header: bool,
+    ) {
+        self.send(Job::PreviewCsv {
+            request_id,
+            paths,
+            delimiter,
+            has_header,
+        });
+    }
+
+    pub fn preview_query(
+        &self,
+        request_id: u64,
+        connection_id: Uuid,
+        sql: impl Into<String>,
+        label: impl Into<String>,
+    ) {
+        self.send(Job::PreviewQuery {
+            request_id,
+            connection_id,
+            sql: sql.into(),
+            label: label.into(),
+        });
+    }
+
+    pub fn preview_tables(
+        &self,
+        request_id: u64,
+        connection_id: Uuid,
+        tables: Vec<(String, String)>,
+    ) {
+        self.send(Job::PreviewTables {
+            request_id,
+            connection_id,
+            tables,
+        });
+    }
+
+    pub fn run_script(&self, request_id: u64, connection_id: Uuid, statements: Vec<String>) {
+        self.send(Job::RunScript {
+            request_id,
+            connection_id,
+            statements,
         });
     }
 
@@ -346,7 +435,155 @@ async fn dispatch(
                 Err(message) => push_query_error(&events, request_id, message),
             }
         }
+        Job::PreviewCsv {
+            request_id,
+            paths,
+            delimiter,
+            has_header,
+        } => {
+            if paths.is_empty() {
+                push_import_error(&events, request_id, "Add at least one CSV path".into());
+                return;
+            }
+            let mut sheets = Vec::new();
+            for path in paths {
+                match tablex_core::read_delimited_file(
+                    std::path::Path::new(&path),
+                    delimiter,
+                    has_header,
+                ) {
+                    Ok(sheet) => sheets.push(sheet),
+                    Err(err) => {
+                        push_import_error(&events, request_id, format!("{path}: {err}"));
+                        return;
+                    }
+                }
+            }
+            push(&events, EngineEvent::ImportReady { request_id, sheets });
+        }
+        Job::PreviewQuery {
+            request_id,
+            connection_id,
+            sql,
+            label,
+        } => match lookup(&sessions, connection_id).await {
+            Ok(session) => match session.execute(&sql, IMPORT_ROW_CAP as u64).await {
+                Ok(outcome) => match outcome.result {
+                    Some(set) => {
+                        let sheet = sheet_from_result(&label, set);
+                        push(
+                            &events,
+                            EngineEvent::ImportReady {
+                                request_id,
+                                sheets: vec![sheet],
+                            },
+                        );
+                    }
+                    None => push_import_error(
+                        &events,
+                        request_id,
+                        "That statement did not return rows".into(),
+                    ),
+                },
+                Err(err) => push_import_error(&events, request_id, err.to_string()),
+            },
+            Err(message) => push_import_error(&events, request_id, message),
+        },
+        Job::PreviewTables {
+            request_id,
+            connection_id,
+            tables,
+        } => {
+            if tables.is_empty() {
+                push_import_error(&events, request_id, "Select at least one table".into());
+                return;
+            }
+            match lookup(&sessions, connection_id).await {
+                Ok(session) => {
+                    let mut sheets = Vec::new();
+                    for (schema, table) in tables {
+                        let sql = match qualified_name(session.engine(), &schema, &table) {
+                            Ok(name) => format!("SELECT * FROM {name} LIMIT {IMPORT_ROW_CAP}"),
+                            Err(err) => {
+                                push_import_error(&events, request_id, err.to_string());
+                                return;
+                            }
+                        };
+                        match session.execute(&sql, IMPORT_ROW_CAP as u64).await {
+                            Ok(outcome) => {
+                                let Some(set) = outcome.result else {
+                                    push_import_error(
+                                        &events,
+                                        request_id,
+                                        format!("{table} did not return rows"),
+                                    );
+                                    return;
+                                };
+                                sheets.push(sheet_from_result(&table, set));
+                            }
+                            Err(err) => {
+                                push_import_error(&events, request_id, err.to_string());
+                                return;
+                            }
+                        }
+                    }
+                    push(&events, EngineEvent::ImportReady { request_id, sheets });
+                }
+                Err(message) => push_import_error(&events, request_id, message),
+            }
+        }
+        Job::RunScript {
+            request_id,
+            connection_id,
+            statements,
+        } => {
+            let started = Instant::now();
+            if statements.is_empty() {
+                push_import_error(&events, request_id, "The script is empty".into());
+                return;
+            }
+            match lookup(&sessions, connection_id).await {
+                Ok(session) => {
+                    for (index, statement) in statements.iter().enumerate() {
+                        if let Err(err) = session.execute(statement, 1).await {
+                            push_import_error(
+                                &events,
+                                request_id,
+                                format!("Statement {} failed: {err}", index + 1),
+                            );
+                            return;
+                        }
+                    }
+                    push(
+                        &events,
+                        EngineEvent::ImportFinished {
+                            request_id,
+                            statements: statements.len(),
+                            elapsed_ms: started.elapsed().as_millis(),
+                        },
+                    );
+                }
+                Err(message) => push_import_error(&events, request_id, message),
+            }
+        }
     }
+}
+
+fn sheet_from_result(label: &str, set: tablex_core::ResultSet) -> ParsedSheet {
+    let columns = set.columns.into_iter().map(|column| column.name).collect();
+    let rows = set
+        .rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|cell| match cell {
+                    tablex_core::CellValue::Null => None,
+                    tablex_core::CellValue::Text(text) => Some(text),
+                })
+                .collect()
+        })
+        .collect();
+    sheet_from_cells(label, columns, rows, set.truncated)
 }
 
 async fn lookup(
@@ -389,6 +626,16 @@ fn push_query_error(events: &Mutex<Vec<EngineEvent>>, request_id: u64, message: 
     push(
         events,
         EngineEvent::QueryFailed {
+            request_id,
+            message,
+        },
+    );
+}
+
+fn push_import_error(events: &Mutex<Vec<EngineEvent>>, request_id: u64, message: String) {
+    push(
+        events,
+        EngineEvent::ImportFailed {
             request_id,
             message,
         },
@@ -504,5 +751,65 @@ mod tests {
             unreachable!();
         };
         assert!(message.contains("not connected"));
+    }
+
+    #[test]
+    fn csv_import_lands_in_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("cities.csv");
+        std::fs::write(&csv_path, "name,city\nAda,London\nGrace,New York\n").unwrap();
+        let mut config =
+            ConnectionConfig::sqlite("import", dir.path().join("dest.db").display().to_string());
+        config.create_if_missing = true;
+        let id = config.id;
+        let engine = EngineHandle::spawn();
+        engine.connect(config);
+        let _ = wait_until(
+            &engine,
+            Duration::from_secs(20),
+            |event| matches!(event, EngineEvent::Connected { connection_id, .. } if *connection_id == id),
+        );
+
+        engine.preview_csv(1, vec![csv_path.display().to_string()], None, true);
+        let ready = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::ImportReady { request_id, .. } if *request_id == 1),
+        );
+        let EngineEvent::ImportReady { sheets, .. } = ready else {
+            unreachable!();
+        };
+        assert_eq!(
+            sheets[0].columns,
+            vec!["name".to_string(), "city".to_string()]
+        );
+        let mapping = tablex_core::TableMapping {
+            source_label: sheets[0].source_label.clone(),
+            action: tablex_core::ImportAction::Create,
+            target_table: "cities".into(),
+            columns: sheets[0].columns.clone(),
+            rows: sheets[0].rows.clone(),
+        };
+        let script =
+            tablex_core::script_for(tablex_core::EngineKind::Sqlite, "main", &[mapping]).unwrap();
+        engine.run_script(2, id, script.statements);
+        let _ = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::ImportFinished { request_id, .. } if *request_id == 2),
+        );
+        engine.execute(3, id, "SELECT city FROM cities WHERE name = 'Grace'", 10);
+        let finished = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::QueryFinished { request_id, .. } if *request_id == 3),
+        );
+        let EngineEvent::QueryFinished { outcome, .. } = finished else {
+            unreachable!();
+        };
+        assert_eq!(
+            outcome.result.unwrap().rows[0][0],
+            CellValue::Text("New York".into())
+        );
     }
 }

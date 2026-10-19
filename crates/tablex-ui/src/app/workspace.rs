@@ -84,6 +84,7 @@ impl TableXApp {
         let mut refresh = false;
         let mut run = false;
         let mut disconnect = false;
+        let mut open_import = false;
         let mut toggle_theme = false;
         let mut sidebar = self.show_sidebar;
         let mut console = self.show_console;
@@ -106,6 +107,9 @@ impl TableXApp {
             }
             if widgets::icon_button(ui, Icon::Plug, "Disconnect", false, 28.0).clicked() {
                 disconnect = true;
+            }
+            if widgets::icon_button(ui, Icon::Import, "Import", false, 28.0).clicked() {
+                open_import = true;
             }
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -188,6 +192,9 @@ impl TableXApp {
             if let Some(id) = self.focus_id() {
                 self.disconnect_id(id);
             }
+        }
+        if open_import {
+            self.open_import();
         }
         if toggle_theme {
             self.set_theme(theme_now.toggled());
