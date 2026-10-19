@@ -926,6 +926,12 @@ impl TableXApp {
     }
 
     fn import_run(&mut self) {
+        if self.read_only {
+            let message = "Read-only is on. Import was not run.".to_string();
+            self.import.error = Some(message.clone());
+            self.push_toast(message);
+            return;
+        }
         if self.import.script.trim().is_empty() && !self.import_generate() {
             return;
         }

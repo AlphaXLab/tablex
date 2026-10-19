@@ -29,6 +29,12 @@ pub enum Icon {
     Query,
     Import,
     Sliders,
+    CircleX,
+    Eye,
+    ListArrow,
+    Lock,
+    Unlock,
+    Database,
 }
 
 pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -201,6 +207,89 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_filled(at(rect, 0.36, 0.50), rect.width() * 0.09, color);
             painter.circle_filled(at(rect, 0.72, 0.72), rect.width() * 0.09, color);
         }
+        Icon::CircleX => {
+            painter.circle_stroke(at(rect, 0.5, 0.5), rect.width() * 0.34, stroke);
+            line(painter, rect, 0.38, 0.38, 0.62, 0.62, stroke);
+            line(painter, rect, 0.62, 0.38, 0.38, 0.62, stroke);
+        }
+        Icon::Eye => {
+            curve(
+                painter,
+                rect,
+                (0.08, 0.50),
+                (0.50, 0.14),
+                (0.92, 0.50),
+                stroke,
+            );
+            curve(
+                painter,
+                rect,
+                (0.08, 0.50),
+                (0.50, 0.86),
+                (0.92, 0.50),
+                stroke,
+            );
+            painter.circle_stroke(at(rect, 0.5, 0.5), rect.width() * 0.14, stroke);
+            painter.circle_filled(at(rect, 0.5, 0.5), rect.width() * 0.07, color);
+        }
+        Icon::ListArrow => {
+            line(painter, rect, 0.12, 0.28, 0.48, 0.28, stroke);
+            line(painter, rect, 0.12, 0.50, 0.42, 0.50, stroke);
+            line(painter, rect, 0.12, 0.72, 0.48, 0.72, stroke);
+            line(painter, rect, 0.56, 0.50, 0.88, 0.50, stroke);
+            line(painter, rect, 0.72, 0.34, 0.90, 0.50, stroke);
+            line(painter, rect, 0.90, 0.50, 0.72, 0.66, stroke);
+        }
+        Icon::Lock => {
+            painter.rect_stroke(
+                Rect::from_min_max(at(rect, 0.26, 0.46), at(rect, 0.74, 0.84)),
+                1.5,
+                stroke,
+                StrokeKind::Inside,
+            );
+            line(painter, rect, 0.36, 0.48, 0.36, 0.34, stroke);
+            line(painter, rect, 0.36, 0.34, 0.64, 0.34, stroke);
+            line(painter, rect, 0.64, 0.34, 0.64, 0.48, stroke);
+            painter.circle_filled(at(rect, 0.5, 0.62), rect.width() * 0.06, color);
+        }
+        Icon::Unlock => {
+            painter.rect_stroke(
+                Rect::from_min_max(at(rect, 0.26, 0.46), at(rect, 0.74, 0.84)),
+                1.5,
+                stroke,
+                StrokeKind::Inside,
+            );
+            line(painter, rect, 0.36, 0.48, 0.36, 0.30, stroke);
+            line(painter, rect, 0.36, 0.30, 0.72, 0.30, stroke);
+            line(painter, rect, 0.72, 0.30, 0.72, 0.42, stroke);
+        }
+        Icon::Database => {
+            let rx = rect.width() * 0.30;
+            let ry = rect.height() * 0.11;
+            painter.add(egui::epaint::EllipseShape::stroke(
+                at(rect, 0.50, 0.26),
+                egui::vec2(rx, ry),
+                stroke,
+            ));
+            line(painter, rect, 0.20, 0.26, 0.20, 0.74, stroke);
+            line(painter, rect, 0.80, 0.26, 0.80, 0.74, stroke);
+            curve(
+                painter,
+                rect,
+                (0.20, 0.50),
+                (0.50, 0.70),
+                (0.80, 0.50),
+                stroke,
+            );
+            curve(
+                painter,
+                rect,
+                (0.20, 0.74),
+                (0.50, 0.94),
+                (0.80, 0.74),
+                stroke,
+            );
+        }
     }
 }
 
@@ -228,4 +317,24 @@ fn at(rect: Rect, x: f32, y: f32) -> Pos2 {
 
 fn line(painter: &egui::Painter, rect: Rect, x0: f32, y0: f32, x1: f32, y1: f32, stroke: Stroke) {
     painter.line_segment([at(rect, x0, y0), at(rect, x1, y1)], stroke);
+}
+
+fn curve(
+    painter: &egui::Painter,
+    rect: Rect,
+    start: (f32, f32),
+    control: (f32, f32),
+    end: (f32, f32),
+    stroke: Stroke,
+) {
+    painter.add(egui::epaint::QuadraticBezierShape::from_points_stroke(
+        [
+            at(rect, start.0, start.1),
+            at(rect, control.0, control.1),
+            at(rect, end.0, end.1),
+        ],
+        false,
+        Color32::TRANSPARENT,
+        stroke,
+    ));
 }

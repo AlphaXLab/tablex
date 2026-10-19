@@ -69,69 +69,137 @@ impl TableXApp {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
-        let full = ui.available_rect_before_wrap();
         let theme_now = self.store.theme();
-        let mut home = false;
-        let mut new_query = false;
+        let mut open_connections = false;
         let mut refresh = false;
-        let mut run = false;
         let mut disconnect = false;
         let mut open_import = false;
         let mut toggle_theme = false;
+        let mut toggle_read_only = false;
+        let mut quick_look = false;
         let mut sidebar = self.show_sidebar;
         let mut inspector = self.show_inspector;
+        let read_only = self.read_only;
+        let schemas: Vec<String> = self
+            .focus_id()
+            .and_then(|id| self.live.get(&id))
+            .map(|live| {
+                live.schemas
+                    .iter()
+                    .map(|schema| schema.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut schema_pick: Option<Option<String>> = None;
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if widgets::icon_button(ui, Icon::Home, "Connections", false, 28.0).clicked() {
-                home = true;
-            }
-            if widgets::icon_button(ui, Icon::Query, "New query", false, 28.0).clicked() {
-                new_query = true;
-            }
-            if widgets::icon_button(ui, Icon::Play, "Run  ·  Ctrl/Cmd+Enter", false, 28.0).clicked()
-            {
-                run = true;
-            }
-            if widgets::icon_button(ui, Icon::Refresh, "Refresh schemas", false, 28.0).clicked() {
-                refresh = true;
-            }
-            if widgets::icon_button(ui, Icon::Plug, "Disconnect", false, 28.0).clicked() {
-                disconnect = true;
-            }
-            if widgets::icon_button(ui, Icon::Import, "Import", false, 28.0).clicked() {
-                open_import = true;
-            }
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if widgets::icon_button(ui, Icon::SidebarRight, "Toggle inspector", inspector, 28.0)
-                    .clicked()
+        let row = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if widgets::icon_button(ui, Icon::Plug, "Open a connection", false, 30.0).clicked()
                 {
-                    inspector = !inspector;
+                    open_connections = true;
                 }
-                if widgets::icon_button(ui, Icon::SidebarLeft, "Toggle sidebar", sidebar, 28.0)
+                if widgets::icon_button(ui, Icon::CircleX, "Disconnect", false, 30.0).clicked() {
+                    disconnect = true;
+                }
+                if widgets::icon_button(ui, Icon::Eye, "Quick Look", false, 30.0).clicked() {
+                    quick_look = true;
+                }
+                if widgets::icon_button(ui, Icon::ListArrow, "Import data", false, 30.0).clicked() {
+                    open_import = true;
+                }
+                let lock_icon = if read_only { Icon::Lock } else { Icon::Unlock };
+                if widgets::icon_button(ui, lock_icon, "Read-only", read_only, 30.0).clicked() {
+                    toggle_read_only = true;
+                }
+                let db_button = widgets::icon_button(
+                    ui,
+                    Icon::Database,
+                    "Schemas",
+                    self.schema_focus.is_some(),
+                    30.0,
+                );
+                egui::Popup::menu(&db_button).show(|ui| {
+                    ui.set_min_width(180.0);
+                    if ui
+                        .selectable_label(self.schema_focus.is_none(), "All schemas")
+                        .clicked()
+                    {
+                        schema_pick = Some(None);
+                    }
+                    if schemas.is_empty() {
+                        ui.label(widgets::faint("Connect to list schemas.", pal));
+                    }
+                    for name in &schemas {
+                        let on = self.schema_focus.as_deref() == Some(name.as_str());
+                        if ui.selectable_label(on, name).clicked() {
+                            schema_pick = Some(Some(name.clone()));
+                        }
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if widgets::icon_button(
+                        ui,
+                        Icon::SidebarRight,
+                        "Toggle inspector",
+                        inspector,
+                        30.0,
+                    )
                     .clicked()
-                {
-                    sidebar = !sidebar;
-                }
-                let theme_icon = if theme_now == tablex_core::ThemePreference::Dark {
-                    Icon::Sun
-                } else {
-                    Icon::Moon
-                };
-                if widgets::icon_button(ui, theme_icon, "Switch theme", false, 28.0).clicked() {
-                    toggle_theme = true;
-                }
-            });
-        });
+                    {
+                        inspector = !inspector;
+                    }
+                    if widgets::icon_button(ui, Icon::SidebarLeft, "Toggle sidebar", sidebar, 30.0)
+                        .clicked()
+                    {
+                        sidebar = !sidebar;
+                    }
+                    let theme_icon = if theme_now == tablex_core::ThemePreference::Dark {
+                        Icon::Sun
+                    } else {
+                        Icon::Moon
+                    };
+                    if widgets::icon_button(ui, theme_icon, "Switch theme", false, 30.0).clicked() {
+                        toggle_theme = true;
+                    }
+                    if widgets::icon_button(ui, Icon::Refresh, "Refresh schemas", false, 30.0)
+                        .clicked()
+                    {
+                        refresh = true;
+                    }
+                });
+            })
+            .response
+            .rect;
+        let bounds = ui.max_rect();
+        let band = Rect::from_x_y_ranges(bounds.x_range(), row.y_range());
 
         if let Some(config) = self.focused_config() {
             let state = self.live.get(&config.id).map(|live| &live.state);
             let object = self.tabs.get(self.active_tab).map(|tab| tab.title.clone());
             let text = pill_text(&config, state, object.as_deref());
             let pill_w = (text.chars().count() as f32 * 6.7 + 28.0)
-                .clamp(220.0, (full.width() - 300.0).max(220.0));
-            let rect = Rect::from_center_size(full.center(), egui::vec2(pill_w, 24.0));
+                .clamp(220.0, (band.width() - 460.0).max(220.0));
+            let sql_w = 36.0;
+            let group_w = sql_w + 8.0 + pill_w;
+            let group = Rect::from_center_size(band.center(), egui::vec2(group_w, 26.0));
+            let mut label = ui.painter().clone();
+            label.set_clip_rect(Rect::from_min_max(
+                group.min,
+                egui::pos2(group.min.x + sql_w, group.max.y),
+            ));
+            label.text(
+                egui::pos2(group.min.x, group.center().y),
+                Align2::LEFT_CENTER,
+                "SQL",
+                theme::semi(12.0),
+                pal.text_faint,
+            );
+            let rect = Rect::from_min_max(
+                egui::pos2(group.min.x + sql_w + 8.0, group.min.y),
+                group.max,
+            );
             let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
             status_pill(
                 &mut child,
@@ -150,11 +218,29 @@ impl TableXApp {
 
         self.show_sidebar = sidebar;
         self.show_inspector = inspector;
-        if home {
-            self.screen = super::Screen::Welcome;
+        if let Some(focus) = schema_pick {
+            self.schema_focus = focus;
+            let message = match &self.schema_focus {
+                Some(name) => format!("Showing schema {name}"),
+                None => "Showing every schema".into(),
+            };
+            self.push_toast(message);
         }
-        if new_query {
-            self.new_query();
+        if open_connections {
+            self.screen = super::Screen::Welcome;
+            self.status = "Choose a connection".into();
+        }
+        if quick_look {
+            self.push_toast("Quick Look is not in this version yet.");
+        }
+        if toggle_read_only {
+            self.read_only = !self.read_only;
+            let message = if self.read_only {
+                "Read-only is on. Changes are blocked."
+            } else {
+                "Read-only is off."
+            };
+            self.push_toast(message);
         }
         if refresh {
             if let Some(id) = self.focus_id() {
@@ -171,12 +257,16 @@ impl TableXApp {
                 }
             }
         }
-        if run {
-            self.run_active();
-        }
         if disconnect {
             if let Some(id) = self.focus_id() {
-                self.disconnect_id(id);
+                if self.is_connected(id) {
+                    self.disconnect_id(id);
+                    self.push_toast("Disconnecting…");
+                } else {
+                    self.push_toast("No open connection to disconnect.");
+                }
+            } else {
+                self.push_toast("No open connection to disconnect.");
             }
         }
         if open_import {
@@ -187,16 +277,35 @@ impl TableXApp {
         }
     }
 
-    fn run_active(&mut self) {
-        if self.tabs.is_empty() {
-            self.status = "Open a table or a query first".into();
+    pub(super) fn paint_toast(&self) {
+        let now = self.ctx.input(|input| input.time);
+        if self.toast.is_empty() || now >= self.toast_until {
             return;
         }
-        let index = self.active_tab.min(self.tabs.len() - 1);
-        match self.tabs[index].kind {
-            TabKind::Query => self.run_query(index),
-            TabKind::Table => self.reload_table(index),
-        }
+        let text = self.toast.clone();
+        let ctx = self.ctx.clone();
+        egui::Area::new(egui::Id::unique("status-toast"))
+            .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 52.0))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .show(&ctx, |ui| {
+                let pal = theme::palette(ui.visuals().dark_mode);
+                ui.set_max_width(520.0);
+                Frame::new()
+                    .fill(pal.elevated)
+                    .stroke(Stroke::new(1.0, pal.separator))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 2],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(text).color(pal.text).size(13.0));
+                    });
+            });
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -220,7 +329,33 @@ impl TableXApp {
 
     fn items_tab(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
-        widgets::search_field(ui, &mut self.item_filter, "Search…");
+        let mut kind_tables = self.kind_tables;
+        let mut kind_views = self.kind_views;
+        let mut kind_functions = self.kind_functions;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let search_w = (ui.available_width() - 32.0).max(40.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(search_w, 32.0),
+                Layout::top_down(egui::Align::Min),
+                |ui| {
+                    widgets::search_field(ui, &mut self.item_filter, "Search for item...");
+                },
+            );
+            let filter_button =
+                widgets::icon_button(ui, Icon::Sliders, "Filter the list", false, 30.0);
+            egui::Popup::menu(&filter_button)
+                .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+                .show(|ui| {
+                    ui.set_min_width(160.0);
+                    ui.checkbox(&mut kind_tables, "Tables");
+                    ui.checkbox(&mut kind_views, "Views");
+                    ui.checkbox(&mut kind_functions, "Functions");
+                });
+        });
+        self.kind_tables = kind_tables;
+        self.kind_views = kind_views;
+        self.kind_functions = kind_functions;
         ui.add_space(6.0);
 
         let Some(connection_id) = self.focus_id() else {
@@ -272,6 +407,13 @@ impl TableXApp {
                 }
                 Some(relations) => {
                     for relation in relations {
+                        if self
+                            .schema_focus
+                            .as_ref()
+                            .is_some_and(|focus| focus != &schema.name)
+                        {
+                            continue;
+                        }
                         if !filter.is_empty()
                             && !relation.name.to_ascii_lowercase().contains(&filter)
                             && !schema.name.to_ascii_lowercase().contains(&filter)
@@ -310,64 +452,65 @@ impl TableXApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
-                functions_open = widgets::section_header(
-                    ui,
-                    ui.scope_id().with("functions"),
-                    "Functions",
-                    Icon::Function,
-                    functions_open,
-                );
-                if functions_open {
-                    ui.add_space(2.0);
-                    ui.label(widgets::faint(
-                        "No functions loaded for this connection.",
-                        pal,
-                    ));
-                    ui.add_space(6.0);
-                }
-                tables_open = widgets::section_header(
-                    ui,
-                    ui.scope_id().with("tables"),
-                    "Tables",
-                    Icon::Table,
-                    tables_open,
-                );
-                if tables_open {
-                    if tables.is_empty() && load.is_empty() {
-                        ui.label(widgets::faint("No tables", pal));
+                if self.kind_functions {
+                    functions_open = widgets::section_header(
+                        ui,
+                        ui.scope_id().with("functions"),
+                        "Functions",
+                        Icon::Function,
+                        functions_open,
+                    );
+                    if functions_open {
+                        ui.add_space(2.0);
                     }
-                    for (schema, name, label) in &tables {
-                        let on = active
-                            .as_ref()
-                            .is_some_and(|(s, t)| s == schema && t == name);
-                        if relation_row(ui, Icon::Table, label, on).clicked() {
-                            open_relation = Some((schema.clone(), name.clone()));
+                }
+                if self.kind_tables {
+                    tables_open = widgets::section_header(
+                        ui,
+                        ui.scope_id().with("tables"),
+                        "Tables",
+                        Icon::Table,
+                        tables_open,
+                    );
+                    if tables_open {
+                        if tables.is_empty() && load.is_empty() {
+                            ui.label(widgets::faint("No tables", pal));
+                        }
+                        for (schema, name, label) in &tables {
+                            let on = active
+                                .as_ref()
+                                .is_some_and(|(s, t)| s == schema && t == name);
+                            if relation_row(ui, Icon::Table, label, on).clicked() {
+                                open_relation = Some((schema.clone(), name.clone()));
+                            }
+                        }
+                        if !load.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(widgets::faint("Loading…", pal));
+                            });
                         }
                     }
-                    if !load.is_empty() {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(widgets::faint("Loading…", pal));
-                        });
-                    }
                 }
-                views_open = widgets::section_header(
-                    ui,
-                    ui.scope_id().with("views"),
-                    "Views",
-                    Icon::View,
-                    views_open,
-                );
-                if views_open {
-                    if views.is_empty() {
-                        ui.label(widgets::faint("No views", pal));
-                    }
-                    for (schema, name, label) in &views {
-                        let on = active
-                            .as_ref()
-                            .is_some_and(|(s, t)| s == schema && t == name);
-                        if relation_row(ui, Icon::View, label, on).clicked() {
-                            open_relation = Some((schema.clone(), name.clone()));
+                if self.kind_views {
+                    views_open = widgets::section_header(
+                        ui,
+                        ui.scope_id().with("views"),
+                        "Views",
+                        Icon::View,
+                        views_open,
+                    );
+                    if views_open {
+                        if views.is_empty() {
+                            ui.label(widgets::faint("No views", pal));
+                        }
+                        for (schema, name, label) in &views {
+                            let on = active
+                                .as_ref()
+                                .is_some_and(|(s, t)| s == schema && t == name);
+                            if relation_row(ui, Icon::View, label, on).clicked() {
+                                open_relation = Some((schema.clone(), name.clone()));
+                            }
                         }
                     }
                 }
@@ -1456,11 +1599,11 @@ impl TableXApp {
                     };
                     reload = true;
                 }
-                Err(message) => self.status = message,
+                Err(message) => self.push_toast(message),
             }
         }
         if add_clicked {
-            self.status = match mode {
+            self.push_toast(match mode {
                 TableMode::Data => {
                     "Adding rows is not in this version yet. TODO: inline insert and commit."
                 }
@@ -1470,8 +1613,7 @@ impl TableXApp {
                 TableMode::Index => {
                     "Adding indexes is not in this version yet. TODO: create the index on commit."
                 }
-            }
-            .into();
+            });
         }
         if reload {
             self.reload_table(index);

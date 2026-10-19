@@ -51,6 +51,17 @@ pub struct TableXApp {
     show_tables: bool,
     show_views: bool,
     show_functions: bool,
+    /// Sidebar object filter. Sections stay visible when these are on.
+    kind_tables: bool,
+    kind_views: bool,
+    kind_functions: bool,
+    /// When set, the Items tree shows only this schema.
+    schema_focus: Option<String>,
+    /// Blocks statements that change data. Table browsing still runs.
+    read_only: bool,
+    /// Short confirmation for toolbar actions. Empty when nothing should show.
+    toast: String,
+    toast_until: f64,
     console: Vec<ConsoleEntry>,
     highlight_sql: bool,
     editor_ratio: f32,
@@ -287,6 +298,13 @@ impl TableXApp {
             show_tables: true,
             show_views: true,
             show_functions: true,
+            kind_tables: true,
+            kind_views: true,
+            kind_functions: true,
+            schema_focus: None,
+            read_only: false,
+            toast: String::new(),
+            toast_until: 0.0,
             console: Vec::new(),
             highlight_sql: true,
             editor_ratio: 0.5,
@@ -297,6 +315,15 @@ impl TableXApp {
 
     fn request_tick(&self) {
         self.ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    /// Remember a status line and show it as a toast, even when the text did not change.
+    fn push_toast(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.status = message.clone();
+        self.toast = message;
+        self.toast_until = self.ctx.input(|input| input.time) + 4.5;
+        self.ctx.request_repaint_after(Duration::from_millis(4_600));
     }
 
     fn busy(&self) -> bool {
@@ -1204,6 +1231,12 @@ impl TableXApp {
             return;
         }
         let max_rows = self.tabs[index].row_limit.unwrap_or(u64::MAX);
+        if self.read_only && !statement_is_read_only(&sql) {
+            self.tabs[index].loading = false;
+            self.tabs[index].error = Some("Read-only is on. This statement was not run.".into());
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
         self.tabs[index].request = request;
         self.tabs[index].loading = true;
         self.tabs[index].error = None;
@@ -1295,6 +1328,7 @@ impl eframe::App for TableXApp {
             Screen::Import => self.show_import(ui),
         }
         self.overlays();
+        self.paint_toast();
     }
 }
 
@@ -1714,6 +1748,36 @@ fn civil_from_days(unix_days: i64) -> (i32, u32, u32) {
     (year as i32, month as u32, day as u32)
 }
 
+/// SELECT, WITH, EXPLAIN, SHOW, and PRAGMA are safe while the lock is on.
+fn statement_is_read_only(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    loop {
+        if rest.starts_with("--") {
+            rest = rest.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
+            rest = rest.trim_start();
+            continue;
+        }
+        if rest.starts_with("/*") {
+            let Some(end) = rest.find("*/") else {
+                return true;
+            };
+            rest = rest[end + 2..].trim_start();
+            continue;
+        }
+        break;
+    }
+    let head = rest
+        .split(|ch: char| ch.is_whitespace() || ch == '(')
+        .find(|word| !word.is_empty())
+        .unwrap_or("")
+        .trim_matches(';')
+        .to_ascii_lowercase();
+    matches!(
+        head.as_str(),
+        "select" | "with" | "explain" | "show" | "pragma" | "describe" | "desc" | "values"
+    )
+}
+
 fn file_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -1724,7 +1788,9 @@ fn file_name(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{beautify_sql, cursor_status, statement_at, table_meta_sql};
+    use super::{
+        beautify_sql, cursor_status, statement_at, statement_is_read_only, table_meta_sql,
+    };
     use tablex_core::EngineKind;
 
     #[test]
@@ -1736,6 +1802,16 @@ mod tests {
             statement_at("SELECT 'a;b' AS note; SELECT 2", 4),
             "SELECT 'a;b' AS note"
         );
+    }
+
+    #[test]
+    fn read_only_allows_queries_and_blocks_writes() {
+        assert!(statement_is_read_only("SELECT 1"));
+        assert!(statement_is_read_only(
+            "-- note\nWITH t AS (SELECT 1) SELECT * FROM t"
+        ));
+        assert!(!statement_is_read_only("UPDATE customers SET city = 'X'"));
+        assert!(!statement_is_read_only("  delete from customers"));
     }
 
     #[test]
