@@ -15,7 +15,6 @@ pub enum Icon {
     Function,
     SidebarLeft,
     SidebarRight,
-    PanelBottom,
     Trash,
     Play,
     Refresh,
@@ -77,7 +76,6 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::SidebarLeft => panel(painter, rect, stroke, Side::Left),
         Icon::SidebarRight => panel(painter, rect, stroke, Side::Right),
-        Icon::PanelBottom => panel(painter, rect, stroke, Side::Bottom),
         Icon::Trash => {
             line(painter, rect, 0.22, 0.28, 0.78, 0.28, stroke);
             line(painter, rect, 0.4, 0.16, 0.6, 0.16, stroke);
@@ -200,7 +198,6 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
 enum Side {
     Left,
     Right,
-    Bottom,
 }
 
 fn panel(painter: &egui::Painter, rect: Rect, stroke: Stroke, side: Side) {
@@ -212,9 +209,6 @@ fn panel(painter: &egui::Painter, rect: Rect, stroke: Stroke, side: Side) {
         }
         Side::Right => {
             painter.vline(inner.left() + inner.width() * 0.68, inner.y_range(), stroke);
-        }
-        Side::Bottom => {
-            painter.hline(inner.x_range(), inner.top() + inner.height() * 0.68, stroke);
         }
     }
 }

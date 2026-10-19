@@ -45,7 +45,6 @@ pub struct TableXApp {
     screen: Screen,
     sidebar_tab: SidebarTab,
     show_sidebar: bool,
-    show_console: bool,
     show_inspector: bool,
     collapsed_groups: HashSet<String>,
     show_tables: bool,
@@ -143,6 +142,12 @@ struct Tab {
     result: Option<ResultSet>,
     message: String,
     elapsed_ms: Option<u128>,
+    /// Character offset of the caret in a SQL editor tab.
+    cursor: usize,
+    /// `None` means the query runs without a row cap ("No limit").
+    row_limit: Option<u64>,
+    /// Statements run from this SQL Query tab. Table tabs leave it empty.
+    log: Vec<ConsoleEntry>,
 }
 
 struct FormState {
@@ -230,7 +235,6 @@ impl TableXApp {
             screen: Screen::Welcome,
             sidebar_tab: SidebarTab::Items,
             show_sidebar: true,
-            show_console: true,
             show_inspector: true,
             collapsed_groups: HashSet::new(),
             show_tables: true,
@@ -238,7 +242,7 @@ impl TableXApp {
             show_functions: true,
             console: Vec::new(),
             highlight_sql: true,
-            editor_ratio: 0.42,
+            editor_ratio: 0.5,
             selected_rows: HashMap::new(),
             import: import::ImportState::default(),
         }
@@ -461,6 +465,13 @@ impl TableXApp {
                         tab.loading = false;
                         tab.error = Some(message.clone());
                         tab.elapsed_ms = None;
+                        if tab.kind == TabKind::Query {
+                            tab.log.push(ConsoleEntry {
+                                at: timestamp_now(),
+                                sql: format!("-- {message}"),
+                                failed: true,
+                            });
+                        }
                     }
                     self.push_log(format!("-- {message}"), true);
                     self.status = message;
@@ -769,6 +780,9 @@ impl TableXApp {
             result: None,
             message: String::new(),
             elapsed_ms: None,
+            cursor: 0,
+            row_limit: None,
+            log: Vec::new(),
         });
         self.active_tab = self.tabs.len() - 1;
         let index = self.active_tab;
@@ -793,6 +807,9 @@ impl TableXApp {
             result: None,
             message: String::new(),
             elapsed_ms: None,
+            cursor: 0,
+            row_limit: None,
+            log: Vec::new(),
         });
         self.active_tab = self.tabs.len() - 1;
     }
@@ -806,15 +823,19 @@ impl TableXApp {
             .tabs
             .iter()
             .filter(|tab| tab.kind == TabKind::Query)
-            .count()
-            + 1;
+            .count();
+        let title = if count == 0 {
+            "SQL Query".to_string()
+        } else {
+            format!("SQL Query {}", count + 1)
+        };
         let id = self.alloc_tab_id();
         self.tabs.push(Tab {
             id,
             kind: TabKind::Query,
-            title: format!("Query {count}"),
+            title,
             connection_id,
-            sql: "SELECT 1;\n".into(),
+            sql: String::new(),
             schema: String::new(),
             table: String::new(),
             limit: QUERY_ROW_CAP,
@@ -825,6 +846,9 @@ impl TableXApp {
             result: None,
             message: String::new(),
             elapsed_ms: None,
+            cursor: 0,
+            row_limit: None,
+            log: Vec::new(),
         });
         self.active_tab = self.tabs.len() - 1;
         self.screen = Screen::Workspace;
@@ -883,13 +907,23 @@ impl TableXApp {
             return;
         }
         let request = self.alloc_request();
-        let sql = self.tabs[index].sql.clone();
+        let cursor = self.tabs[index].cursor;
+        let sql = statement_at(&self.tabs[index].sql, cursor);
+        if sql.is_empty() {
+            self.tabs[index].error = Some("Query is empty".into());
+            return;
+        }
+        let max_rows = self.tabs[index].row_limit.unwrap_or(u64::MAX);
         self.tabs[index].request = request;
         self.tabs[index].loading = true;
         self.tabs[index].error = None;
+        self.tabs[index].log.push(ConsoleEntry {
+            at: timestamp_now(),
+            sql: sql.clone(),
+            failed: false,
+        });
         self.push_log(sql.clone(), false);
-        self.engine
-            .execute(request, connection_id, sql, QUERY_ROW_CAP);
+        self.engine.execute(request, connection_id, sql, max_rows);
         self.status = "Running query…".into();
         self.request_tick();
     }
@@ -974,6 +1008,293 @@ impl eframe::App for TableXApp {
     }
 }
 
+/// Statement that contains the caret, or the nearest one when the caret sits in a gap.
+fn statement_at(sql: &str, cursor: usize) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\'' {
+            if quoted && index + 1 < chars.len() && chars[index + 1] == '\'' {
+                index += 2;
+                continue;
+            }
+            quoted = !quoted;
+            index += 1;
+            continue;
+        }
+        if ch == ';' && !quoted {
+            if chars[start..index].iter().any(|ch| !ch.is_whitespace()) {
+                ranges.push((start, index));
+            }
+            start = index + 1;
+        }
+        index += 1;
+    }
+    if chars[start..].iter().any(|ch| !ch.is_whitespace()) {
+        ranges.push((start, chars.len()));
+    }
+    let Some(pick) = ranges
+        .iter()
+        .find(|(from, to)| cursor >= *from && cursor <= *to)
+        .copied()
+        .or_else(|| ranges.iter().rev().find(|(_, to)| cursor > *to).copied())
+        .or_else(|| ranges.first().copied())
+    else {
+        return String::new();
+    };
+    chars[pick.0..pick.1]
+        .iter()
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn cursor_status(sql: &str, cursor: usize) -> (usize, usize, usize) {
+    let total = sql.chars().count();
+    let cursor = cursor.min(total);
+    let mut line = 1usize;
+    let mut column = 1usize;
+    for (seen, ch) in sql.chars().enumerate() {
+        if seen >= cursor {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column, cursor)
+}
+
+fn beautify_sql(sql: &str) -> String {
+    let tokens = sql_tokens(sql);
+    let mut out = String::new();
+    for token in tokens {
+        match token {
+            SqlToken::Space => {}
+            SqlToken::Comment(text) | SqlToken::String(text) => {
+                if needs_space(&out) {
+                    out.push(' ');
+                }
+                out.push_str(&text);
+            }
+            SqlToken::Word(word) => {
+                let upper = word.to_ascii_uppercase();
+                let join_tail = upper == "JOIN"
+                    && matches!(
+                        last_word(&out).as_deref(),
+                        Some("LEFT" | "RIGHT" | "INNER" | "FULL" | "CROSS")
+                    );
+                let clause = matches!(
+                    upper.as_str(),
+                    "SELECT"
+                        | "FROM"
+                        | "WHERE"
+                        | "GROUP"
+                        | "ORDER"
+                        | "HAVING"
+                        | "LIMIT"
+                        | "OFFSET"
+                        | "UNION"
+                        | "JOIN"
+                        | "VALUES"
+                        | "SET"
+                        | "UPDATE"
+                        | "INSERT"
+                        | "DELETE"
+                ) && !join_tail;
+                if clause && !out.is_empty() {
+                    out.push('\n');
+                } else if needs_space(&out) {
+                    out.push(' ');
+                }
+                if is_sql_keyword(&upper) {
+                    out.push_str(&upper);
+                } else {
+                    out.push_str(&word);
+                }
+            }
+            SqlToken::Punct(ch) => {
+                if ch == ',' {
+                    out.push(',');
+                    out.push(' ');
+                } else if ch == ';' {
+                    out.push(';');
+                    out.push('\n');
+                } else if ch == '(' || ch == ')' || ch == '.' {
+                    out.push(ch);
+                } else {
+                    if needs_space(&out) && ch != ',' {
+                        out.push(' ');
+                    }
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    let mut cleaned = String::new();
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(trimmed);
+    }
+    if sql.trim_end().ends_with(';') && !cleaned.ends_with(';') {
+        cleaned.push(';');
+    }
+    cleaned
+}
+
+enum SqlToken {
+    Word(String),
+    String(String),
+    Comment(String),
+    Punct(char),
+    Space,
+}
+
+fn sql_tokens(sql: &str) -> Vec<SqlToken> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch.is_whitespace() {
+            tokens.push(SqlToken::Space);
+            index += 1;
+            continue;
+        }
+        if ch == '-' && index + 1 < chars.len() && chars[index + 1] == '-' {
+            let start = index;
+            index += 2;
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            tokens.push(SqlToken::Comment(chars[start..index].iter().collect()));
+            continue;
+        }
+        if ch == '\'' {
+            let start = index;
+            index += 1;
+            while index < chars.len() {
+                if chars[index] == '\'' {
+                    if index + 1 < chars.len() && chars[index + 1] == '\'' {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            tokens.push(SqlToken::String(chars[start..index].iter().collect()));
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = index;
+            index += 1;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric() || chars[index] == '_')
+            {
+                index += 1;
+            }
+            tokens.push(SqlToken::Word(chars[start..index].iter().collect()));
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let start = index;
+            index += 1;
+            while index < chars.len() && (chars[index].is_ascii_digit() || chars[index] == '.') {
+                index += 1;
+            }
+            tokens.push(SqlToken::Word(chars[start..index].iter().collect()));
+            continue;
+        }
+        tokens.push(SqlToken::Punct(ch));
+        index += 1;
+    }
+    tokens
+}
+
+fn needs_space(out: &str) -> bool {
+    !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') && !out.ends_with('(')
+}
+
+fn last_word(out: &str) -> Option<String> {
+    let line = out.lines().last().unwrap_or("");
+    line.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .filter(|part| !part.is_empty())
+        .last()
+        .map(|word| word.to_ascii_uppercase())
+}
+
+fn is_sql_keyword(upper: &str) -> bool {
+    matches!(
+        upper,
+        "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "IN"
+            | "IS"
+            | "NULL"
+            | "AS"
+            | "ON"
+            | "JOIN"
+            | "LEFT"
+            | "RIGHT"
+            | "INNER"
+            | "FULL"
+            | "CROSS"
+            | "GROUP"
+            | "BY"
+            | "ORDER"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "UNION"
+            | "ALL"
+            | "DISTINCT"
+            | "INSERT"
+            | "INTO"
+            | "VALUES"
+            | "UPDATE"
+            | "SET"
+            | "DELETE"
+            | "CREATE"
+            | "TABLE"
+            | "DROP"
+            | "ALTER"
+            | "INDEX"
+            | "VIEW"
+            | "ASC"
+            | "DESC"
+            | "CASE"
+            | "WHEN"
+            | "THEN"
+            | "ELSE"
+            | "END"
+            | "LIKE"
+            | "BETWEEN"
+            | "EXISTS"
+            | "WITH"
+            | "TRUE"
+            | "FALSE"
+    )
+}
+
 fn timestamp_now() -> String {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1010,4 +1331,35 @@ fn file_name(path: &str) -> String {
         .map(|name| name.to_string_lossy().to_string())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "sqlite".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{beautify_sql, cursor_status, statement_at};
+
+    #[test]
+    fn current_statement_follows_the_caret() {
+        let sql = "SELECT 1;\nSELECT 2;";
+        assert_eq!(statement_at(sql, 0), "SELECT 1");
+        assert_eq!(statement_at(sql, sql.len()), "SELECT 2");
+        assert_eq!(
+            statement_at("SELECT 'a;b' AS note; SELECT 2", 4),
+            "SELECT 'a;b' AS note"
+        );
+    }
+
+    #[test]
+    fn cursor_status_counts_lines() {
+        assert_eq!(cursor_status("ab\ncd", 0), (1, 1, 0));
+        assert_eq!(cursor_status("ab\ncd", 3), (2, 1, 3));
+    }
+
+    #[test]
+    fn beautify_breaks_clauses_and_keeps_strings() {
+        let pretty = beautify_sql("select a,b from t where name = 'from here'");
+        assert!(pretty.contains("SELECT"));
+        assert!(pretty.contains("\nFROM"));
+        assert!(pretty.contains("\nWHERE"));
+        assert!(pretty.contains("'from here'"));
+    }
 }

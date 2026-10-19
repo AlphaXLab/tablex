@@ -35,7 +35,7 @@ Passwords are in that JSON file today. The same file stores the theme (`dark` or
 
 The window opens on a connection manager: saved connections are grouped, each row has an engine badge (`Pg`, `Ms`, `Sl`) and an environment tag (`local`, `development`, `staging`, `production`). Double-click or Enter connects. Production connections tint the workspace status pill. Backup and Restore copy a SQLite file to and from a `.bak` beside it; server dumps are not in this version.
 
-Once connected, the workspace has a sidebar (Items, Queries, History), a SQL editor with line numbers and lexical highlighting, a paged data grid, a statement console, and a field inspector for the selected row. Toolbar buttons show or hide the sidebar, console, and inspector.
+Once connected, the workspace has a sidebar (Items, Queries, History) and a field inspector. A table opens as its own grid. **SQL Query** is a separate center view: the editor on top, a strip with the caret position, row limit, Beautify, and Run Current, then the result grid and that query's statement log underneath. Table grids do not keep a SQL console docked under them. Toolbar buttons show or hide the sidebar and the inspector.
 
 **TODO:** store secrets in the OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service) and keep only an id in the JSON file.
 
@@ -72,7 +72,7 @@ sqlite:///absolute/path/to/file.db
 
 Do not commit real passwords. The app does not ship credentials.
 
-After connecting, Items lists tables and views. Click a relation to open a paged grid (50/100/200/500 rows). Drag a column edge to resize it. Select a row to fill the inspector. **New query** opens an editor tab bound to the selected live connection. Statements land in the console and in History.
+After connecting, Items lists tables and views. Click a relation to open a paged grid (50/100/200/500 rows). Drag a column edge to resize it. Select a row to fill the inspector. The toolbar SQL button, **New query**, or the Queries sidebar opens an SQL Query tab on the current connection. Run Current executes the statement at the caret. The row limit is **No limit**, 100, 500, 1,000, or 5,000. Beautify rewrites the editor text. Each query tab keeps its own statement log; History still lists statements from the session.
 
 ### Import
 
