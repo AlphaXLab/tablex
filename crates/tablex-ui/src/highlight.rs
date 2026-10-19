@@ -5,18 +5,37 @@ use crate::theme;
 
 /// A small SQL highlighter for the query editor. It is lexical only.
 pub fn layout(ui: &egui::Ui, text: &str) -> Arc<Galley> {
-    let mut job = paint(text);
+    let mut job = paint(text, ui.visuals().dark_mode);
     job.wrap.max_width = f32::INFINITY;
     ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-fn paint(text: &str) -> LayoutJob {
-    let normal = format_for(theme::hex(0xd7dae0));
-    let keyword = format_for(theme::hex(0x6cb6ff));
-    let comment = format_for(theme::hex(0x7d8b7a));
-    let string = format_for(theme::hex(0xe6c07b));
-    let number = format_for(theme::hex(0xc9a0ff));
-    let ident = format_for(theme::hex(0x8fce7a));
+fn paint(text: &str, dark: bool) -> LayoutJob {
+    let (normal, keyword, comment, string, number, ident) = if dark {
+        (
+            theme::hex(0xd7dae0),
+            theme::hex(0x6cb6ff),
+            theme::hex(0x7d8b7a),
+            theme::hex(0xe6c07b),
+            theme::hex(0xc9a0ff),
+            theme::hex(0x8fce7a),
+        )
+    } else {
+        (
+            theme::hex(0x1f2328),
+            theme::hex(0x0550ae),
+            theme::hex(0x116329),
+            theme::hex(0x0a3069),
+            theme::hex(0x8250df),
+            theme::hex(0x1a7f37),
+        )
+    };
+    let normal = format_for(normal);
+    let keyword = format_for(keyword);
+    let comment = format_for(comment);
+    let string = format_for(string);
+    let number = format_for(number);
+    let ident = format_for(ident);
 
     let mut job = LayoutJob::default();
     let mut chars = text.char_indices().peekable();

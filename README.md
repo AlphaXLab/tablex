@@ -25,12 +25,12 @@ Identifiers used to open a table are quoted per engine (`"name"` or `` `name` ``
 | Piece | Choice |
 | --- | --- |
 | Language | Rust (stable; tested with 1.99) |
-| UI | egui + eframe 0.37, dark theme, wgpu by default |
+| UI | egui + eframe 0.37, dark or light theme, wgpu by default |
 | Async | Tokio, off the UI thread |
 | Drivers | sqlx 0.9 with `runtime-tokio` and rustls (`postgres`, `mysql`, `sqlite`) |
 | Persistence | JSON file in the OS data directory, mode `0600` on Unix |
 
-Passwords are in that JSON file today.
+Passwords are in that JSON file today. The same file stores the theme (`dark` or `light`). The toolbar button **Theme: Dark** / **Theme: Light** switches it, and the choice is restored on the next launch. The default is dark. TableX does not follow the operating-system appearance.
 
 **TODO:** store secrets in the OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service) and keep only an id in the JSON file.
 
