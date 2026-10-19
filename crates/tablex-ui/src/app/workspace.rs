@@ -11,7 +11,8 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
-use super::{file_name, LiveState, SidebarTab, TabKind, TableXApp};
+use super::table_sql::{FilterOp, RowFilter};
+use super::{file_name, LiveState, SidebarTab, TabKind, TableMode, TableXApp};
 
 impl TableXApp {
     pub(super) fn show_workspace(&mut self, ui: &mut egui::Ui) {
@@ -126,7 +127,8 @@ impl TableXApp {
 
         if let Some(config) = self.focused_config() {
             let state = self.live.get(&config.id).map(|live| &live.state);
-            let text = pill_text(&config, state);
+            let object = self.tabs.get(self.active_tab).map(|tab| tab.title.clone());
+            let text = pill_text(&config, state, object.as_deref());
             let pill_w = (text.chars().count() as f32 * 6.7 + 28.0)
                 .clamp(220.0, (full.width() - 300.0).max(220.0));
             let rect = Rect::from_center_size(full.center(), egui::vec2(pill_w, 24.0));
@@ -521,10 +523,11 @@ impl TableXApp {
             .stick_to_bottom(true)
             .show(&mut body_ui, |ui| {
                 if entries.is_empty() {
-                    ui.label(widgets::faint(
-                        "Statements from this query show up here.",
-                        pal,
-                    ));
+                    let hint = match self.tabs.get(index).map(|tab| tab.kind) {
+                        Some(TabKind::Table) => "SQL that loaded this table shows up here.",
+                        _ => "Statements from this query show up here.",
+                    };
+                    ui.label(widgets::faint(hint, pal));
                 }
                 for (at, sql, failed) in &entries {
                     ui.label(
@@ -575,16 +578,30 @@ impl TableXApp {
         ui.add_space(8.0);
 
         let filter = self.field_filter.trim().to_ascii_lowercase();
+        let table_meta = self.tabs.get(self.active_tab).and_then(|tab| {
+            if tab.kind == TabKind::Table {
+                Some((tab.meta.clone(), tab.row_total))
+            } else {
+                None
+            }
+        });
         let fields = self.active_row();
         let Some(fields) = fields else {
-            let area = ui.available_rect_before_wrap();
-            ui.painter().text(
-                area.center(),
-                Align2::CENTER_CENTER,
-                "No row selected",
-                theme::ui(13.0),
-                pal.text_faint,
-            );
+            if let Some((meta, row_total)) = table_meta {
+                paint_table_meta(ui, &meta, row_total, pal);
+            } else {
+                let area = ui.available_rect_before_wrap();
+                ui.painter().text(
+                    area.center(),
+                    Align2::CENTER_CENTER,
+                    "No row selected",
+                    theme::ui(13.0),
+                    pal.text_faint,
+                );
+            }
+            let edge = ui.max_rect();
+            ui.painter()
+                .vline(edge.left(), edge.y_range(), Stroke::new(1.0, pal.separator));
             return;
         };
         egui::ScrollArea::vertical()
@@ -781,7 +798,7 @@ impl TableXApp {
                         .layout(Layout::top_down(egui::Align::Min)),
                 );
                 child.set_clip_rect(grid_body);
-                new_sel = grid::data_grid(&mut child, tab_id, result, selected);
+                new_sel = grid::data_grid(&mut child, tab_id, result, selected, None).selected;
             }
             if new_sel != selected {
                 if let Some(row) = new_sel {
@@ -971,15 +988,10 @@ impl TableXApp {
     fn table_view(&mut self, ui: &mut egui::Ui, index: usize) {
         let pal = theme::palette(ui.visuals().dark_mode);
         let avail = ui.available_rect_before_wrap();
-        let footer_h = 36.0;
         let tab_id = self.tabs[index].id;
-        let limit = self.tabs[index].limit;
+        let limit = self.tabs[index].limit.max(1);
         let offset = self.tabs[index].offset;
-        let elapsed = self.tabs[index].elapsed_ms;
-        let truncated = self.tabs[index]
-            .result
-            .as_ref()
-            .is_some_and(|set| set.truncated);
+        let row_total = self.tabs[index].row_total;
         let row_count = self.tabs[index]
             .result
             .as_ref()
@@ -988,14 +1000,69 @@ impl TableXApp {
         let error = self.tabs[index].error.clone();
         let loading = self.tabs[index].loading;
         let selected = self.selected_rows.get(&tab_id).copied();
-        let page = offset / limit.max(1) + 1;
+        let mode = self.tabs[index].mode;
+        let mut filters_open = self.tabs[index].filters_open;
+        let mut columns_open = self.tabs[index].columns_open;
+        let mut limit_open = self.tabs[index].limit_open;
+        let mut limit_draft = self.tabs[index].limit_draft.clone();
+        let mut offset_draft = self.tabs[index].offset_draft.clone();
+        let mut filters = self.tabs[index].filters.clone();
+        let mut column_draft = self.tabs[index].column_draft.clone();
+        let known = self.tabs[index].known_columns.clone();
+        let sort_desc = self.tabs[index].sort_desc;
+        let sort_name = self.tabs[index].sort_column.clone();
+        let result = self.tabs[index].result.clone();
 
+        if filters_open && filters.is_empty() {
+            let column = known.first().cloned().unwrap_or_default();
+            filters.push(RowFilter::new(column));
+        }
+
+        let footer_h = 40.0;
+        let mode_h = 40.0;
+        let filters_h = if filters_open {
+            (58.0 + filters.len().max(1) as f32 * 34.0).clamp(100.0, 210.0)
+        } else {
+            0.0
+        };
+        let columns_h = if columns_open {
+            (68.0 + known.len().max(1) as f32 * 24.0).clamp(112.0, 230.0)
+        } else {
+            0.0
+        };
         let banner_h = if error.is_some() { 40.0 } else { 0.0 };
+        let mut log_h = (avail.height() * 0.30).clamp(132.0, 250.0);
+        let chrome = banner_h + columns_h + filters_h + footer_h + mode_h + 72.0;
+        if chrome + log_h > avail.height() {
+            log_h = (avail.height() - chrome).max(88.0);
+        }
+
+        let log_top = avail.max.y - log_h;
+        let mode_top = log_top - mode_h;
+        let footer_top = mode_top - footer_h;
+        let filters_top = footer_top - filters_h;
+        let columns_top = filters_top - columns_h;
         let grid_rect = Rect::from_min_max(
             egui::pos2(avail.min.x, avail.min.y + banner_h),
-            egui::pos2(avail.max.x, avail.max.y - footer_h),
+            egui::pos2(avail.max.x, columns_top),
         );
-        let footer = Rect::from_min_max(egui::pos2(avail.min.x, grid_rect.max.y), avail.max);
+        let columns_rect = Rect::from_min_max(
+            egui::pos2(avail.min.x, columns_top),
+            egui::pos2(avail.max.x, filters_top),
+        );
+        let filters_rect = Rect::from_min_max(
+            egui::pos2(avail.min.x, filters_top),
+            egui::pos2(avail.max.x, footer_top),
+        );
+        let footer = Rect::from_min_max(
+            egui::pos2(avail.min.x, footer_top),
+            egui::pos2(avail.max.x, mode_top),
+        );
+        let mode_rect = Rect::from_min_max(
+            egui::pos2(avail.min.x, mode_top),
+            egui::pos2(avail.max.x, log_top),
+        );
+        let log_rect = Rect::from_min_max(egui::pos2(avail.min.x, log_top), avail.max);
 
         if let Some(error) = &error {
             let mut banner = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
@@ -1005,15 +1072,23 @@ impl TableXApp {
             widgets::error_banner(&mut banner, error);
         }
 
+        let sort = if mode == TableMode::Data {
+            sort_name.as_deref().map(|name| (name, sort_desc))
+        } else {
+            None
+        };
         let mut new_sel = selected;
-        if let Some(result) = self.tabs[index].result.as_ref() {
+        let mut header_clicked = None;
+        if let Some(result) = result.as_ref() {
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .max_rect(grid_rect)
                     .layout(Layout::top_down(egui::Align::Min)),
             );
             child.set_clip_rect(grid_rect);
-            new_sel = grid::data_grid(&mut child, tab_id, result, selected);
+            let output = grid::data_grid(&mut child, tab_id, result, selected, sort);
+            new_sel = output.selected;
+            header_clicked = output.header_clicked;
         } else if loading {
             let mut child = ui.new_child(UiBuilder::new().max_rect(grid_rect));
             child.horizontal(|ui| {
@@ -1023,88 +1098,676 @@ impl TableXApp {
             });
         }
 
-        let mut delta = 0i64;
-        let mut picked = limit;
-        let mut reload = false;
-        let can_prev = offset > 0;
-        let can_next = truncated;
-        {
-            let mut footer_ui =
-                ui.new_child(UiBuilder::new().max_rect(footer.shrink2(egui::vec2(8.0, 4.0))));
-            footer_ui.painter().hline(
-                footer.x_range(),
-                footer.top(),
+        let mut clear_columns = false;
+        let mut apply_columns = false;
+        if columns_open {
+            let mut panel =
+                ui.new_child(UiBuilder::new().max_rect(columns_rect.shrink2(egui::vec2(8.0, 4.0))));
+            panel.painter().hline(
+                columns_rect.x_range(),
+                columns_rect.top(),
                 Stroke::new(1.0, pal.separator),
             );
-            footer_ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if widgets::icon_button(ui, Icon::Refresh, "Refresh", false, 24.0).clicked() {
-                    reload = true;
-                }
-                if widgets::icon_button(ui, Icon::ChevronLeft, "Previous page", false, 24.0)
-                    .clicked()
-                    && can_prev
-                {
-                    delta = -1;
-                }
-                ui.label(
-                    egui::RichText::new(format!("page {page}"))
-                        .color(pal.text)
-                        .size(12.5),
-                );
-                if widgets::icon_button(ui, Icon::ChevronRight, "Next page", false, 24.0).clicked()
-                    && can_next
-                {
-                    delta = 1;
-                }
-                egui::ComboBox::from_id_salt(("page-size", tab_id))
-                    .selected_text(format!("{limit} rows"))
-                    .show_ui(ui, |ui| {
-                        for size in [50u64, 100, 200, 500] {
-                            ui.selectable_value(&mut picked, size, format!("{size} rows"));
+            panel.label(egui::RichText::new("Columns").color(pal.text).size(12.5));
+            if known.is_empty() {
+                panel.label(widgets::faint(
+                    "Column names show up after the table loads.",
+                    pal,
+                ));
+            }
+            ScrollArea::vertical()
+                .id_salt(("columns-panel", tab_id))
+                .max_height((columns_h - 64.0).max(36.0))
+                .auto_shrink([false, false])
+                .show(&mut panel, |ui| {
+                    for name in &known {
+                        let mut visible = !column_draft.iter().any(|hidden| hidden == name);
+                        if ui.checkbox(&mut visible, name).changed() {
+                            if visible {
+                                column_draft.retain(|hidden| hidden != name);
+                            } else if !column_draft.iter().any(|hidden| hidden == name) {
+                                column_draft.push(name.clone());
+                            }
                         }
-                    });
-                let start = if row_count == 0 { 0 } else { offset + 1 };
-                let end = offset + row_count as u64;
-                ui.label(
-                    egui::RichText::new(format!("{start}–{end}"))
-                        .color(pal.text_muted)
-                        .size(12.0),
-                );
-                if let Some(elapsed) = elapsed {
-                    ui.label(
-                        egui::RichText::new(format!("{elapsed} ms"))
-                            .color(pal.text_faint)
-                            .size(12.0),
-                    );
+                    }
+                });
+            panel.horizontal(|ui| {
+                if footer_button(ui, "Clear", false).clicked() {
+                    clear_columns = true;
                 }
-                if loading {
-                    ui.spinner();
+                if footer_button(ui, "Apply", true).clicked() {
+                    apply_columns = true;
                 }
             });
         }
 
+        let mut apply_filters = false;
+        let mut clear_filters = false;
+        let mut add_filter = None;
+        let mut remove_filter = None;
+        if filters_open {
+            let mut panel =
+                ui.new_child(UiBuilder::new().max_rect(filters_rect.shrink2(egui::vec2(8.0, 4.0))));
+            panel.painter().hline(
+                filters_rect.x_range(),
+                filters_rect.top(),
+                Stroke::new(1.0, pal.separator),
+            );
+            ScrollArea::vertical()
+                .id_salt(("filters-panel", tab_id))
+                .max_height((filters_h - 44.0).max(40.0))
+                .auto_shrink([false, false])
+                .show(&mut panel, |ui| {
+                    let names = if known.is_empty() {
+                        filters
+                            .iter()
+                            .map(|filter| filter.column.clone())
+                            .filter(|name| !name.is_empty())
+                            .collect::<Vec<_>>()
+                    } else {
+                        known.clone()
+                    };
+                    for (row_index, filter) in filters.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut filter.on, "");
+                            let column_label = if filter.column.is_empty() {
+                                "Column".to_string()
+                            } else {
+                                filter.column.clone()
+                            };
+                            egui::ComboBox::from_id_salt(("filter-col", tab_id, row_index))
+                                .selected_text(column_label)
+                                .width(140.0)
+                                .show_ui(ui, |ui| {
+                                    for name in &names {
+                                        ui.selectable_value(&mut filter.column, name.clone(), name);
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt(("filter-op", tab_id, row_index))
+                                .selected_text(filter.op.label())
+                                .width(110.0)
+                                .show_ui(ui, |ui| {
+                                    for op in FilterOp::ALL {
+                                        ui.selectable_value(&mut filter.op, op, op.label());
+                                    }
+                                });
+                            if filter.op.needs_value() {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut filter.value)
+                                        .desired_width(160.0)
+                                        .hint_text("Value"),
+                                );
+                            }
+                            if small_mark(ui, "+").clicked() {
+                                add_filter = Some(row_index);
+                            }
+                            if small_mark(ui, "−").clicked() {
+                                remove_filter = Some(row_index);
+                            }
+                        });
+                    }
+                });
+            panel.horizontal(|ui| {
+                if footer_button(ui, "Apply", true).clicked() {
+                    apply_filters = true;
+                }
+                if footer_button(ui, "Clear", false).clicked() {
+                    clear_filters = true;
+                }
+            });
+        }
+
+        let can_prev = offset > 0;
+        let can_next = match row_total {
+            Some(total) => offset + (row_count as u64) < total,
+            None => row_count as u64 >= limit,
+        };
+        let mut go = false;
+        let mut page_delta = 0i64;
+        let mut filters_clicked = false;
+        let mut columns_clicked = false;
+        {
+            ui.painter()
+                .rect_filled(footer, CornerRadius::ZERO, pal.chrome);
+            ui.painter().hline(
+                footer.x_range(),
+                footer.top(),
+                Stroke::new(1.0, pal.separator),
+            );
+            let mut footer_ui =
+                ui.new_child(UiBuilder::new().max_rect(footer.shrink2(egui::vec2(8.0, 6.0))));
+            footer_ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if footer_button(ui, "Filters", filters_open).clicked() {
+                    filters_clicked = true;
+                }
+                if footer_button(ui, "Columns", columns_open).clicked() {
+                    columns_clicked = true;
+                }
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let start = if row_count == 0 { 0 } else { offset + 1 };
+                    let end = offset + row_count as u64;
+                    let count = match row_total {
+                        Some(total) => format!("{start}–{end} of {total} rows"),
+                        None => format!("{start}–{end} rows"),
+                    };
+                    ui.label(egui::RichText::new(count).color(pal.text_muted).size(12.0));
+                    let hits = pager_control(ui, can_prev, can_next, limit_open);
+                    if hits.prev.clicked() && can_prev {
+                        page_delta = -1;
+                    }
+                    if hits.next.clicked() && can_next {
+                        page_delta = 1;
+                    }
+                    if hits.gear.clicked() {
+                        limit_open = !limit_open;
+                        if limit_open {
+                            limit_draft = limit.to_string();
+                            offset_draft = if offset == 0 {
+                                String::new()
+                            } else {
+                                offset.to_string()
+                            };
+                        }
+                    }
+                    if limit_open {
+                        egui::Popup::from_response(&hits.gear)
+                            .open_bool(&mut limit_open)
+                            .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+                            .align(egui::RectAlign::TOP_END)
+                            .gap(8.0)
+                            .width(236.0)
+                            .show(|ui| {
+                                ui.set_min_width(220.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [64.0, 24.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("Limit").color(pal.text),
+                                        ),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut limit_draft)
+                                            .desired_width(128.0)
+                                            .font(theme::mono(13.0)),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [64.0, 24.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("Offset").color(pal.text),
+                                        ),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut offset_draft)
+                                            .hint_text("Offset")
+                                            .desired_width(128.0)
+                                            .font(theme::mono(13.0)),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                if ui
+                                    .add_sized([220.0, 28.0], egui::Button::new("Go"))
+                                    .clicked()
+                                {
+                                    go = true;
+                                }
+                            });
+                    }
+                });
+            });
+        }
+
+        let mut mode_pick = None;
+        let mut add_clicked = false;
+        {
+            ui.painter()
+                .rect_filled(mode_rect, CornerRadius::ZERO, pal.chrome);
+            ui.painter().hline(
+                mode_rect.x_range(),
+                mode_rect.top(),
+                Stroke::new(1.0, pal.separator),
+            );
+            let mut mode_ui =
+                ui.new_child(UiBuilder::new().max_rect(mode_rect.shrink2(egui::vec2(8.0, 6.0))));
+            mode_ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                mode_pick = mode_control(ui, mode);
+                let add_label = match mode {
+                    TableMode::Data => "Row",
+                    TableMode::Structure => "Column",
+                    TableMode::Index => "Index",
+                };
+                if plus_button(ui, add_label).clicked() {
+                    add_clicked = true;
+                }
+            });
+        }
+
+        let mut log = ui.new_child(UiBuilder::new().max_rect(log_rect));
+        self.statement_log(&mut log, index);
+
+        if filters_clicked {
+            filters_open = !filters_open;
+        }
+        if columns_clicked {
+            columns_open = !columns_open;
+            if columns_open {
+                column_draft = self.tabs[index].hidden_columns.clone();
+            }
+        }
+        if clear_columns {
+            column_draft.clear();
+        }
+        if let Some(row_index) = add_filter {
+            let column = filters
+                .get(row_index)
+                .map(|filter| filter.column.clone())
+                .unwrap_or_default();
+            filters.insert(row_index + 1, RowFilter::new(column));
+        }
+        if let Some(row_index) = remove_filter {
+            if row_index < filters.len() {
+                filters.remove(row_index);
+            }
+        }
+        if filters_open && filters.is_empty() {
+            let column = known.first().cloned().unwrap_or_default();
+            filters.push(RowFilter::new(column));
+        }
+
+        let mut reload = false;
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.filters = filters.clone();
+            tab.filters_open = filters_open;
+            tab.columns_open = columns_open;
+            tab.column_draft = column_draft.clone();
+            tab.limit_open = limit_open;
+            tab.limit_draft = limit_draft.clone();
+            tab.offset_draft = offset_draft.clone();
+            if let Some(next_mode) = mode_pick {
+                if next_mode != tab.mode {
+                    tab.mode = next_mode;
+                    reload = true;
+                }
+            }
+            if apply_filters {
+                tab.applied_filters = filters
+                    .into_iter()
+                    .filter(|filter| filter.on && !filter.column.trim().is_empty())
+                    .collect();
+                tab.offset = 0;
+                reload = true;
+            }
+            if clear_filters {
+                tab.filters.clear();
+                tab.applied_filters.clear();
+                tab.offset = 0;
+                reload = true;
+            }
+            if apply_columns {
+                if tab
+                    .sort_column
+                    .as_ref()
+                    .is_some_and(|column| column_draft.iter().any(|hidden| hidden == column))
+                {
+                    tab.sort_column = None;
+                }
+                tab.hidden_columns = column_draft;
+                tab.columns_open = false;
+                tab.offset = 0;
+                reload = true;
+            }
+        }
         if new_sel != selected {
             if let Some(row) = new_sel {
                 self.selected_rows.insert(tab_id, row);
             }
         }
-        if picked != limit {
-            self.tabs[index].limit = picked;
-            self.tabs[index].offset = 0;
-            self.reload_table(index);
-        } else if delta < 0 {
-            let limit = self.tabs[index].limit;
-            self.tabs[index].offset = self.tabs[index].offset.saturating_sub(limit);
-            self.reload_table(index);
-        } else if delta > 0 {
-            let limit = self.tabs[index].limit;
-            self.tabs[index].offset = self.tabs[index].offset.saturating_add(limit);
-            self.reload_table(index);
-        } else if reload {
+        if mode == TableMode::Data {
+            if let Some(column) = header_clicked {
+                self.cycle_sort(index, &column);
+                reload = true;
+            }
+        }
+        if page_delta < 0 {
+            let step = self.tabs[index].limit.max(1);
+            self.tabs[index].offset = self.tabs[index].offset.saturating_sub(step);
+            reload = true;
+        } else if page_delta > 0 {
+            let step = self.tabs[index].limit.max(1);
+            self.tabs[index].offset = self.tabs[index].offset.saturating_add(step);
+            reload = true;
+        }
+        if go {
+            match parse_page(&limit_draft, &offset_draft) {
+                Ok((next_limit, next_offset)) => {
+                    self.tabs[index].limit = next_limit;
+                    self.tabs[index].offset = next_offset;
+                    self.tabs[index].limit_open = false;
+                    self.tabs[index].limit_draft = next_limit.to_string();
+                    self.tabs[index].offset_draft = if next_offset == 0 {
+                        String::new()
+                    } else {
+                        next_offset.to_string()
+                    };
+                    reload = true;
+                }
+                Err(message) => self.status = message,
+            }
+        }
+        if add_clicked {
+            self.status = match mode {
+                TableMode::Data => {
+                    "Adding rows is not in this version yet. TODO: inline insert and commit."
+                }
+                TableMode::Structure => {
+                    "Adding columns is not in this version yet. TODO: alter the table on commit."
+                }
+                TableMode::Index => {
+                    "Adding indexes is not in this version yet. TODO: create the index on commit."
+                }
+            }
+            .into();
+        }
+        if reload {
             self.reload_table(index);
         }
     }
+}
+
+fn paint_table_meta(
+    ui: &mut egui::Ui,
+    meta: &super::TableMeta,
+    row_total: Option<u64>,
+    pal: crate::theme::Palette,
+) {
+    let rows = [
+        (
+            "data_size",
+            "integer",
+            meta.data_size
+                .map(format_bytes)
+                .unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "index_size",
+            "integer",
+            meta.index_size
+                .map(format_bytes)
+                .unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "total_size",
+            "integer",
+            meta.total_size
+                .map(format_bytes)
+                .unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "rows",
+            "integer",
+            row_total
+                .map(|count| count.to_string())
+                .unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "comment",
+            "text",
+            if meta.comment.is_empty() {
+                "—".into()
+            } else {
+                meta.comment.clone()
+            },
+        ),
+    ];
+    ScrollArea::vertical()
+        .id_salt("table-meta")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (name, ty, value) in rows {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(name).color(pal.text_faint).size(12.0));
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(ty).color(pal.text_faint).size(11.0));
+                    });
+                });
+                ui.label(
+                    egui::RichText::new(value)
+                        .font(theme::mono(13.0))
+                        .color(pal.text),
+                );
+                ui.add_space(8.0);
+            }
+        });
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if value < MB {
+        format!("{} KB", (value / KB).round() as u64)
+    } else if value < GB {
+        let scaled = value / MB;
+        if (scaled - scaled.round()).abs() < 0.05 {
+            format!("{} MB", scaled.round() as u64)
+        } else {
+            format!("{scaled:.1} MB")
+        }
+    } else {
+        format!("{:.1} GB", value / GB)
+    }
+}
+
+fn footer_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let font = theme::ui(12.5);
+    let color = pal.text;
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+    let width = galley.size().x + 28.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    let fill = if active {
+        pal.elevated
+    } else if response.hovered() {
+        pal.hover
+    } else {
+        pal.button
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, pal.separator),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        rect.left_center() + egui::vec2(14.0, -galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    response
+}
+
+struct PagerHits {
+    prev: egui::Response,
+    gear: egui::Response,
+    next: egui::Response,
+}
+
+fn pager_control(ui: &mut egui::Ui, can_prev: bool, can_next: bool, gear_open: bool) -> PagerHits {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let height = 28.0;
+    let seg = 34.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(seg * 3.0, height), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), pal.button);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, pal.separator),
+        StrokeKind::Inside,
+    );
+    let mut hits = Vec::new();
+    for index in 0..3 {
+        let piece = Rect::from_min_size(
+            egui::pos2(rect.min.x + seg * index as f32, rect.min.y),
+            egui::vec2(seg, height),
+        );
+        if index > 0 {
+            ui.painter().vline(
+                piece.left(),
+                piece.y_range().shrink(6.0),
+                Stroke::new(1.0, pal.separator),
+            );
+        }
+        let response = ui.interact(piece, ui.scope_id().with(("pager", index)), Sense::click());
+        let enabled = match index {
+            0 => can_prev,
+            2 => can_next,
+            _ => true,
+        };
+        if index == 1 && (gear_open || response.hovered()) {
+            ui.painter()
+                .rect_filled(piece.shrink(2.0), CornerRadius::same(6), pal.hover);
+        } else if response.hovered() && enabled {
+            ui.painter()
+                .rect_filled(piece.shrink(2.0), CornerRadius::same(6), pal.hover);
+        }
+        let color = if enabled { pal.text } else { pal.text_faint };
+        let icon_rect = Rect::from_center_size(piece.center(), egui::vec2(16.0, 16.0));
+        let icon = match index {
+            0 => Icon::ChevronLeft,
+            1 => Icon::Sliders,
+            _ => Icon::ChevronRight,
+        };
+        icons::paint(ui.painter(), icon_rect, icon, color);
+        hits.push(response);
+    }
+    PagerHits {
+        prev: hits.remove(0),
+        gear: hits.remove(0),
+        next: hits.remove(0),
+    }
+}
+
+fn mode_control(ui: &mut egui::Ui, current: TableMode) -> Option<TableMode> {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let modes = [TableMode::Data, TableMode::Structure, TableMode::Index];
+    let labels = ["Data", "Structure", "Index"];
+    let height = 28.0;
+    let seg = 88.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(seg * 3.0, height), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), pal.input);
+    let mut picked = None;
+    for (index, mode) in modes.iter().enumerate() {
+        let piece = Rect::from_min_size(
+            egui::pos2(rect.min.x + seg * index as f32, rect.min.y),
+            egui::vec2(seg, height),
+        )
+        .shrink(2.0);
+        let response = ui.interact(
+            piece,
+            ui.scope_id().with(("table-mode", index)),
+            Sense::click(),
+        );
+        if *mode == current {
+            ui.painter()
+                .rect_filled(piece, CornerRadius::same(6), pal.elevated);
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(piece, CornerRadius::same(6), pal.hover);
+        }
+        let color = if *mode == current {
+            pal.text
+        } else {
+            pal.text_muted
+        };
+        ui.painter().text(
+            piece.center(),
+            Align2::CENTER_CENTER,
+            labels[index],
+            theme::semi(12.0),
+            color,
+        );
+        if response.clicked() {
+            picked = Some(*mode);
+        }
+    }
+    picked
+}
+
+fn plus_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let font = theme::ui(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, pal.text);
+    let width = galley.size().x + 40.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    let fill = if response.hovered() {
+        pal.hover
+    } else {
+        pal.button
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, pal.separator),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_min_size(rect.min + egui::vec2(8.0, 6.0), egui::vec2(16.0, 16.0));
+    icons::paint(ui.painter(), icon_rect, Icon::Plus, pal.text);
+    ui.painter().galley(
+        egui::pos2(rect.min.x + 28.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        pal.text,
+    );
+    response
+}
+
+fn small_mark(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), pal.hover);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::ui(14.0),
+        pal.text_muted,
+    );
+    response
+}
+
+fn parse_page(limit: &str, offset: &str) -> Result<(u64, u64), String> {
+    let parsed: u64 = limit
+        .trim()
+        .parse()
+        .map_err(|_| "Limit must be a whole number.".to_string())?;
+    if parsed == 0 || parsed > 100_000 {
+        return Err("Limit must be between 1 and 100000.".into());
+    }
+    let parsed_offset = if offset.trim().is_empty() {
+        0
+    } else {
+        offset
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Offset must be a whole number.".to_string())?
+    };
+    Ok((parsed, parsed_offset))
 }
 
 fn strip_button(ui: &mut egui::Ui, label: &str, primary: bool) -> egui::Response {
@@ -1168,7 +1831,7 @@ fn status_pill(ui: &mut egui::Ui, text: &str, production: bool, pal: Palette) {
     );
 }
 
-fn pill_text(config: &ConnectionConfig, state: Option<&LiveState>) -> String {
+fn pill_text(config: &ConnectionConfig, state: Option<&LiveState>, object: Option<&str>) -> String {
     let env = config.environment.label().to_ascii_uppercase();
     let engine = match config.engine {
         EngineKind::Postgres => "PostgreSQL",
@@ -1205,6 +1868,10 @@ fn pill_text(config: &ConnectionConfig, state: Option<&LiveState>) -> String {
         Some(LiveState::Connecting) => text.push_str(" : connecting"),
         Some(LiveState::Failed(_)) => text.push_str(" : failed"),
         Some(LiveState::Connected) | None => {}
+    }
+    if let Some(object) = object.map(str::trim).filter(|name| !name.is_empty()) {
+        text.push_str(" : ");
+        text.push_str(object);
     }
     text
 }

@@ -28,6 +28,7 @@ pub enum Icon {
     History,
     Query,
     Import,
+    Sliders,
 }
 
 pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -191,6 +192,14 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             line(painter, rect, 0.5, 0.14, 0.5, 0.62, stroke);
             line(painter, rect, 0.34, 0.46, 0.5, 0.64, stroke);
             line(painter, rect, 0.66, 0.46, 0.5, 0.64, stroke);
+        }
+        Icon::Sliders => {
+            line(painter, rect, 0.16, 0.28, 0.84, 0.28, stroke);
+            line(painter, rect, 0.16, 0.50, 0.84, 0.50, stroke);
+            line(painter, rect, 0.16, 0.72, 0.84, 0.72, stroke);
+            painter.circle_filled(at(rect, 0.64, 0.28), rect.width() * 0.09, color);
+            painter.circle_filled(at(rect, 0.36, 0.50), rect.width() * 0.09, color);
+            painter.circle_filled(at(rect, 0.72, 0.72), rect.width() * 0.09, color);
         }
     }
 }

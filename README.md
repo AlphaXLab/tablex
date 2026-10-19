@@ -35,7 +35,7 @@ Passwords are in that JSON file today. The same file stores the theme (`dark` or
 
 The window opens on a connection manager: saved connections are grouped, each row has an engine badge (`Pg`, `Ms`, `Sl`) and an environment tag (`local`, `development`, `staging`, `production`). Double-click or Enter connects. Production connections tint the workspace status pill. Backup and Restore copy a SQLite file to and from a `.bak` beside it; server dumps are not in this version.
 
-Once connected, the workspace has a sidebar (Items, Queries, History) and a field inspector. A table opens as its own grid. **SQL Query** is a separate center view: the editor on top, a strip with the caret position, row limit, Beautify, and Run Current, then the result grid and that query's statement log underneath. Table grids do not keep a SQL console docked under them. Toolbar buttons show or hide the sidebar and the inspector.
+Once connected, the workspace has a sidebar (Items, Queries, History) and a field inspector. A table opens as its own grid. Under the grid, a footer has **Filters**, **Columns**, a pager (`<`, limit/offset, `>`), and the row count. The next strip switches **Data**, **Structure**, and **Index**, and offers **+ Row** (or **+ Column** / **+ Index**). A statement log under that strip shows the SQL that loaded the table. **SQL Query** stays a separate center view: the editor on top, a strip with the caret position, row limit, Beautify, and Run Current, then results and that query's own log. The SQL editor is not docked under table grids. Toolbar buttons show or hide the sidebar and the inspector.
 
 **TODO:** store secrets in the OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service) and keep only an id in the JSON file.
 
@@ -72,7 +72,9 @@ sqlite:///absolute/path/to/file.db
 
 Do not commit real passwords. The app does not ship credentials.
 
-After connecting, Items lists tables and views. Click a relation to open a paged grid (50/100/200/500 rows). Drag a column edge to resize it. Select a row to fill the inspector. The toolbar SQL button, **New query**, or the Queries sidebar opens an SQL Query tab on the current connection. Run Current executes the statement at the caret. The row limit is **No limit**, 100, 500, 1,000, or 5,000. Beautify rewrites the editor text. Each query tab keeps its own statement log; History still lists statements from the session.
+After connecting, Items lists tables and views. Click a relation to open a grid. The default page is 300 rows. The gear between the page arrows edits **Limit** and **Offset**, and **Go** reloads with that page. **Filters** (Ctrl/Cmd+F) builds a WHERE clause from column, operator (`=`, `<>`, `<`, `>`, Contains, IS NULL, IS NOT NULL), and value. Checked rows are ANDed when you press Apply. Clear reloads the full table. **Columns** (Ctrl/Cmd+Alt+F) shows or hides columns; Clear selects every column and Apply reloads. Click a column header to sort descending, then ascending, then clear the sort. Structure loads column name, type, nullability, default, and key hints. Index lists the table's indexes. Both are read-only in this version. **+ Row**, **+ Column**, and **+ Index** are visible and report that writing is not in this version yet. With no row selected, the inspector shows table size, row count, and comment. Select a row to see its fields. The status pill includes the open table or query name. History lists statements from the session.
+
+The toolbar SQL button, **New query**, or the Queries sidebar opens an SQL Query tab on the current connection. Run Current executes the statement at the caret. The row limit is **No limit**, 100, 500, 1,000, or 5,000. Beautify rewrites the editor text. Each query tab keeps its own statement log.
 
 ### Import
 

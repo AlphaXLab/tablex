@@ -12,12 +12,18 @@ use crate::theme::{self, Palette};
 
 const INDEX_W: f32 = 46.0;
 
+pub struct GridOutput {
+    pub selected: Option<usize>,
+    pub header_clicked: Option<String>,
+}
+
 pub fn data_grid(
     ui: &mut egui::Ui,
     tab_id: u64,
     result: &ResultSet,
     selected: Option<usize>,
-) -> Option<usize> {
+    sort: Option<(&str, bool)>,
+) -> GridOutput {
     let pal = theme::palette(ui.visuals().dark_mode);
     if result.columns.is_empty() && result.rows.is_empty() {
         ui.label(
@@ -25,7 +31,10 @@ pub fn data_grid(
                 .color(pal.text_faint)
                 .size(12.5),
         );
-        return selected;
+        return GridOutput {
+            selected,
+            header_clicked: None,
+        };
     }
 
     // The caller sizes this `Ui` with an explicit rect. `max_rect` is that rect;
@@ -40,7 +49,10 @@ pub fn data_grid(
     let header_rect = Rect::from_min_size(area.min, egui::vec2(area.width(), theme::HEADER_H));
     let body_rect = Rect::from_min_max(egui::pos2(area.min.x, header_rect.max.y), area.max);
     if header_rect.width() < 2.0 || body_rect.height() < 2.0 {
-        return selected;
+        return GridOutput {
+            selected,
+            header_clicked: None,
+        };
     }
 
     ui.painter()
@@ -80,18 +92,22 @@ pub fn data_grid(
             extend_sheet(ui, &widths, viewport.height(), row_count, pal);
         });
 
-    paint_header(
+    let header_clicked = paint_header(
         ui,
         header_rect,
         tab_id,
         result,
         &mut widths,
         output.state.clamped_offset().x,
+        sort,
         pal,
     );
 
     ui.data_mut(|data| data.insert_temp(width_id, widths));
-    selection
+    GridOutput {
+        selected: selection,
+        header_clicked,
+    }
 }
 
 /// Column titles are painted into the header bar itself. A nested scroll area
@@ -103,8 +119,9 @@ fn paint_header(
     result: &ResultSet,
     widths: &mut [f32],
     scroll_x: f32,
+    sort: Option<(&str, bool)>,
     pal: Palette,
-) {
+) -> Option<String> {
     let mut painter = ui.painter().clone();
     painter.set_clip_rect(header_rect);
 
@@ -129,18 +146,24 @@ fn paint_header(
     );
     painter.set_clip_rect(columns_clip);
     let mut x = columns_clip.min.x - scroll_x;
+    let mut header_clicked = None;
     for (index, column) in result.columns.iter().enumerate() {
         let width = widths.get(index).copied().unwrap_or(120.0);
         let rect = Rect::from_min_size(
             egui::pos2(x, header_rect.min.y),
             egui::vec2(width, theme::HEADER_H),
         );
+        let mark = match sort {
+            Some((name, true)) if name == column.name => " ↓",
+            Some((name, false)) if name == column.name => " ↑",
+            _ => "",
+        };
         let mut text_painter = painter.clone();
         text_painter.set_clip_rect(rect.intersect(columns_clip).shrink2(egui::vec2(8.0, 0.0)));
         text_painter.text(
             rect.left_center() + egui::vec2(8.0, 0.0),
             Align2::LEFT_CENTER,
-            &column.name,
+            format!("{}{mark}", column.name),
             theme::semi(12.0),
             pal.text,
         );
@@ -168,16 +191,25 @@ fn paint_header(
                 *slot = (*slot + response.drag_delta().x).clamp(64.0, 640.0);
             }
         }
+        let click_rect = Rect::from_min_max(
+            rect.min,
+            egui::pos2((rect.right() - 7.0).max(rect.left()), rect.max.y),
+        )
+        .intersect(columns_clip);
+        let response = ui.interact(
+            click_rect,
+            ui.scope_id().with(("col-head", tab_id, index)),
+            Sense::click(),
+        );
+        if response.clicked() {
+            header_clicked = Some(column.name.clone());
+        }
         if !column.type_name.is_empty() {
-            ui.interact(
-                rect.intersect(columns_clip),
-                ui.scope_id().with(("col-tip", tab_id, index)),
-                Sense::hover(),
-            )
-            .on_hover_text(&column.type_name);
+            response.on_hover_text(&column.type_name);
         }
         x += width;
     }
+    header_clicked
 }
 
 fn extend_sheet(

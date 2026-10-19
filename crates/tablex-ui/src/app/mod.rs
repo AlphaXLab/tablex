@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use tablex_core::{
-    demo_database_path, parse_connection_url, ConnectionConfig, ConnectionStore, EngineKind,
-    Environment, RelationInfo, ResultSet, SslMode, ThemePreference,
+    demo_database_path, parse_connection_url, qualified_name, CellValue, ConnectionConfig,
+    ConnectionStore, EngineKind, Environment, RelationInfo, ResultSet, SslMode, ThemePreference,
 };
 use tablex_engine::{EngineEvent, EngineHandle};
 use uuid::Uuid;
@@ -14,6 +14,7 @@ use crate::theme;
 
 mod form;
 mod import;
+mod table_sql;
 mod welcome;
 mod workspace;
 
@@ -126,6 +127,13 @@ enum TabKind {
     Table,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableMode {
+    Data,
+    Structure,
+    Index,
+}
+
 struct Tab {
     id: u64,
     kind: TabKind,
@@ -146,8 +154,47 @@ struct Tab {
     cursor: usize,
     /// `None` means the query runs without a row cap ("No limit").
     row_limit: Option<u64>,
-    /// Statements run from this SQL Query tab. Table tabs leave it empty.
+    /// Statements for this tab. Query tabs log what they run. Table tabs log the SQL that loaded the grid.
     log: Vec<ConsoleEntry>,
+    count_request: u64,
+    meta_request: u64,
+    row_total: Option<u64>,
+    meta: TableMeta,
+    mode: TableMode,
+    filters: Vec<table_sql::RowFilter>,
+    /// Checked filters copied in when the user presses Apply. These shape WHERE.
+    applied_filters: Vec<table_sql::RowFilter>,
+    filters_open: bool,
+    columns_open: bool,
+    /// Hidden-column draft inside the Columns panel. Apply copies it onto `hidden_columns`.
+    column_draft: Vec<String>,
+    limit_open: bool,
+    limit_draft: String,
+    offset_draft: String,
+    sort_column: Option<String>,
+    /// TablePlus cycles descending, then ascending, then off.
+    sort_desc: bool,
+    known_columns: Vec<String>,
+    hidden_columns: Vec<String>,
+}
+
+#[derive(Clone)]
+struct TableMeta {
+    data_size: Option<u64>,
+    index_size: Option<u64>,
+    total_size: Option<u64>,
+    comment: String,
+}
+
+impl Default for TableMeta {
+    fn default() -> Self {
+        Self {
+            data_size: None,
+            index_size: None,
+            total_size: None,
+            comment: String::new(),
+        }
+    }
 }
 
 struct FormState {
@@ -448,12 +495,40 @@ impl TableXApp {
                     outcome,
                     elapsed_ms,
                 } => {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| tab.count_request == request_id && request_id != 0)
+                    {
+                        tab.row_total = first_count(&outcome.result);
+                        continue;
+                    }
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| tab.meta_request == request_id && request_id != 0)
+                    {
+                        apply_table_meta(&mut tab.meta, &outcome.result);
+                        continue;
+                    }
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.request == request_id) {
                         tab.loading = false;
                         tab.error = None;
                         tab.message = outcome.message.clone();
                         tab.result = outcome.result;
                         tab.elapsed_ms = Some(elapsed_ms);
+                        if tab.kind == TabKind::Table
+                            && tab.mode == TableMode::Data
+                            && (tab.known_columns.is_empty() || tab.hidden_columns.is_empty())
+                        {
+                            if let Some(set) = tab.result.as_ref() {
+                                tab.known_columns = set
+                                    .columns
+                                    .iter()
+                                    .map(|column| column.name.clone())
+                                    .collect();
+                            }
+                        }
                         self.status = format!("{} · {elapsed_ms} ms", tab.message);
                     }
                 }
@@ -461,17 +536,44 @@ impl TableXApp {
                     request_id,
                     message,
                 } => {
+                    let meta_connection = self.tabs.iter().find_map(|tab| {
+                        if request_id != 0 && tab.meta_request == request_id {
+                            tab.connection_id
+                        } else {
+                            None
+                        }
+                    });
+                    let count_only = meta_connection.is_none()
+                        && self
+                            .tabs
+                            .iter()
+                            .any(|tab| request_id != 0 && tab.count_request == request_id);
+                    if meta_connection.is_some() || count_only {
+                        if let Some(id) = meta_connection {
+                            let path = self
+                                .store
+                                .get(id)
+                                .filter(|config| config.engine == EngineKind::Sqlite)
+                                .map(|config| config.file_path.clone());
+                            if let Some(tab) = self
+                                .tabs
+                                .iter_mut()
+                                .find(|tab| tab.meta_request == request_id)
+                            {
+                                fill_sqlite_file_size(path.as_deref(), &mut tab.meta);
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.request == request_id) {
                         tab.loading = false;
                         tab.error = Some(message.clone());
                         tab.elapsed_ms = None;
-                        if tab.kind == TabKind::Query {
-                            tab.log.push(ConsoleEntry {
-                                at: timestamp_now(),
-                                sql: format!("-- {message}"),
-                                failed: true,
-                            });
-                        }
+                        tab.log.push(ConsoleEntry {
+                            at: timestamp_now(),
+                            sql: format!("-- {message}"),
+                            failed: true,
+                        });
                     }
                     self.push_log(format!("-- {message}"), true);
                     self.status = message;
@@ -497,19 +599,55 @@ impl TableXApp {
     }
 
     fn handle_shortcut(&mut self) {
-        let pressed = self.ctx.input_mut(|input| {
+        let run = self.ctx.input_mut(|input| {
             input.consume_shortcut(&egui::KeyboardShortcut::new(
                 egui::Modifiers::COMMAND,
                 egui::Key::Enter,
             ))
         });
-        if !pressed || self.tabs.is_empty() {
+        // Alt is checked first. A plain Cmd/Ctrl+F match also accepts an extra Alt.
+        let columns_key = self.ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+                egui::Key::F,
+            ))
+        });
+        let filters_key = self.ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::F,
+            ))
+        });
+        let escape = self
+            .ctx
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if self.tabs.is_empty() {
             return;
         }
         let index = self.active_tab.min(self.tabs.len() - 1);
-        match self.tabs[index].kind {
-            TabKind::Query => self.run_query(index),
-            TabKind::Table => self.reload_table(index),
+        if run {
+            match self.tabs[index].kind {
+                TabKind::Query => self.run_query(index),
+                TabKind::Table => self.reload_table(index),
+            }
+        }
+        if self.tabs[index].kind == TabKind::Table {
+            if columns_key {
+                let open = !self.tabs[index].columns_open;
+                self.tabs[index].columns_open = open;
+                if open {
+                    self.tabs[index].column_draft = self.tabs[index].hidden_columns.clone();
+                }
+            }
+            if filters_key {
+                self.tabs[index].filters_open = !self.tabs[index].filters_open;
+                self.ensure_filter_row(index);
+            }
+            if escape {
+                self.tabs[index].filters_open = false;
+                self.tabs[index].columns_open = false;
+                self.tabs[index].limit_open = false;
+            }
         }
     }
 
@@ -772,7 +910,7 @@ impl TableXApp {
             sql: String::new(),
             schema: schema.to_string(),
             table: table.to_string(),
-            limit: 100,
+            limit: 300,
             offset: 0,
             request: 0,
             loading: false,
@@ -783,6 +921,23 @@ impl TableXApp {
             cursor: 0,
             row_limit: None,
             log: Vec::new(),
+            count_request: 0,
+            meta_request: 0,
+            row_total: None,
+            meta: TableMeta::default(),
+            mode: TableMode::Data,
+            filters: Vec::new(),
+            applied_filters: Vec::new(),
+            filters_open: false,
+            columns_open: false,
+            column_draft: Vec::new(),
+            limit_open: false,
+            limit_draft: String::new(),
+            offset_draft: String::new(),
+            sort_column: None,
+            sort_desc: true,
+            known_columns: Vec::new(),
+            hidden_columns: Vec::new(),
         });
         self.active_tab = self.tabs.len() - 1;
         let index = self.active_tab;
@@ -810,6 +965,23 @@ impl TableXApp {
             cursor: 0,
             row_limit: None,
             log: Vec::new(),
+            count_request: 0,
+            meta_request: 0,
+            row_total: None,
+            meta: TableMeta::default(),
+            mode: TableMode::Data,
+            filters: Vec::new(),
+            applied_filters: Vec::new(),
+            filters_open: false,
+            columns_open: false,
+            column_draft: Vec::new(),
+            limit_open: false,
+            limit_draft: String::new(),
+            offset_draft: String::new(),
+            sort_column: None,
+            sort_desc: true,
+            known_columns: Vec::new(),
+            hidden_columns: Vec::new(),
         });
         self.active_tab = self.tabs.len() - 1;
     }
@@ -849,12 +1021,54 @@ impl TableXApp {
             cursor: 0,
             row_limit: None,
             log: Vec::new(),
+            count_request: 0,
+            meta_request: 0,
+            row_total: None,
+            meta: TableMeta::default(),
+            mode: TableMode::Data,
+            filters: Vec::new(),
+            applied_filters: Vec::new(),
+            filters_open: false,
+            columns_open: false,
+            column_draft: Vec::new(),
+            limit_open: false,
+            limit_draft: String::new(),
+            offset_draft: String::new(),
+            sort_column: None,
+            sort_desc: true,
+            known_columns: Vec::new(),
+            hidden_columns: Vec::new(),
         });
         self.active_tab = self.tabs.len() - 1;
         self.screen = Screen::Workspace;
         self.sidebar_tab = SidebarTab::Queries;
         if connection_id.is_none() {
             self.status = "Query tab is not attached to a live connection yet".into();
+        }
+    }
+
+    fn ensure_filter_row(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if !tab.filters_open || !tab.filters.is_empty() {
+            return;
+        }
+        let column = tab.known_columns.first().cloned().unwrap_or_default();
+        tab.filters.push(table_sql::RowFilter::new(column));
+    }
+
+    fn cycle_sort(&mut self, index: usize, column: &str) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if tab.sort_column.as_deref() != Some(column) {
+            tab.sort_column = Some(column.to_string());
+            tab.sort_desc = true;
+        } else if tab.sort_desc {
+            tab.sort_desc = false;
+        } else {
+            tab.sort_column = None;
         }
     }
 
@@ -870,23 +1084,99 @@ impl TableXApp {
             self.tabs[index].loading = false;
             return;
         }
+        let tab_id = tab.id;
+        let schema = tab.schema.clone();
+        let table = tab.table.clone();
+        let limit = tab.limit.max(1);
+        let offset = tab.offset;
+        let mode = tab.mode;
+        let hidden = tab.hidden_columns.clone();
+        let columns = tab.known_columns.clone();
+        let filters = tab.applied_filters.clone();
+        let sort_column = tab.sort_column.clone();
+        let sort_desc = tab.sort_desc;
+        let config = self.store.get(connection_id).cloned();
+        let engine = config
+            .as_ref()
+            .map(|config| config.engine)
+            .unwrap_or(EngineKind::Sqlite);
+        let meta_schema = if engine == EngineKind::Mysql && schema.is_empty() {
+            config
+                .as_ref()
+                .map(|config| config.database.clone())
+                .unwrap_or_default()
+        } else {
+            schema.clone()
+        };
+        let count_filters: &[table_sql::RowFilter] = if mode == TableMode::Data {
+            &filters
+        } else {
+            &[]
+        };
+        let load_sql = match mode {
+            TableMode::Data => table_sql::table_select_sql(
+                engine,
+                &schema,
+                &table,
+                &columns,
+                &hidden,
+                &filters,
+                sort_column.as_deref(),
+                sort_desc,
+                limit,
+                offset,
+            ),
+            TableMode::Structure => table_sql::structure_sql(engine, &meta_schema, &table),
+            TableMode::Index => table_sql::index_sql(engine, &meta_schema, &table),
+        };
+        let Some(load_sql) = load_sql else {
+            self.tabs[index].error =
+                Some("Could not build the table query. Choose at least one column.".into());
+            self.tabs[index].loading = false;
+            return;
+        };
+        let count_sql = table_sql::table_count_sql(engine, &schema, &table, count_filters);
+        let meta_sql = table_meta_sql(engine, &meta_schema, &table);
         let request = self.alloc_request();
-        let schema = self.tabs[index].schema.clone();
-        let table = self.tabs[index].table.clone();
-        let limit = self.tabs[index].limit;
-        let offset = self.tabs[index].offset;
+        let count_request = self.alloc_request();
+        let meta_request = self.alloc_request();
+        self.selected_rows.remove(&tab_id);
         self.tabs[index].request = request;
+        self.tabs[index].count_request = count_request;
+        self.tabs[index].meta_request = meta_request;
         self.tabs[index].loading = true;
         self.tabs[index].error = None;
-        let sql = if schema.is_empty() {
-            format!("SELECT * FROM {table} LIMIT {limit} OFFSET {offset};")
-        } else {
-            format!("SELECT * FROM {schema}.{table} LIMIT {limit} OFFSET {offset};")
+        self.note_table_sql(index, &load_sql);
+        if let Some(sql) = &count_sql {
+            self.note_table_sql(index, sql);
+        }
+        if let Some(sql) = &meta_sql {
+            self.note_table_sql(index, sql);
+        }
+        let max_rows = match mode {
+            TableMode::Data => limit,
+            TableMode::Structure | TableMode::Index => 500,
         };
-        self.push_log(sql, false);
         self.engine
-            .fetch_table(request, connection_id, schema, table, limit, offset);
+            .execute(request, connection_id, load_sql, max_rows);
+        if let Some(sql) = count_sql {
+            self.engine.execute(count_request, connection_id, sql, 1);
+        }
+        if let Some(sql) = meta_sql {
+            self.engine.execute(meta_request, connection_id, sql, 1);
+        }
         self.request_tick();
+    }
+
+    fn note_table_sql(&mut self, index: usize, sql: &str) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.log.push(ConsoleEntry {
+                at: timestamp_now(),
+                sql: sql.to_string(),
+                failed: false,
+            });
+        }
+        self.push_log(sql, false);
     }
 
     fn run_query(&mut self, index: usize) {
@@ -1009,6 +1299,105 @@ impl eframe::App for TableXApp {
 }
 
 /// Statement that contains the caret, or the nearest one when the caret sits in a gap.
+fn first_count(result: &Option<ResultSet>) -> Option<u64> {
+    let cell = result.as_ref()?.rows.first()?.first()?;
+    match cell {
+        CellValue::Text(text) => text.trim().replace(',', "").parse().ok(),
+        CellValue::Null => None,
+    }
+}
+
+fn apply_table_meta(meta: &mut TableMeta, result: &Option<ResultSet>) {
+    let Some(set) = result.as_ref() else {
+        return;
+    };
+    let Some(row) = set.rows.first() else {
+        return;
+    };
+    for (column, cell) in set.columns.iter().zip(row.iter()) {
+        let text = match cell {
+            CellValue::Text(text) => text.trim().to_string(),
+            CellValue::Null => String::new(),
+        };
+        let size = if text.is_empty() {
+            None
+        } else {
+            text.replace(',', "").parse::<u64>().ok()
+        };
+        match column.name.to_ascii_lowercase().as_str() {
+            "data_size" => meta.data_size = size,
+            "index_size" => meta.index_size = size,
+            "total_size" => meta.total_size = size,
+            "comment" => meta.comment = text,
+            _ => {}
+        }
+    }
+}
+
+fn fill_sqlite_file_size(path: Option<&str>, meta: &mut TableMeta) {
+    let Some(path) = path.filter(|path| !path.is_empty()) else {
+        return;
+    };
+    let Ok(info) = std::fs::metadata(path) else {
+        return;
+    };
+    let bytes = info.len();
+    if meta.data_size.is_none() {
+        meta.data_size = Some(bytes);
+    }
+    if meta.index_size.is_none() {
+        meta.index_size = Some(0);
+    }
+    if meta.total_size.is_none() {
+        meta.total_size = Some(bytes);
+    }
+}
+
+fn sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Engine-specific size and comment query. Identifiers and literals are quoted.
+fn table_meta_sql(engine: EngineKind, schema: &str, table: &str) -> Option<String> {
+    match engine {
+        EngineKind::Sqlite => {
+            let name = sql_literal(table);
+            Some(format!(
+                "SELECT \
+                 (SELECT SUM(pgsize) FROM dbstat WHERE name = {name}) AS data_size, \
+                 (SELECT SUM(pgsize) FROM dbstat WHERE name IN \
+                    (SELECT name FROM sqlite_master WHERE tbl_name = {name} AND type = 'index')) AS index_size, \
+                 (SELECT SUM(pgsize) FROM dbstat WHERE name = {name} OR name IN \
+                    (SELECT name FROM sqlite_master WHERE tbl_name = {name} AND type = 'index')) AS total_size, \
+                 '' AS comment"
+            ))
+        }
+        EngineKind::Postgres => {
+            let qualified = qualified_name(engine, schema, table).ok()?;
+            let lit = sql_literal(&qualified);
+            Some(format!(
+                "SELECT pg_relation_size({lit}::regclass) AS data_size, \
+                 pg_indexes_size({lit}::regclass) AS index_size, \
+                 pg_total_relation_size({lit}::regclass) AS total_size, \
+                 obj_description({lit}::regclass) AS comment"
+            ))
+        }
+        EngineKind::Mysql => {
+            if schema.is_empty() {
+                return None;
+            }
+            let schema_lit = sql_literal(schema);
+            let table_lit = sql_literal(table);
+            Some(format!(
+                "SELECT DATA_LENGTH AS data_size, INDEX_LENGTH AS index_size, \
+                 DATA_LENGTH + IFNULL(INDEX_LENGTH, 0) AS total_size, TABLE_COMMENT AS comment \
+                 FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = {schema_lit} AND TABLE_NAME = {table_lit}"
+            ))
+        }
+    }
+}
+
 fn statement_at(sql: &str, cursor: usize) -> String {
     let chars: Vec<char> = sql.chars().collect();
     let mut ranges = Vec::new();
@@ -1335,7 +1724,8 @@ fn file_name(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{beautify_sql, cursor_status, statement_at};
+    use super::{beautify_sql, cursor_status, statement_at, table_meta_sql};
+    use tablex_core::EngineKind;
 
     #[test]
     fn current_statement_follows_the_caret() {
@@ -1352,6 +1742,23 @@ mod tests {
     fn cursor_status_counts_lines() {
         assert_eq!(cursor_status("ab\ncd", 0), (1, 1, 0));
         assert_eq!(cursor_status("ab\ncd", 3), (2, 1, 3));
+    }
+
+    #[test]
+    fn table_meta_sql_is_scoped_to_the_engine() {
+        let sqlite = table_meta_sql(EngineKind::Sqlite, "main", "customers").unwrap();
+        assert!(sqlite.contains("dbstat"));
+        assert!(sqlite.contains("'customers'"));
+        assert!(!sqlite.contains("information_schema"));
+
+        let mysql = table_meta_sql(EngineKind::Mysql, "shop", "orders").unwrap();
+        assert!(mysql.contains("information_schema.TABLES"));
+        assert!(mysql.contains("'shop'"));
+        assert!(mysql.contains("'orders'"));
+
+        let postgres = table_meta_sql(EngineKind::Postgres, "public", "orders").unwrap();
+        assert!(postgres.contains("pg_total_relation_size"));
+        assert!(postgres.contains("\"public\".\"orders\""));
     }
 
     #[test]
