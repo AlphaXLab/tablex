@@ -32,6 +32,15 @@ impl EngineKind {
         }
     }
 
+    /// Two-letter mark drawn inside the round engine badge.
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Postgres => "Pg",
+            Self::Mysql => "Ms",
+            Self::Sqlite => "Sl",
+        }
+    }
+
     pub fn default_port(self) -> u16 {
         match self {
             Self::Postgres => 5432,
@@ -70,6 +79,43 @@ impl SslMode {
     }
 }
 
+/// Where a saved connection is used. The tag is colored in the connection list,
+/// and `production` tints the workspace so a live database is obvious.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Environment {
+    Local,
+    Development,
+    Staging,
+    Production,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self::Local
+    }
+}
+
+impl Environment {
+    pub fn all() -> [Self; 4] {
+        [
+            Self::Local,
+            Self::Development,
+            Self::Staging,
+            Self::Production,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Development => "development",
+            Self::Staging => "staging",
+            Self::Production => "production",
+        }
+    }
+}
+
 /// A named connection. Passwords are part of the struct so the session can
 /// log in; [`Debug`] redacts them. Persistence is a separate concern — see
 /// [`crate::ConnectionStore`].
@@ -78,6 +124,11 @@ pub struct ConnectionConfig {
     pub id: Uuid,
     pub name: String,
     pub engine: EngineKind,
+    /// Connection-manager group, such as "Local" or "Production".
+    #[serde(default = "default_group")]
+    pub group: String,
+    #[serde(default)]
+    pub environment: Environment,
     #[serde(default = "localhost")]
     pub host: String,
     #[serde(default)]
@@ -101,12 +152,18 @@ fn localhost() -> String {
     "localhost".to_string()
 }
 
+fn default_group() -> String {
+    "Connections".to_string()
+}
+
 impl ConnectionConfig {
     pub fn new(name: impl Into<String>, engine: EngineKind) -> Self {
         Self {
             id: Uuid::new_v4(),
             name: name.into(),
             engine,
+            group: default_group(),
+            environment: Environment::Local,
             host: "localhost".to_string(),
             port: engine.default_port(),
             username: String::new(),
@@ -124,6 +181,42 @@ impl ConnectionConfig {
         config.port = 0;
         config
     }
+
+    pub fn group_label(&self) -> String {
+        let trimmed = self.group.trim();
+        if trimmed.is_empty() {
+            "Connections".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Host, database, or file path shown under the connection name.
+    pub fn subtitle(&self) -> String {
+        match self.engine {
+            EngineKind::Sqlite => {
+                if self.file_path.trim().is_empty() {
+                    "SQLite".to_string()
+                } else {
+                    self.file_path.clone()
+                }
+            }
+            EngineKind::Postgres | EngineKind::Mysql => {
+                let host = if self.host.trim().is_empty() {
+                    "localhost".to_string()
+                } else if self.port == 0 {
+                    self.host.clone()
+                } else {
+                    format!("{}:{}", self.host, self.port)
+                };
+                if self.database.trim().is_empty() {
+                    host
+                } else {
+                    format!("{host} · {}", self.database.trim())
+                }
+            }
+        }
+    }
 }
 
 impl fmt::Debug for ConnectionConfig {
@@ -132,6 +225,8 @@ impl fmt::Debug for ConnectionConfig {
             .field("id", &self.id)
             .field("name", &self.name)
             .field("engine", &self.engine)
+            .field("group", &self.group)
+            .field("environment", &self.environment)
             .field("host", &self.host)
             .field("port", &self.port)
             .field("username", &self.username)
@@ -141,5 +236,39 @@ impl fmt::Debug for ConnectionConfig {
             .field("file_path", &self.file_path)
             .field("create_if_missing", &self.create_if_missing)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_json_defaults_group_and_environment() {
+        let json = r#"{
+            "id": "7b1b4b2a-6c1e-4d3a-9f0e-1234567890ab",
+            "name": "shop",
+            "engine": "postgres"
+        }"#;
+        let config: ConnectionConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.group, "Connections");
+        assert_eq!(config.environment, Environment::Local);
+        assert_eq!(config.host, "localhost");
+        assert_eq!(config.engine.badge(), "Pg");
+    }
+
+    #[test]
+    fn subtitle_uses_the_file_or_the_server_target() {
+        let sqlite = ConnectionConfig::sqlite("demo", "/tmp/tablex-demo.db");
+        assert_eq!(sqlite.subtitle(), "/tmp/tablex-demo.db");
+        assert_eq!(sqlite.group_label(), "Connections");
+
+        let mut server = ConnectionConfig::new("shop", EngineKind::Mysql);
+        server.host = "127.0.0.1".into();
+        server.port = 3306;
+        server.database = "shop".into();
+        assert_eq!(server.subtitle(), "127.0.0.1:3306 · shop");
+        assert_eq!(server.engine.badge(), "Ms");
+        assert_eq!(EngineKind::Sqlite.badge(), "Sl");
     }
 }

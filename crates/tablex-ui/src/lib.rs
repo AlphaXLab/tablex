@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod grid;
 mod highlight;
+mod icons;
 mod theme;
+mod widgets;
 
 pub use app::TableXApp;
