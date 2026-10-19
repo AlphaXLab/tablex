@@ -138,7 +138,7 @@ impl TableXApp {
                     }
                 });
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if widgets::icon_button(
                         ui,
                         Icon::SidebarRight,
@@ -339,7 +339,9 @@ impl TableXApp {
                 egui::vec2(search_w, 32.0),
                 Layout::top_down(egui::Align::Min),
                 |ui| {
-                    widgets::search_field(ui, &mut self.item_filter, "Search for item...");
+                    let grab = self.focus_item_search;
+                    self.focus_item_search = false;
+                    widgets::search_field(ui, &mut self.item_filter, "Search for item...", grab);
                 },
             );
             let filter_button =
@@ -713,7 +715,7 @@ impl TableXApp {
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
-        widgets::search_field(ui, &mut self.field_filter, "Search for field…");
+        widgets::search_field(ui, &mut self.field_filter, "Search for field…", false);
         ui.add_space(8.0);
         let rect = ui.available_rect_before_wrap();
         ui.painter()
@@ -916,8 +918,14 @@ impl TableXApp {
         let loading = self.tabs[index].loading;
         let selected = self.selected_rows.get(&tab_id).copied();
 
-        if has_rows {
-            let log_h = (lower.height() * 0.34).clamp(108.0, 220.0);
+        let show_results = self.show_results && has_rows;
+        let show_log = self.show_log;
+        if show_results {
+            let log_h = if show_log {
+                (lower.height() * 0.34).clamp(108.0, 220.0)
+            } else {
+                0.0
+            };
             let grid_rect =
                 Rect::from_min_max(lower.min, egui::pos2(lower.max.x, lower.max.y - log_h));
             let log_rect = Rect::from_min_max(egui::pos2(lower.min.x, grid_rect.max.y), lower.max);
@@ -948,8 +956,10 @@ impl TableXApp {
                     self.selected_rows.insert(tab_id, row);
                 }
             }
-            let mut log = ui.new_child(UiBuilder::new().max_rect(log_rect));
-            self.statement_log(&mut log, index);
+            if show_log {
+                let mut log = ui.new_child(UiBuilder::new().max_rect(log_rect));
+                self.statement_log(&mut log, index);
+            }
         } else {
             let banner_h = if error.is_some() || loading {
                 36.0
@@ -971,10 +981,12 @@ impl TableXApp {
                     });
                 }
             }
-            let log_rect =
-                Rect::from_min_max(egui::pos2(lower.min.x, lower.min.y + banner_h), lower.max);
-            let mut log = ui.new_child(UiBuilder::new().max_rect(log_rect));
-            self.statement_log(&mut log, index);
+            if show_log {
+                let log_rect =
+                    Rect::from_min_max(egui::pos2(lower.min.x, lower.min.y + banner_h), lower.max);
+                let mut log = ui.new_child(UiBuilder::new().max_rect(log_rect));
+                self.statement_log(&mut log, index);
+            }
         }
         let _ = pal;
     }
@@ -1174,9 +1186,13 @@ impl TableXApp {
             0.0
         };
         let banner_h = if error.is_some() { 40.0 } else { 0.0 };
-        let mut log_h = (avail.height() * 0.30).clamp(132.0, 250.0);
+        let mut log_h = if self.show_log {
+            (avail.height() * 0.30).clamp(132.0, 250.0)
+        } else {
+            0.0
+        };
         let chrome = banner_h + columns_h + filters_h + footer_h + mode_h + 72.0;
-        if chrome + log_h > avail.height() {
+        if self.show_log && chrome + log_h > avail.height() {
             log_h = (avail.height() - chrome).max(88.0);
         }
 
@@ -1490,8 +1506,10 @@ impl TableXApp {
             });
         }
 
-        let mut log = ui.new_child(UiBuilder::new().max_rect(log_rect));
-        self.statement_log(&mut log, index);
+        if log_h > 0.0 {
+            let mut log = ui.new_child(UiBuilder::new().max_rect(log_rect));
+            self.statement_log(&mut log, index);
+        }
 
         if filters_clicked {
             filters_open = !filters_open;

@@ -167,6 +167,11 @@ impl ImportState {
 }
 
 impl TableXApp {
+    pub(super) fn open_import_kind(&mut self, kind: SourceKind) {
+        self.import.source_kind = kind;
+        self.open_import();
+    }
+
     pub(super) fn open_import(&mut self) {
         self.screen = super::Screen::Import;
         if self.import.target_schema.trim().is_empty() {

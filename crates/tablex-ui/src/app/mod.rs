@@ -14,6 +14,7 @@ use crate::theme;
 
 mod form;
 mod import;
+mod menu;
 mod table_sql;
 mod welcome;
 mod workspace;
@@ -59,6 +60,17 @@ pub struct TableXApp {
     schema_focus: Option<String>,
     /// Blocks statements that change data. Table browsing still runs.
     read_only: bool,
+    /// Connections opened this session, newest first. File → Open Recent.
+    recent: Vec<Uuid>,
+    /// Statement log under the grid and under SQL results.
+    show_log: bool,
+    /// Result grid on an SQL Query tab.
+    show_results: bool,
+    /// UI scale for Increase / Decrease Font Size. 1.0 is the default.
+    ui_zoom: f32,
+    /// Focus the Items search on the next frame.
+    focus_item_search: bool,
+    fullscreen: bool,
     /// Short confirmation for toolbar actions. Empty when nothing should show.
     toast: String,
     toast_until: f64,
@@ -303,6 +315,12 @@ impl TableXApp {
             kind_functions: true,
             schema_focus: None,
             read_only: false,
+            recent: Vec::new(),
+            show_log: true,
+            show_results: true,
+            ui_zoom: 1.0,
+            focus_item_search: false,
+            fullscreen: false,
             toast: String::new(),
             toast_until: 0.0,
             console: Vec::new(),
@@ -625,59 +643,6 @@ impl TableXApp {
         }
     }
 
-    fn handle_shortcut(&mut self) {
-        let run = self.ctx.input_mut(|input| {
-            input.consume_shortcut(&egui::KeyboardShortcut::new(
-                egui::Modifiers::COMMAND,
-                egui::Key::Enter,
-            ))
-        });
-        // Alt is checked first. A plain Cmd/Ctrl+F match also accepts an extra Alt.
-        let columns_key = self.ctx.input_mut(|input| {
-            input.consume_shortcut(&egui::KeyboardShortcut::new(
-                egui::Modifiers::COMMAND | egui::Modifiers::ALT,
-                egui::Key::F,
-            ))
-        });
-        let filters_key = self.ctx.input_mut(|input| {
-            input.consume_shortcut(&egui::KeyboardShortcut::new(
-                egui::Modifiers::COMMAND,
-                egui::Key::F,
-            ))
-        });
-        let escape = self
-            .ctx
-            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if self.tabs.is_empty() {
-            return;
-        }
-        let index = self.active_tab.min(self.tabs.len() - 1);
-        if run {
-            match self.tabs[index].kind {
-                TabKind::Query => self.run_query(index),
-                TabKind::Table => self.reload_table(index),
-            }
-        }
-        if self.tabs[index].kind == TabKind::Table {
-            if columns_key {
-                let open = !self.tabs[index].columns_open;
-                self.tabs[index].columns_open = open;
-                if open {
-                    self.tabs[index].column_draft = self.tabs[index].hidden_columns.clone();
-                }
-            }
-            if filters_key {
-                self.tabs[index].filters_open = !self.tabs[index].filters_open;
-                self.ensure_filter_row(index);
-            }
-            if escape {
-                self.tabs[index].filters_open = false;
-                self.tabs[index].columns_open = false;
-                self.tabs[index].limit_open = false;
-            }
-        }
-    }
-
     fn begin_new_connection(&mut self) {
         self.form = FormState::for_new(EngineKind::Postgres);
         self.show_form = true;
@@ -789,11 +754,18 @@ impl TableXApp {
             return;
         };
         self.selected = Some(id);
+        self.note_recent(id);
         self.live.insert(id, LiveConn::connecting());
         self.engine.connect(config);
         self.status = "Connecting…".into();
         self.screen = Screen::Workspace;
         self.request_tick();
+    }
+
+    fn note_recent(&mut self, id: Uuid) {
+        self.recent.retain(|saved| *saved != id);
+        self.recent.insert(0, id);
+        self.recent.truncate(8);
     }
 
     fn disconnect_id(&mut self, id: Uuid) {
@@ -844,6 +816,7 @@ impl TableXApp {
             return;
         }
         self.selected = Some(id);
+        self.note_recent(id);
         self.screen = Screen::Workspace;
         self.sidebar_tab = SidebarTab::Items;
         if self.is_connected(id) {
@@ -1207,6 +1180,14 @@ impl TableXApp {
     }
 
     fn run_query(&mut self, index: usize) {
+        self.run_editor(index, false);
+    }
+
+    fn run_all_queries(&mut self, index: usize) {
+        self.run_editor(index, true);
+    }
+
+    fn run_editor(&mut self, index: usize, all: bool) {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
@@ -1225,13 +1206,24 @@ impl TableXApp {
         }
         let request = self.alloc_request();
         let cursor = self.tabs[index].cursor;
-        let sql = statement_at(&self.tabs[index].sql, cursor);
+        let sql = if all {
+            self.tabs[index].sql.trim().to_string()
+        } else {
+            statement_at(&self.tabs[index].sql, cursor)
+        };
         if sql.is_empty() {
             self.tabs[index].error = Some("Query is empty".into());
             return;
         }
         let max_rows = self.tabs[index].row_limit.unwrap_or(u64::MAX);
-        if self.read_only && !statement_is_read_only(&sql) {
+        let writes = if all {
+            tablex_core::split_statements(&sql)
+                .iter()
+                .any(|part| !statement_is_read_only(part))
+        } else {
+            !statement_is_read_only(&sql)
+        };
+        if self.read_only && writes {
             self.tabs[index].loading = false;
             self.tabs[index].error = Some("Read-only is on. This statement was not run.".into());
             self.push_toast("Read-only is on. This statement was not run.");
@@ -1318,10 +1310,10 @@ impl eframe::App for TableXApp {
         if self.busy() {
             self.request_tick();
         }
-        if self.screen == Screen::Workspace {
-            self.handle_shortcut();
-        }
+        self.ctx.set_zoom_factor(self.ui_zoom);
+        self.handle_menu_shortcuts();
         self.sync_selection();
+        self.show_menu_bar(ui);
         match self.screen {
             Screen::Welcome => self.show_welcome(ui),
             Screen::Workspace => self.show_workspace(ui),

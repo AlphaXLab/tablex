@@ -151,7 +151,7 @@ impl TableXApp {
             if widgets::icon_button(ui, Icon::Plus, "New connection", false, 32.0).clicked() {
                 create = true;
             }
-            widgets::search_field(ui, &mut self.filter, "Search for connection…");
+            widgets::search_field(ui, &mut self.filter, "Search for connection…", false);
         });
         ui.add_space(8.0);
         ui.label(widgets::faint(

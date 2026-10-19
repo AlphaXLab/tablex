@@ -29,15 +29,28 @@ pub fn icon_button(
             .rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), bg);
     }
     let color = if active { pal.accent } else { pal.text_muted };
-    if response.hovered() && !active {
-        icons::paint(ui.painter(), rect.shrink(size * 0.22), icon, pal.text);
+    // Fixed optical size so every Lucide stroke is the same weight on the toolbar.
+    let glyph = if size >= 28.0 {
+        16.0
     } else {
-        icons::paint(ui.painter(), rect.shrink(size * 0.22), icon, color);
-    }
+        (size * 0.66).clamp(11.0, 16.0)
+    };
+    let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(glyph, glyph));
+    let paint_color = if response.hovered() && !active {
+        pal.text
+    } else {
+        color
+    };
+    icons::paint(ui.painter(), icon_rect, icon, paint_color);
     response.on_hover_text(tip)
 }
 
-pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str) -> egui::Response {
+pub fn search_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &str,
+    grab_focus: bool,
+) -> egui::Response {
     let height = 32.0;
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
@@ -64,6 +77,9 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str) -> egui::R
             .font(egui::TextStyle::Body)
             .desired_width(edit_rect.width()),
     );
+    if grab_focus {
+        edit.request_focus();
+    }
     if edit.has_focus() {
         ui.painter().rect_stroke(
             rect,
