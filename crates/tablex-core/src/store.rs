@@ -1,0 +1,173 @@
+//! Saved connections live in a JSON file under the OS data directory.
+//!
+//! TODO(security): passwords are stored in that file (mode 0600 on Unix).
+//! Move them to the OS keychain — macOS Keychain, Windows Credential Manager,
+//! Linux Secret Service — and keep only a secret id in the JSON.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::config::ConnectionConfig;
+use crate::Result;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoreFile {
+    #[serde(default = "default_version")]
+    version: u32,
+    connections: Vec<ConnectionConfig>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+pub struct ConnectionStore {
+    path: PathBuf,
+    connections: Vec<ConnectionConfig>,
+}
+
+impl ConnectionStore {
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        if !path.exists() {
+            return Ok(Self {
+                path,
+                connections: Vec::new(),
+            });
+        }
+        let text = fs::read_to_string(&path)?;
+        let file: StoreFile = serde_json::from_str(&text)?;
+        Ok(Self {
+            path,
+            connections: file.connections,
+        })
+    }
+
+    pub fn load_default() -> Result<Self> {
+        Self::load(default_store_path())
+    }
+
+    pub fn empty_default() -> Self {
+        Self {
+            path: default_store_path(),
+            connections: Vec::new(),
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = StoreFile {
+            version: 1,
+            connections: self.connections.clone(),
+        };
+        let text = serde_json::to_string_pretty(&file)? + "\n";
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, text)?;
+        restrict_private(&tmp);
+        fs::rename(&tmp, &self.path)?;
+        restrict_private(&self.path);
+        Ok(())
+    }
+
+    pub fn connections(&self) -> &[ConnectionConfig] {
+        &self.connections
+    }
+
+    pub fn get(&self, id: Uuid) -> Option<&ConnectionConfig> {
+        self.connections.iter().find(|config| config.id == id)
+    }
+
+    pub fn upsert(&mut self, config: ConnectionConfig) {
+        if let Some(existing) = self
+            .connections
+            .iter_mut()
+            .find(|item| item.id == config.id)
+        {
+            *existing = config;
+        } else {
+            self.connections.push(config);
+        }
+    }
+
+    pub fn remove(&mut self, id: Uuid) -> Option<ConnectionConfig> {
+        let index = self.connections.iter().position(|config| config.id == id)?;
+        Some(self.connections.remove(index))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+pub fn default_store_path() -> PathBuf {
+    data_dir().join("connections.json")
+}
+
+pub fn demo_database_path() -> PathBuf {
+    data_dir().join("demo").join("tablex-demo.db")
+}
+
+fn data_dir() -> PathBuf {
+    directories::ProjectDirs::from("dev", "AlphaXLab", "TableX")
+        .map(|dirs| dirs.data_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn restrict_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    let _ = path;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{EngineKind, SslMode};
+
+    #[test]
+    fn round_trips_connections_and_keeps_the_file_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let mut store = ConnectionStore::load(&path).unwrap();
+        let mut config = ConnectionConfig::new("local", EngineKind::Postgres);
+        config.password = "s3cret".to_string();
+        config.username = "app".to_string();
+        config.database = "shop".to_string();
+        config.ssl_mode = SslMode::Disable;
+        let id = config.id;
+        store.upsert(config);
+        store.save().unwrap();
+
+        let loaded = ConnectionStore::load(&path).unwrap();
+        let saved = loaded.get(id).unwrap();
+        assert_eq!(saved.password, "s3cret");
+        assert_eq!(saved.username, "app");
+        assert_eq!(saved.ssl_mode, SslMode::Disable);
+        assert!(!format!("{saved:?}").contains("s3cret"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let mut loaded = loaded;
+        loaded.remove(id);
+        loaded.save().unwrap();
+        assert!(ConnectionStore::load(&path)
+            .unwrap()
+            .connections()
+            .is_empty());
+    }
+}

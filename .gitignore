@@ -1,0 +1,16 @@
+/target
+**/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+.idea/
+.vscode/
+
+# Local database files and saved connections (never commit secrets).
+connections.json
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm

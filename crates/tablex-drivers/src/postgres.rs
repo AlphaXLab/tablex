@@ -1,0 +1,237 @@
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow, PgSslMode};
+use sqlx::{Column, Row, TypeInfo};
+
+use tablex_core::{
+    select_page_sql, CellValue, ColumnInfo, ConnectionConfig, DatabaseSession, EngineKind, Error,
+    RelationInfo, RelationKind, Result, SchemaInfo, SslMode, StatementOutcome,
+};
+
+use crate::decode::{self, try_text};
+use crate::exec::{self, bind_i64};
+
+pub struct PostgresSession {
+    pool: PgPool,
+    secret: String,
+}
+
+impl PostgresSession {
+    pub async fn connect(config: &ConnectionConfig) -> Result<Self> {
+        if config.host.trim().is_empty() {
+            return Err(Error::msg("host is required"));
+        }
+        let database = if config.database.trim().is_empty() {
+            "postgres"
+        } else {
+            config.database.trim()
+        };
+        let options = PgConnectOptions::new()
+            .host(config.host.trim())
+            .port(config.port)
+            .username(config.username.trim())
+            .password(&config.password)
+            .database(database)
+            .ssl_mode(pg_ssl(config.ssl_mode))
+            .application_name("tablex");
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .acquire_timeout(Duration::from_secs(20))
+            .connect_with(options)
+            .await
+            .map_err(|err| exec::sql_err(err, &config.password))?;
+        Ok(Self {
+            pool,
+            secret: config.password.clone(),
+        })
+    }
+
+    async fn relation_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
+        let rows = sqlx::query(
+            "SELECT a.attname AS name,
+                    pg_catalog.format_type(a.atttypid, a.atttypmod) AS type_name
+             FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1
+               AND c.relname = $2
+               AND a.attnum > 0
+               AND NOT a.attisdropped
+             ORDER BY a.attnum",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| exec::sql_err(err, &self.secret))?;
+        Ok(map_columns(rows))
+    }
+}
+
+fn pg_ssl(mode: SslMode) -> PgSslMode {
+    match mode {
+        SslMode::Disable => PgSslMode::Disable,
+        SslMode::Prefer => PgSslMode::Prefer,
+        SslMode::Require => PgSslMode::Require,
+    }
+}
+
+fn map_columns(rows: Vec<PgRow>) -> Vec<ColumnInfo> {
+    rows.into_iter()
+        .map(|row| ColumnInfo {
+            name: row.try_get("name").unwrap_or_default(),
+            type_name: row.try_get("type_name").unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn decode_row(row: &PgRow) -> Vec<CellValue> {
+    (0..row.columns().len())
+        .map(|index| decode_cell(row, index))
+        .collect()
+}
+
+fn decode_cell(row: &PgRow, index: usize) -> CellValue {
+    if decode::is_null(row, index) {
+        return CellValue::Null;
+    }
+    let type_name = row
+        .columns()
+        .get(index)
+        .map(|column| column.type_info().name().to_string())
+        .unwrap_or_default();
+    if let Some(cell) = try_text::<_, String>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, bool>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, i16>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, i32>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, i64>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, f32>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, f64>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, NaiveDate>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, NaiveTime>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, NaiveDateTime>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, DateTime<Utc>>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, DateTime<FixedOffset>>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, uuid::Uuid>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, serde_json::Value>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, sqlx::types::Decimal>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = decode::try_bytes(row, index) {
+        return cell;
+    }
+    decode::fallback(&type_name)
+}
+
+#[async_trait]
+impl DatabaseSession for PostgresSession {
+    fn engine(&self) -> EngineKind {
+        EngineKind::Postgres
+    }
+
+    async fn list_schemas(&self) -> Result<Vec<SchemaInfo>> {
+        let rows = sqlx::query(
+            "SELECT n.nspname AS name
+             FROM pg_namespace n
+             WHERE n.nspname NOT LIKE 'pg_toast%'
+               AND n.nspname NOT LIKE 'pg_temp%'
+               AND n.nspname <> 'pg_catalog'
+               AND n.nspname <> 'information_schema'
+             ORDER BY n.nspname",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| exec::sql_err(err, &self.secret))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| SchemaInfo {
+                name: row.try_get("name").unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    async fn list_relations(&self, schema: &str) -> Result<Vec<RelationInfo>> {
+        let rows = sqlx::query(
+            "SELECT c.relname AS name,
+                    CASE c.relkind
+                        WHEN 'v' THEN 'view'
+                        WHEN 'm' THEN 'view'
+                        ELSE 'table'
+                    END AS kind
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1
+               AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+             ORDER BY c.relname",
+        )
+        .bind(schema)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| exec::sql_err(err, &self.secret))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| RelationInfo {
+                name: row.try_get("name").unwrap_or_default(),
+                kind: RelationKind::parse(
+                    row.try_get::<String, _>("kind").as_deref().unwrap_or(""),
+                ),
+            })
+            .collect())
+    }
+
+    async fn fetch_table(
+        &self,
+        schema: &str,
+        table: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<StatementOutcome> {
+        let sql = select_page_sql(EngineKind::Postgres, schema, table)?;
+        let mut outcome = exec::run_page(
+            &self.pool,
+            &sql,
+            bind_i64(limit.saturating_add(1)),
+            bind_i64(offset),
+            limit,
+            &self.secret,
+            decode_row,
+        )
+        .await?;
+        exec::fill_columns(&mut outcome, self.relation_columns(schema, table).await);
+        Ok(outcome)
+    }
+
+    async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        exec::run_sql(&self.pool, sql, max_rows.max(1), &self.secret, decode_row).await
+    }
+}

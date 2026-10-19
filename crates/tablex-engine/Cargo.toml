@@ -1,0 +1,16 @@
+[package]
+name = "tablex-engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Background query engine for TableX"
+
+[dependencies]
+tablex-core = { path = "../tablex-core" }
+tablex-drivers = { path = "../tablex-drivers" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

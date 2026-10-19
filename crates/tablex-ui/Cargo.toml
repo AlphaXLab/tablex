@@ -1,0 +1,13 @@
+[package]
+name = "tablex-ui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "egui shell for TableX"
+
+[dependencies]
+eframe = { version = "0.37", features = ["persistence"] }
+tablex-core = { path = "../tablex-core" }
+tablex-engine = { path = "../tablex-engine" }
+uuid = { version = "1", features = ["v4"] }

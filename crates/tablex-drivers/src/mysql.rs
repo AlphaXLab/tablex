@@ -1,0 +1,220 @@
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow, MySqlSslMode};
+use sqlx::{Column, Row, TypeInfo};
+
+use tablex_core::{
+    select_page_sql, CellValue, ColumnInfo, ConnectionConfig, DatabaseSession, EngineKind, Error,
+    RelationInfo, RelationKind, Result, SchemaInfo, SslMode, StatementOutcome,
+};
+
+use crate::decode::{self, try_text};
+use crate::exec::{self, bind_i64};
+
+pub struct MysqlSession {
+    pool: MySqlPool,
+    secret: String,
+}
+
+impl MysqlSession {
+    pub async fn connect(config: &ConnectionConfig) -> Result<Self> {
+        if config.host.trim().is_empty() {
+            return Err(Error::msg("host is required"));
+        }
+        let mut options = MySqlConnectOptions::new()
+            .host(config.host.trim())
+            .port(config.port)
+            .username(config.username.trim())
+            .password(&config.password)
+            .ssl_mode(mysql_ssl(config.ssl_mode));
+        if !config.database.trim().is_empty() {
+            options = options.database(config.database.trim());
+        }
+        let pool = MySqlPoolOptions::new()
+            .max_connections(5)
+            .acquire_timeout(Duration::from_secs(20))
+            .connect_with(options)
+            .await
+            .map_err(|err| exec::sql_err(err, &config.password))?;
+        Ok(Self {
+            pool,
+            secret: config.password.clone(),
+        })
+    }
+
+    async fn relation_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
+        let rows = sqlx::query(
+            "SELECT column_name AS name, data_type AS type_name
+             FROM information_schema.columns
+             WHERE table_schema = ? AND table_name = ?
+             ORDER BY ordinal_position",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| exec::sql_err(err, &self.secret))?;
+        Ok(map_columns(rows))
+    }
+}
+
+fn mysql_ssl(mode: SslMode) -> MySqlSslMode {
+    match mode {
+        SslMode::Disable => MySqlSslMode::Disabled,
+        SslMode::Prefer => MySqlSslMode::Preferred,
+        SslMode::Require => MySqlSslMode::Required,
+    }
+}
+
+fn map_columns(rows: Vec<MySqlRow>) -> Vec<ColumnInfo> {
+    rows.into_iter()
+        .map(|row| ColumnInfo {
+            name: row.try_get("name").unwrap_or_default(),
+            type_name: row.try_get("type_name").unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn decode_row(row: &MySqlRow) -> Vec<CellValue> {
+    (0..row.columns().len())
+        .map(|index| decode_cell(row, index))
+        .collect()
+}
+
+fn decode_cell(row: &MySqlRow, index: usize) -> CellValue {
+    if decode::is_null(row, index) {
+        return CellValue::Null;
+    }
+    let type_name = row
+        .columns()
+        .get(index)
+        .map(|column| column.type_info().name().to_string())
+        .unwrap_or_default();
+    if let Some(cell) = try_text::<_, String>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, bool>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, i8>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, i16>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, i32>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, i64>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, u32>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, u64>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, f32>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, f64>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, NaiveDate>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, NaiveTime>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, NaiveDateTime>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, DateTime<Utc>>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, serde_json::Value>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, sqlx::types::Decimal>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = decode::try_bytes(row, index) {
+        return cell;
+    }
+    decode::fallback(&type_name)
+}
+
+#[async_trait]
+impl DatabaseSession for MysqlSession {
+    fn engine(&self) -> EngineKind {
+        EngineKind::Mysql
+    }
+
+    async fn list_schemas(&self) -> Result<Vec<SchemaInfo>> {
+        let rows = sqlx::query(
+            "SELECT schema_name AS name
+             FROM information_schema.schemata
+             WHERE schema_name <> 'information_schema'
+             ORDER BY schema_name",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| exec::sql_err(err, &self.secret))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| SchemaInfo {
+                name: row.try_get("name").unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    async fn list_relations(&self, schema: &str) -> Result<Vec<RelationInfo>> {
+        let rows = sqlx::query(
+            "SELECT table_name AS name, table_type AS kind
+             FROM information_schema.tables
+             WHERE table_schema = ?
+             ORDER BY table_name",
+        )
+        .bind(schema)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| exec::sql_err(err, &self.secret))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| RelationInfo {
+                name: row.try_get("name").unwrap_or_default(),
+                kind: RelationKind::parse(
+                    row.try_get::<String, _>("kind").as_deref().unwrap_or(""),
+                ),
+            })
+            .collect())
+    }
+
+    async fn fetch_table(
+        &self,
+        schema: &str,
+        table: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<StatementOutcome> {
+        let sql = select_page_sql(EngineKind::Mysql, schema, table)?;
+        let mut outcome = exec::run_page(
+            &self.pool,
+            &sql,
+            bind_i64(limit.saturating_add(1)),
+            bind_i64(offset),
+            limit,
+            &self.secret,
+            decode_row,
+        )
+        .await?;
+        exec::fill_columns(&mut outcome, self.relation_columns(schema, table).await);
+        Ok(outcome)
+    }
+
+    async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        exec::run_sql(&self.pool, sql, max_rows.max(1), &self.secret, decode_row).await
+    }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "tablex-drivers"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "PostgreSQL, MySQL/MariaDB, and SQLite sessions for TableX"
+
+[dependencies]
+async-trait = "0.1"
+chrono = "0.4"
+futures-util = "0.3"
+serde_json = "1"
+sqlx = { version = "0.9", features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "mysql",
+    "mysql-rsa",
+    "sqlite",
+    "chrono",
+    "uuid",
+    "json",
+    "rust_decimal",
+] }
+tablex-core = { path = "../tablex-core" }
+uuid = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

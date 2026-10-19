@@ -1,0 +1,266 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
+};
+use sqlx::{Column, Row, TypeInfo};
+
+use tablex_core::{
+    quote_ident, select_page_sql, CellValue, ColumnInfo, ConnectionConfig, DatabaseSession,
+    EngineKind, Error, RelationInfo, RelationKind, Result, SchemaInfo, StatementOutcome,
+};
+
+use crate::decode::{self, try_text};
+use crate::exec::{self, bind_i64};
+
+pub struct SqliteSession {
+    pool: SqlitePool,
+}
+
+impl SqliteSession {
+    pub async fn connect(config: &ConnectionConfig) -> Result<Self> {
+        let path = config.file_path.trim();
+        if path.is_empty() {
+            return Err(Error::msg("SQLite file path is required"));
+        }
+        let file = PathBuf::from(path);
+        if !config.create_if_missing && !file.exists() {
+            return Err(Error::msg(format!(
+                "SQLite file not found: {}",
+                file.display()
+            )));
+        }
+        if config.create_if_missing {
+            if let Some(parent) = file.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(&file)
+            .create_if_missing(config.create_if_missing)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .acquire_timeout(Duration::from_secs(20))
+            .connect_with(options)
+            .await
+            .map_err(|err| exec::sql_err(err, ""))?;
+        Ok(Self { pool })
+    }
+
+    async fn relation_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
+        let sql = if schema.is_empty() || schema.eq_ignore_ascii_case("main") {
+            "SELECT name, type AS type_name FROM pragma_table_info($1) ORDER BY cid".to_string()
+        } else {
+            format!(
+                "SELECT name, type AS type_name FROM {}.pragma_table_info($1) ORDER BY cid",
+                quote_ident(EngineKind::Sqlite, schema)?
+            )
+        };
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(table)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| exec::sql_err(err, ""))?;
+        Ok(map_columns(rows))
+    }
+}
+
+fn map_columns(rows: Vec<SqliteRow>) -> Vec<ColumnInfo> {
+    rows.into_iter()
+        .map(|row| ColumnInfo {
+            name: row.try_get("name").unwrap_or_default(),
+            type_name: row.try_get("type_name").unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn decode_row(row: &SqliteRow) -> Vec<CellValue> {
+    (0..row.columns().len())
+        .map(|index| decode_cell(row, index))
+        .collect()
+}
+
+fn decode_cell(row: &SqliteRow, index: usize) -> CellValue {
+    if decode::is_null(row, index) {
+        return CellValue::Null;
+    }
+    let type_name = row
+        .columns()
+        .get(index)
+        .map(|column| column.type_info().name().to_string())
+        .unwrap_or_default();
+    if let Some(cell) = try_text::<_, String>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, i64>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, i32>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, f64>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, bool>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = decode::try_bytes(row, index) {
+        return cell;
+    }
+    decode::fallback(&type_name)
+}
+
+#[async_trait]
+impl DatabaseSession for SqliteSession {
+    fn engine(&self) -> EngineKind {
+        EngineKind::Sqlite
+    }
+
+    async fn list_schemas(&self) -> Result<Vec<SchemaInfo>> {
+        let rows = sqlx::query("PRAGMA database_list")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| exec::sql_err(err, ""))?;
+        let mut schemas = Vec::new();
+        for row in rows {
+            let name: String = row.try_get("name").unwrap_or_default();
+            if !name.is_empty() {
+                schemas.push(SchemaInfo { name });
+            }
+        }
+        if schemas.is_empty() {
+            schemas.push(SchemaInfo {
+                name: "main".to_string(),
+            });
+        }
+        Ok(schemas)
+    }
+
+    async fn list_relations(&self, schema: &str) -> Result<Vec<RelationInfo>> {
+        let master = if schema.is_empty() || schema.eq_ignore_ascii_case("main") {
+            "sqlite_master".to_string()
+        } else {
+            format!("{}.sqlite_master", quote_ident(EngineKind::Sqlite, schema)?)
+        };
+        let sql = format!(
+            "SELECT name, type AS kind FROM {master}
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+             ORDER BY name"
+        );
+        let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| exec::sql_err(err, ""))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| RelationInfo {
+                name: row.try_get("name").unwrap_or_default(),
+                kind: RelationKind::parse(
+                    row.try_get::<String, _>("kind").as_deref().unwrap_or(""),
+                ),
+            })
+            .collect())
+    }
+
+    async fn fetch_table(
+        &self,
+        schema: &str,
+        table: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<StatementOutcome> {
+        let sql = select_page_sql(EngineKind::Sqlite, schema, table)?;
+        let mut outcome = exec::run_page(
+            &self.pool,
+            &sql,
+            bind_i64(limit.saturating_add(1)),
+            bind_i64(offset),
+            limit,
+            "",
+            decode_row,
+        )
+        .await?;
+        exec::fill_columns(&mut outcome, self.relation_columns(schema, table).await);
+        Ok(outcome)
+    }
+
+    async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        exec::run_sql(&self.pool, sql, max_rows.max(1), "", decode_row).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tablex_core::CellValue;
+
+    #[tokio::test]
+    async fn sqlite_browses_tables_and_runs_sql() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shop.db");
+        let mut config = ConnectionConfig::sqlite("shop", path.display().to_string());
+        config.create_if_missing = true;
+        let session = SqliteSession::connect(&config).await.unwrap();
+
+        session
+            .execute(
+                "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT);
+                 INSERT INTO customers (name) VALUES ('Ada'), ('Grace');
+                 CREATE VIEW customer_names AS SELECT name FROM customers;",
+                10,
+            )
+            .await
+            .unwrap();
+
+        let schemas = session.list_schemas().await.unwrap();
+        assert!(schemas.iter().any(|schema| schema.name == "main"));
+
+        let relations = session.list_relations("main").await.unwrap();
+        assert!(relations.iter().any(|relation| {
+            relation.name == "customers" && relation.kind == RelationKind::Table
+        }));
+        assert!(relations.iter().any(
+            |relation| relation.name == "customer_names" && relation.kind == RelationKind::View
+        ));
+
+        let page = session
+            .fetch_table("main", "customers", 1, 0)
+            .await
+            .unwrap();
+        let set = page.result.expect("rows");
+        assert_eq!(set.rows.len(), 1);
+        assert!(set.truncated);
+        assert!(set.columns.iter().any(|column| column.name == "name"));
+
+        let all = session
+            .execute("SELECT name FROM customers ORDER BY name", 10)
+            .await
+            .unwrap();
+        let set = all.result.unwrap();
+        let names: Vec<&str> = set.rows.iter().map(|row| row[0].display()).collect();
+        assert_eq!(names, ["Ada", "Grace"]);
+
+        let missing = session.execute("SELECT * FROM missing_table", 10).await;
+        assert!(missing.is_err());
+
+        let injected = session
+            .fetch_table("main", "customers; DROP TABLE customers", 10, 0)
+            .await;
+        assert!(injected.is_err());
+        let still = session
+            .execute("SELECT COUNT(*) FROM customers", 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            still.result.unwrap().rows[0][0],
+            CellValue::Text("2".into())
+        );
+    }
+}

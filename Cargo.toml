@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tablex-core",
+    "crates/tablex-drivers",
+    "crates/tablex-engine",
+    "crates/tablex-ui",
+    "apps/tablex",
+]
+default-members = ["apps/tablex"]

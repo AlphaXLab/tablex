@@ -1,0 +1,15 @@
+[package]
+name = "tablex"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "TableX native database client"
+
+[[bin]]
+name = "tablex"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37", features = ["persistence"] }
+tablex-ui = { path = "../../crates/tablex-ui" }
