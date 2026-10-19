@@ -4,7 +4,7 @@ use std::time::Duration;
 use eframe::egui::{self, RichText};
 use tablex_core::{
     demo_database_path, parse_connection_url, CellValue, ConnectionConfig, ConnectionStore,
-    EngineKind, RelationInfo, ResultSet, SslMode,
+    EngineKind, RelationInfo, ResultSet, SslMode, ThemePreference,
 };
 use tablex_engine::{EngineEvent, EngineHandle};
 use uuid::Uuid;
@@ -155,7 +155,6 @@ impl FormState {
 
 impl TableXApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::apply(&cc.egui_ctx);
         let (store, status) = match ConnectionStore::load_default() {
             Ok(store) => (store, "Ready".to_string()),
             Err(err) => (
@@ -163,6 +162,7 @@ impl TableXApp {
                 format!("Could not read saved connections: {err}"),
             ),
         };
+        theme::apply(&cc.egui_ctx, store.theme());
         Self {
             ctx: cc.egui_ctx.clone(),
             store,
@@ -699,6 +699,8 @@ impl eframe::App for TableXApp {
 
 impl TableXApp {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let current = self.store.theme();
+        let mut toggle = false;
         ui.horizontal(|ui| {
             ui.heading("TableX");
             ui.label(RichText::new("native database client").weak());
@@ -712,7 +714,23 @@ impl TableXApp {
             if ui.button("New query").clicked() {
                 self.new_query();
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(format!("Theme: {}", current.label())).clicked() {
+                    toggle = true;
+                }
+            });
         });
+        if toggle {
+            self.set_theme(current.toggled());
+        }
+    }
+
+    fn set_theme(&mut self, theme: ThemePreference) {
+        self.store.set_theme(theme);
+        theme::apply(&self.ctx, theme);
+        if let Err(err) = self.store.save() {
+            self.status = format!("Could not save theme: {err}");
+        }
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
@@ -768,7 +786,7 @@ impl TableXApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(engine.short_label())
-                                .color(theme::engine_color(*engine))
+                                .color(theme::engine_color(*engine, ui.visuals().dark_mode))
                                 .strong(),
                         );
                         let response = ui.selectable_label(selected, format!("{dot} {name}"));
@@ -860,7 +878,7 @@ impl TableXApp {
                 return;
             }
             LiveState::Failed(message) => {
-                ui.colored_label(theme::ERROR, message);
+                ui.colored_label(ui.visuals().error_fg_color, message);
                 return;
             }
             LiveState::Connected => {}
@@ -888,7 +906,7 @@ impl TableXApp {
                         .id_salt(("schema", connection_id, &schema.name))
                         .show(ui, |ui| {
                             if let Some(error) = &schema.error {
-                                ui.colored_label(theme::ERROR, error);
+                                ui.colored_label(ui.visuals().error_fg_color, error);
                             }
                             match &schema.relations {
                                 None => {
@@ -1015,7 +1033,7 @@ impl TableXApp {
                 ui.label(format!("{elapsed} ms"));
             }
             if self.tabs[index].connection_id.is_none() {
-                ui.colored_label(theme::ERROR, "No connection");
+                ui.colored_label(ui.visuals().error_fg_color, "No connection");
             }
         });
 
@@ -1258,7 +1276,7 @@ impl TableXApp {
         }
 
         if let Some(error) = &self.form.error {
-            ui.colored_label(theme::ERROR, error);
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         ui.horizontal(|ui| {
             if ui.button("Save").clicked() {
@@ -1287,12 +1305,18 @@ fn labeled(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn error_banner(ui: &mut egui::Ui, message: &str) {
+    let fill = if ui.visuals().dark_mode {
+        theme::hex(0x481c1c)
+    } else {
+        theme::hex(0xfde8e8)
+    };
+    let color = ui.visuals().error_fg_color;
     egui::Frame::new()
-        .fill(egui::Color32::from_rgb(72, 28, 28))
+        .fill(fill)
         .inner_margin(8)
         .corner_radius(6)
         .show(ui, |ui| {
-            ui.label(RichText::new(message).color(theme::ERROR));
+            ui.label(RichText::new(message).color(color));
         });
 }
 

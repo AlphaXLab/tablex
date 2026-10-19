@@ -20,5 +20,5 @@ pub use quote::{qualified_name, quote_ident, select_page_sql};
 pub use result::{
     CellValue, ColumnInfo, RelationInfo, RelationKind, ResultSet, SchemaInfo, StatementOutcome,
 };
-pub use store::{default_store_path, demo_database_path, ConnectionStore};
+pub use store::{default_store_path, demo_database_path, ConnectionStore, ThemePreference};
 pub use url::parse_connection_url;

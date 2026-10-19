@@ -13,10 +13,42 @@ use uuid::Uuid;
 use crate::config::ConnectionConfig;
 use crate::Result;
 
+/// Explicit appearance. TableX does not follow the OS theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    Dark,
+    Light,
+}
+
+impl Default for ThemePreference {
+    fn default() -> Self {
+        Self::Dark
+    }
+}
+
+impl ThemePreference {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoreFile {
     #[serde(default = "default_version")]
     version: u32,
+    #[serde(default)]
+    theme: ThemePreference,
     connections: Vec<ConnectionConfig>,
 }
 
@@ -27,6 +59,7 @@ fn default_version() -> u32 {
 pub struct ConnectionStore {
     path: PathBuf,
     connections: Vec<ConnectionConfig>,
+    theme: ThemePreference,
 }
 
 impl ConnectionStore {
@@ -36,6 +69,7 @@ impl ConnectionStore {
             return Ok(Self {
                 path,
                 connections: Vec::new(),
+                theme: ThemePreference::Dark,
             });
         }
         let text = fs::read_to_string(&path)?;
@@ -43,6 +77,7 @@ impl ConnectionStore {
         Ok(Self {
             path,
             connections: file.connections,
+            theme: file.theme,
         })
     }
 
@@ -54,6 +89,7 @@ impl ConnectionStore {
         Self {
             path: default_store_path(),
             connections: Vec::new(),
+            theme: ThemePreference::Dark,
         }
     }
 
@@ -65,6 +101,7 @@ impl ConnectionStore {
         }
         let file = StoreFile {
             version: 1,
+            theme: self.theme,
             connections: self.connections.clone(),
         };
         let text = serde_json::to_string_pretty(&file)? + "\n";
@@ -103,6 +140,14 @@ impl ConnectionStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn theme(&self) -> ThemePreference {
+        self.theme
+    }
+
+    pub fn set_theme(&mut self, theme: ThemePreference) {
+        self.theme = theme;
     }
 }
 
@@ -154,6 +199,7 @@ mod tests {
         assert_eq!(saved.username, "app");
         assert_eq!(saved.ssl_mode, SslMode::Disable);
         assert!(!format!("{saved:?}").contains("s3cret"));
+        assert_eq!(loaded.theme(), ThemePreference::Dark);
 
         #[cfg(unix)]
         {
