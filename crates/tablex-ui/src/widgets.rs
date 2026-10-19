@@ -1,0 +1,208 @@
+use crate::icons::{self, Icon};
+use crate::theme::{self, Palette};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, StrokeKind, UiBuilder,
+};
+
+pub fn colors(ui: &egui::Ui) -> Palette {
+    theme::palette(ui.visuals().dark_mode)
+}
+
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tip: &str,
+    active: bool,
+    size: f32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    let pal = colors(ui);
+    let bg = if active {
+        pal.selection
+    } else if response.hovered() || response.highlighted() {
+        pal.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), bg);
+    }
+    let color = if active { pal.accent } else { pal.text_muted };
+    if response.hovered() && !active {
+        icons::paint(ui.painter(), rect.shrink(size * 0.22), icon, pal.text);
+    } else {
+        icons::paint(ui.painter(), rect.shrink(size * 0.22), icon, color);
+    }
+    response.on_hover_text(tip)
+}
+
+pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str) -> egui::Response {
+    let height = 32.0;
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    let pal = colors(ui);
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), pal.input);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(theme::RADIUS_MD),
+        Stroke::new(1.0, pal.separator),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(16.0, 16.0));
+    icons::paint(ui.painter(), icon_rect, Icon::Search, pal.text_faint);
+    let edit_rect = Rect::from_min_max(
+        egui::pos2(rect.min.x + 30.0, rect.min.y + 2.0),
+        egui::pos2(rect.max.x - 8.0, rect.max.y - 2.0),
+    );
+    let mut child = ui.new_child(UiBuilder::new().max_rect(edit_rect));
+    let edit = child.add(
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .frame(Frame::NONE)
+            .font(egui::TextStyle::Body)
+            .desired_width(edit_rect.width()),
+    );
+    if edit.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(theme::RADIUS_MD),
+            Stroke::new(1.0, pal.accent),
+            StrokeKind::Inside,
+        );
+    }
+    response.union(edit)
+}
+
+pub fn wide_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+    let pal = colors(ui);
+    let width = ui.available_width();
+    let height = 46.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let bg = if response.hovered() {
+        pal.hover
+    } else {
+        pal.button
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(theme::RADIUS_LG), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(theme::RADIUS_LG),
+        Stroke::new(
+            1.0,
+            if response.hovered() {
+                pal.text_faint
+            } else {
+                pal.separator
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_min_size(rect.min + egui::vec2(16.0, 15.0), egui::vec2(16.0, 16.0));
+    icons::paint(ui.painter(), icon_rect, icon, pal.text);
+    ui.painter().text(
+        rect.left_center() + egui::vec2(44.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        theme::semi(14.0),
+        pal.text,
+    );
+    response
+}
+
+pub fn logo(painter: &egui::Painter, rect: Rect) {
+    painter.rect_filled(rect, CornerRadius::same(18), theme::hex(0xf08a24));
+    let inner = rect.shrink(rect.width() * 0.22);
+    let stroke = Stroke::new(2.4, Color32::WHITE);
+    painter.rect_stroke(inner, CornerRadius::same(3), stroke, StrokeKind::Inside);
+    painter.hline(inner.x_range(), inner.top() + inner.height() * 0.34, stroke);
+    painter.hline(inner.x_range(), inner.top() + inner.height() * 0.67, stroke);
+}
+
+pub fn empty_mark(painter: &egui::Painter, center: egui::Pos2, pal: Palette) {
+    let card = Rect::from_center_size(center, egui::vec2(168.0, 112.0));
+    painter.rect_filled(card, CornerRadius::same(16), pal.elevated);
+    painter.rect_stroke(
+        card,
+        CornerRadius::same(16),
+        Stroke::new(1.0, pal.separator),
+        StrokeKind::Inside,
+    );
+    let stroke = Stroke::new(2.0, pal.text_faint);
+    let left = card.left() + 28.0;
+    let right = card.right() - 28.0;
+    for (index, y) in [0.34, 0.5, 0.66].into_iter().enumerate() {
+        let end = if index == 2 { right - 28.0 } else { right };
+        painter.hline(
+            egui::Rangef::new(left, end),
+            card.top() + card.height() * y,
+            stroke,
+        );
+    }
+    painter.circle_filled(card.right_top() + egui::vec2(-22.0, 22.0), 8.0, pal.accent);
+}
+
+pub fn error_banner(ui: &mut egui::Ui, message: &str) {
+    let pal = colors(ui);
+    Frame::new()
+        .fill(pal.danger_bg)
+        .inner_margin(Margin::symmetric(10, 6))
+        .corner_radius(theme::RADIUS_MD)
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(message).color(pal.danger).size(12.5));
+        });
+}
+
+pub fn section_header(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    title: &str,
+    icon: Icon,
+    open: bool,
+) -> bool {
+    let pal = colors(ui);
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), pal.hover);
+    }
+    let chevron = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    icons::paint(
+        ui.painter(),
+        Rect::from_min_size(rect.min + egui::vec2(2.0, 4.0), egui::vec2(16.0, 16.0)),
+        chevron,
+        pal.text_faint,
+    );
+    icons::paint(
+        ui.painter(),
+        Rect::from_min_size(rect.min + egui::vec2(20.0, 4.0), egui::vec2(16.0, 16.0)),
+        icon,
+        pal.text_muted,
+    );
+    ui.painter().text(
+        rect.left_center() + egui::vec2(40.0, 0.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::semi(12.0),
+        pal.text_muted,
+    );
+    let _ = id;
+    if response.clicked() {
+        !open
+    } else {
+        open
+    }
+}
+
+pub fn faint(text: impl Into<String>, pal: Palette) -> egui::RichText {
+    egui::RichText::new(text.into())
+        .color(pal.text_faint)
+        .size(12.0)
+}

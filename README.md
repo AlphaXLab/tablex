@@ -10,7 +10,7 @@ The UI is a thin shell over an engine. Database I/O never runs on the frame thre
 
 ```text
 apps/tablex            binary. `cargo run` launches the desktop window.
-crates/tablex-ui       egui shell: connections, schema tree, tabs, SQL editor, grid
+crates/tablex-ui       egui shell: welcome screen, workspace, SQL editor, grid
 crates/tablex-engine   Tokio runtime on a background thread; UI polls events
 crates/tablex-drivers  sqlx sessions for Postgres, MySQL/MariaDB, and SQLite
 crates/tablex-core     connection model, URL parsing, driver trait, JSON store
@@ -26,11 +26,16 @@ Identifiers used to open a table are quoted per engine (`"name"` or `` `name` ``
 | --- | --- |
 | Language | Rust (stable; tested with 1.99) |
 | UI | egui + eframe 0.37, dark or light theme, wgpu by default |
+| Type | Inter and JetBrains Mono, bundled under the SIL Open Font License (`crates/tablex-ui/assets/fonts/`) |
 | Async | Tokio, off the UI thread |
 | Drivers | sqlx 0.9 with `runtime-tokio` and rustls (`postgres`, `mysql`, `sqlite`) |
 | Persistence | JSON file in the OS data directory, mode `0600` on Unix |
 
-Passwords are in that JSON file today. The same file stores the theme (`dark` or `light`). The toolbar button **Theme: Dark** / **Theme: Light** switches it, and the choice is restored on the next launch. The default is dark. TableX does not follow the operating-system appearance.
+Passwords are in that JSON file today. The same file stores the theme (`dark` or `light`). A sun or moon button on the welcome screen and in the workspace toolbar switches it, and the choice is restored on the next launch. The default is dark. TableX does not follow the operating-system appearance.
+
+The window opens on a connection manager: saved connections are grouped, each row has an engine badge (`Pg`, `Ms`, `Sl`) and an environment tag (`local`, `development`, `staging`, `production`). Double-click or Enter connects. Production connections tint the workspace status pill. Backup and Restore copy a SQLite file to and from a `.bak` beside it; server dumps are not in this version.
+
+Once connected, the workspace has a sidebar (Items, Queries, History), a SQL editor with line numbers and lexical highlighting, a paged data grid, a statement console, and a field inspector for the selected row. Toolbar buttons show or hide the sidebar, console, and inspector.
 
 **TODO:** store secrets in the OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service) and keep only an id in the JSON file.
 
@@ -48,13 +53,13 @@ Linux desktop builds need a C compiler and the usual X11/Wayland client librarie
 
 ### Demo SQLite database
 
-Launch the app and choose **Open demo**. TableX creates `tablex-demo.db` under the data directory (`~/.local/share/tablex/demo/` on Linux, with the usual per-OS paths elsewhere), seeds customers and orders, and opens the `customers` table plus a sample query. **Ctrl+Enter** or **Cmd+Enter** runs the active query. Delete that file if you want the seed rows created again.
+Launch the app and choose **Open demo database**. TableX creates `tablex-demo.db` under the data directory (`~/.local/share/tablex/demo/` on Linux, with the usual per-OS paths elsewhere), seeds customers and orders, and opens the `customers` table plus a sample query. **Ctrl+Enter** or **Cmd+Enter** runs the active query. Delete that file if you want the seed rows created again.
 
 You can also point a SQLite connection at any existing `.db` file. Leave "Create the file if it is missing" off unless you want a new database.
 
 ### PostgreSQL and MySQL
 
-**New connection**, pick the engine, and fill host, port, user, password, database, and SSL mode (`disable`, `prefer`, `require`). Prefer tries TLS and then falls back. URL values `verify-ca` and `verify-full` are stored as `require`; v1 does not pin a custom CA.
+**Create connection**, pick the engine, and fill host, port, user, password, database, SSL mode (`disable`, `prefer`, `require`), group, and environment. Prefer tries TLS and then falls back. URL values `verify-ca` and `verify-full` are stored as `require`; v1 does not pin a custom CA.
 
 The form can import a URL:
 
@@ -67,7 +72,7 @@ sqlite:///absolute/path/to/file.db
 
 Do not commit real passwords. The app does not ship credentials.
 
-After connecting, the sidebar lists schemas (Postgres schemas, MySQL databases, SQLite databases such as `main`). Expand one to load tables and views. Click a relation to open a paged grid (50/100/200/500 rows). **New query** opens an editor tab bound to the selected live connection.
+After connecting, Items lists tables and views. Click a relation to open a paged grid (50/100/200/500 rows). Drag a column edge to resize it. Select a row to fill the inspector. **New query** opens an editor tab bound to the selected live connection. Statements land in the console and in History.
 
 ## Tests
 
@@ -87,8 +92,8 @@ Out of scope for v1, and not implemented:
 - SSH tunnels and jump hosts
 - ER diagrams
 - Inline cell editing, multi-row commit, import, and export
-- Query history, autocomplete, and a full editor
-- Virtualized grids (results are paged instead)
+- Autocomplete and a full SQL language service (highlighting is lexical)
+- Virtualized grids (results are paged instead; history is kept for the session)
 - Cancelling a running query
 - Native file picker (paste a SQLite path)
 - Custom CA files and hostname pinning for `verify-full`

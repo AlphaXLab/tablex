@@ -13,7 +13,7 @@ mod result;
 mod store;
 mod url;
 
-pub use config::{ConnectionConfig, EngineKind, SslMode};
+pub use config::{ConnectionConfig, EngineKind, Environment, SslMode};
 pub use driver::DatabaseSession;
 pub use error::{redact_secret, Error, Result};
 pub use quote::{qualified_name, quote_ident, select_page_sql};

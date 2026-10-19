@@ -5,12 +5,12 @@ use crate::theme;
 
 /// A small SQL highlighter for the query editor. It is lexical only.
 pub fn layout(ui: &egui::Ui, text: &str) -> Arc<Galley> {
-    let mut job = paint(text, ui.visuals().dark_mode);
+    let mut job = job(text, ui.visuals().dark_mode);
     job.wrap.max_width = f32::INFINITY;
     ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-fn paint(text: &str, dark: bool) -> LayoutJob {
+pub(crate) fn job(text: &str, dark: bool) -> LayoutJob {
     let (normal, keyword, comment, string, number, ident) = if dark {
         (
             theme::hex(0xd7dae0),
@@ -88,7 +88,7 @@ fn paint(text: &str, dark: bool) -> LayoutJob {
 
 fn format_for(color: Color32) -> TextFormat {
     TextFormat {
-        font_id: FontId::monospace(14.0),
+        font_id: FontId::monospace(13.0),
         color,
         ..Default::default()
     }
