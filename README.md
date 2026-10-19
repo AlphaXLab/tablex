@@ -2,6 +2,8 @@
 
 TableX is a cross-platform native database client, in the spirit of TablePlus. The desktop window is [egui](https://github.com/emilk/egui) / [eframe](https://github.com/emilk/egui/tree/master/crates/eframe) on wgpu. There is no Electron or webview shell.
 
+See [FEATURES.md](FEATURES.md) for a full inventory of what works in this build.
+
 v1 talks to PostgreSQL, MySQL / MariaDB, and SQLite.
 
 ## Architecture
