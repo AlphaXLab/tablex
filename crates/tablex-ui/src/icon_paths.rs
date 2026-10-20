@@ -5,31 +5,21 @@ use super::Icon;
 pub(super) enum Mark {
     D(&'static str),
     Circle(i32, i32, i32),
+    /// Filled dot. Lucide's ellipsis marks are fills, not strokes.
+    Dot(i32, i32, i32),
     Ellipse(i32, i32, i32, i32),
     Rect(i32, i32, i32, i32, i32),
 }
 
-const PLUS: &[Mark] = &[
-    Mark::D("M5 12h14"),
-    Mark::D("M12 5v14"),
-];
+const PLUS: &[Mark] = &[Mark::D("M5 12h14"), Mark::D("M12 5v14")];
 
-const SEARCH: &[Mark] = &[
-    Mark::D("m21 21-4.34-4.34"),
-    Mark::Circle(11, 11, 8),
-];
+const SEARCH: &[Mark] = &[Mark::D("m21 21-4.34-4.34"), Mark::Circle(11, 11, 8)];
 
-const CHEVRONDOWN: &[Mark] = &[
-    Mark::D("m6 9 6 6 6-6"),
-];
+const CHEVRONDOWN: &[Mark] = &[Mark::D("m6 9 6 6 6-6")];
 
-const CHEVRONRIGHT: &[Mark] = &[
-    Mark::D("m9 18 6-6-6-6"),
-];
+const CHEVRONRIGHT: &[Mark] = &[Mark::D("m9 18 6-6-6-6")];
 
-const CHEVRONLEFT: &[Mark] = &[
-    Mark::D("m15 18-6-6 6-6"),
-];
+const CHEVRONLEFT: &[Mark] = &[Mark::D("m15 18-6-6 6-6")];
 
 const TABLE: &[Mark] = &[
     Mark::D("M12 3v18"),
@@ -50,15 +40,9 @@ const FUNCTION: &[Mark] = &[
     Mark::D("M9 11.2h5.7"),
 ];
 
-const SIDEBARLEFT: &[Mark] = &[
-    Mark::Rect(3, 3, 18, 18, 2),
-    Mark::D("M9 3v18"),
-];
+const SIDEBARLEFT: &[Mark] = &[Mark::Rect(3, 3, 18, 18, 2), Mark::D("M9 3v18")];
 
-const SIDEBARRIGHT: &[Mark] = &[
-    Mark::Rect(3, 3, 18, 18, 2),
-    Mark::D("M15 3v18"),
-];
+const SIDEBARRIGHT: &[Mark] = &[Mark::Rect(3, 3, 18, 18, 2), Mark::D("M15 3v18")];
 
 const TRASH: &[Mark] = &[
     Mark::D("M10 11v6"),
@@ -68,9 +52,9 @@ const TRASH: &[Mark] = &[
     Mark::D("M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"),
 ];
 
-const PLAY: &[Mark] = &[
-    Mark::D("M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"),
-];
+const PLAY: &[Mark] = &[Mark::D(
+    "M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z",
+)];
 
 const REFRESH: &[Mark] = &[
     Mark::D("M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"),
@@ -119,25 +103,16 @@ const MOON: &[Mark] = &[
     Mark::D("M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"),
 ];
 
-const CLOSE: &[Mark] = &[
-    Mark::D("M18 6 6 18"),
-    Mark::D("m6 6 12 12"),
-];
+const CLOSE: &[Mark] = &[Mark::D("M18 6 6 18"), Mark::D("m6 6 12 12")];
 
 const HOME: &[Mark] = &[
     Mark::D("M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"),
     Mark::D("M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"),
 ];
 
-const HISTORY: &[Mark] = &[
-    Mark::Circle(12, 12, 10),
-    Mark::D("M12 6v6h4"),
-];
+const HISTORY: &[Mark] = &[Mark::Circle(12, 12, 10), Mark::D("M12 6v6h4")];
 
-const QUERY: &[Mark] = &[
-    Mark::D("m16 18 6-6-6-6"),
-    Mark::D("m8 6-6 6 6 6"),
-];
+const QUERY: &[Mark] = &[Mark::D("m16 18 6-6-6-6"), Mark::D("m8 6-6 6 6 6")];
 
 const IMPORT: &[Mark] = &[
     Mark::D("M12 3v12"),
@@ -192,6 +167,23 @@ const LIST_ARROW: &[Mark] = &[
     Mark::D("M17 9l3 3-3 3"),
 ];
 
+const BARCHART: &[Mark] = &[
+    Mark::D("M3 3v16a2 2 0 0 0 2 2h16"),
+    Mark::D("M18 17V9"),
+    Mark::D("M13 17V5"),
+    Mark::D("M8 17v-3"),
+];
+
+const MORE: &[Mark] = &[
+    Mark::Dot(12, 5, 1),
+    Mark::Dot(12, 12, 1),
+    Mark::Dot(12, 19, 1),
+];
+
+const PANEL_BOTTOM: &[Mark] = &[Mark::Rect(3, 3, 18, 18, 2), Mark::D("M3 15h18")];
+
+const SPLIT: &[Mark] = &[Mark::Rect(3, 3, 18, 18, 2), Mark::D("M12 3v18")];
+
 pub(super) fn marks(icon: Icon) -> &'static [Mark] {
     match icon {
         Icon::Plus => PLUS,
@@ -224,5 +216,9 @@ pub(super) fn marks(icon: Icon) -> &'static [Mark] {
         Icon::Unlock => UNLOCK,
         Icon::Database => DATABASE,
         Icon::ListArrow => LIST_ARROW,
+        Icon::BarChart => BARCHART,
+        Icon::More => MORE,
+        Icon::PanelBottom => PANEL_BOTTOM,
+        Icon::Split => SPLIT,
     }
 }

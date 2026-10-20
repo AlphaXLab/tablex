@@ -15,6 +15,8 @@ use crate::theme;
 mod form;
 mod import;
 mod menu;
+mod menu_model;
+mod native_menu;
 mod table_sql;
 mod welcome;
 mod workspace;
@@ -79,6 +81,10 @@ pub struct TableXApp {
     editor_ratio: f32,
     selected_rows: HashMap<u64, usize>,
     import: import::ImportState,
+    /// Inspector filter: skip NULL cells.
+    hide_null_fields: bool,
+    /// Same menu command already applied during this pass (native menu + key).
+    menu_guard: Option<(String, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,6 +110,8 @@ struct ConsoleEntry {
 struct LiveConn {
     state: LiveState,
     schemas: Vec<SchemaNode>,
+    server_version: Option<String>,
+    tls_version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -125,6 +133,8 @@ impl LiveConn {
         Self {
             state: LiveState::Connecting,
             schemas: Vec::new(),
+            server_version: None,
+            tls_version: None,
         }
     }
 
@@ -328,6 +338,8 @@ impl TableXApp {
             editor_ratio: 0.5,
             selected_rows: HashMap::new(),
             import: import::ImportState::default(),
+            hide_null_fields: false,
+            menu_guard: None,
         }
     }
 
@@ -421,6 +433,8 @@ impl TableXApp {
                     connection_id,
                     schemas,
                     elapsed_ms,
+                    server_version,
+                    tls_version,
                 } => {
                     self.live.insert(
                         connection_id,
@@ -430,6 +444,8 @@ impl TableXApp {
                                 .into_iter()
                                 .map(|schema| SchemaNode::new(schema.name))
                                 .collect(),
+                            server_version,
+                            tls_version,
                         },
                     );
                     self.status = format!("Connected in {elapsed_ms} ms");
@@ -454,6 +470,8 @@ impl TableXApp {
                         LiveConn {
                             state: LiveState::Failed(message.clone()),
                             schemas: Vec::new(),
+                            server_version: None,
+                            tls_version: None,
                         },
                     );
                     if self.demo_pending == Some(connection_id) {
@@ -832,7 +850,7 @@ impl TableXApp {
     }
 
     fn backup_selected(&mut self) {
-        let Some(id) = self.selected else {
+        let Some(id) = self.focus_id() else {
             self.status = "Select a connection to back up".into();
             return;
         };
@@ -840,9 +858,7 @@ impl TableXApp {
             return;
         };
         if config.engine != EngineKind::Sqlite {
-            self.status =
-                "Backup in this version copies a SQLite file. Server dumps are not available yet."
-                    .into();
+            self.status = "Server dumps aren't in this version yet.".into();
             return;
         }
         let src = Path::new(&config.file_path);
@@ -858,7 +874,7 @@ impl TableXApp {
     }
 
     fn restore_selected(&mut self) {
-        let Some(id) = self.selected else {
+        let Some(id) = self.focus_id() else {
             self.status = "Select a connection to restore".into();
             return;
         };
@@ -866,8 +882,7 @@ impl TableXApp {
             return;
         };
         if config.engine != EngineKind::Sqlite {
-            self.status =
-                "Restore in this version copies a SQLite .bak file back over the database.".into();
+            self.status = "Server dumps aren't in this version yet.".into();
             return;
         }
         let bak = format!("{}.bak", config.file_path);

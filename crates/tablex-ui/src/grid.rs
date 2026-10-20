@@ -10,8 +10,6 @@ use tablex_core::{CellValue, ResultSet};
 
 use crate::theme::{self, Palette};
 
-const INDEX_W: f32 = 46.0;
-
 pub struct GridOutput {
     pub selected: Option<usize>,
     pub header_clicked: Option<String>,
@@ -37,15 +35,9 @@ pub fn data_grid(
         };
     }
 
-    // The caller sizes this `Ui` with an explicit rect. `max_rect` is that rect;
-    // `available_rect_before_wrap` can come back short after nested panels.
-    let max_rect = ui.max_rect();
-    let avail = ui.available_rect_before_wrap();
-    let area = if max_rect.height() >= avail.height() {
-        max_rect
-    } else {
-        avail
-    };
+    // Stay inside the caller's clip. A larger `max_rect` would let the header
+    // and scrolled cell text paint over the toolbar.
+    let area = ui.max_rect().intersect(ui.clip_rect());
     let header_rect = Rect::from_min_size(area.min, egui::vec2(area.width(), theme::HEADER_H));
     let body_rect = Rect::from_min_max(egui::pos2(area.min.x, header_rect.max.y), area.max);
     if header_rect.width() < 2.0 || body_rect.height() < 2.0 {
@@ -56,14 +48,7 @@ pub fn data_grid(
     }
 
     ui.painter()
-        .rect_filled(header_rect, CornerRadius::ZERO, pal.header);
-    ui.painter()
         .rect_filled(body_rect, CornerRadius::ZERO, pal.canvas);
-    ui.painter().hline(
-        header_rect.x_range(),
-        header_rect.bottom(),
-        Stroke::new(1.0, pal.grid_line),
-    );
 
     let width_id = ui.scope_id().with(("grid-widths", tab_id));
     let mut widths = ui
@@ -79,7 +64,7 @@ pub fn data_grid(
             .max_rect(body_rect)
             .layout(Layout::top_down(egui::Align::Min)),
     );
-    body_ui.set_clip_rect(body_rect);
+    body_ui.shrink_clip_rect(body_rect);
     let row_count = result.rows.len();
     let output = ScrollArea::both()
         .id_salt(("grid-body", tab_id))
@@ -123,28 +108,16 @@ fn paint_header(
     pal: Palette,
 ) -> Option<String> {
     let mut painter = ui.painter().clone();
-    painter.set_clip_rect(header_rect);
-
-    let index_rect = Rect::from_min_size(header_rect.min, egui::vec2(INDEX_W, theme::HEADER_H));
-    painter.rect_filled(index_rect, CornerRadius::ZERO, pal.header);
-    painter.text(
-        index_rect.left_center() + egui::vec2(10.0, 0.0),
-        Align2::LEFT_CENTER,
-        "#",
-        theme::semi(11.0),
-        pal.text_faint,
-    );
-    painter.vline(
-        index_rect.right(),
-        index_rect.y_range(),
+    painter.shrink_clip_rect(header_rect);
+    painter.rect_filled(header_rect, CornerRadius::ZERO, pal.header);
+    painter.hline(
+        header_rect.x_range(),
+        header_rect.bottom(),
         Stroke::new(1.0, pal.grid_line),
     );
 
-    let columns_clip = Rect::from_min_max(
-        egui::pos2(index_rect.right(), header_rect.min.y),
-        header_rect.max,
-    );
-    painter.set_clip_rect(columns_clip);
+    let columns_clip = header_rect;
+    painter.shrink_clip_rect(columns_clip);
     let mut x = columns_clip.min.x - scroll_x;
     let mut header_clicked = None;
     for (index, column) in result.columns.iter().enumerate() {
@@ -159,12 +132,12 @@ fn paint_header(
             _ => "",
         };
         let mut text_painter = painter.clone();
-        text_painter.set_clip_rect(rect.intersect(columns_clip).shrink2(egui::vec2(8.0, 0.0)));
+        text_painter.shrink_clip_rect(rect.shrink2(egui::vec2(8.0, 0.0)));
         text_painter.text(
             rect.left_center() + egui::vec2(8.0, 0.0),
             Align2::LEFT_CENTER,
             format!("{}{mark}", column.name),
-            theme::semi(12.0),
+            theme::ui(12.0),
             pal.text,
         );
         painter.vline(
@@ -224,15 +197,13 @@ fn extend_sheet(
     if extra < 2.0 {
         return;
     }
-    let total = INDEX_W + widths.iter().sum::<f32>();
+    let total = widths.iter().sum::<f32>();
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(total.max(ui.available_width()), extra),
         Sense::hover(),
     );
     let stroke = Stroke::new(1.0, pal.grid_line);
-    ui.painter()
-        .vline(rect.min.x + INDEX_W, rect.y_range(), stroke);
-    let mut x = rect.min.x + INDEX_W;
+    let mut x = rect.min.x;
     for width in widths {
         x += *width;
         ui.painter().vline(x, rect.y_range(), stroke);
@@ -280,7 +251,7 @@ fn body_rows(
     selected: Option<usize>,
     pal: Palette,
 ) -> Option<usize> {
-    let total = INDEX_W + widths.iter().sum::<f32>();
+    let total = widths.iter().sum::<f32>();
     let mut selection = selected;
     if result.rows.is_empty() {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total.max(160.0), 36.0), Sense::hover());
@@ -313,16 +284,7 @@ fn body_rows(
             Stroke::new(1.0, pal.grid_line),
         );
 
-        let index_rect = Rect::from_min_size(rect.min, egui::vec2(INDEX_W, theme::ROW_H));
-        ui.painter().text(
-            index_rect.left_center() + egui::vec2(10.0, 0.0),
-            Align2::LEFT_CENTER,
-            format!("{}", row_index + 1),
-            FontId::monospace(11.0),
-            pal.text_faint,
-        );
-
-        let mut x = rect.min.x + INDEX_W;
+        let mut x = rect.min.x;
         for (col_index, width) in widths.iter().copied().enumerate() {
             let cell_rect =
                 Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(width, theme::ROW_H));
@@ -339,9 +301,12 @@ fn body_rows(
 }
 
 fn paint_cell(ui: &egui::Ui, rect: Rect, cell: &CellValue, pal: Palette) {
-    let text_rect = rect.shrink2(egui::vec2(8.0, 1.0));
+    let text_rect = rect.shrink2(egui::vec2(8.0, 0.0));
     let mut painter = ui.painter().clone();
-    painter.set_clip_rect(text_rect);
+    // Intersect with the scroll viewport. Replacing the clip lets a scrolled
+    // row paint over the header and the toolbar.
+    painter.shrink_clip_rect(rect);
+    painter.shrink_clip_rect(text_rect);
     match cell {
         CellValue::Null => {
             let mut job = egui::text::LayoutJob::default();
@@ -356,8 +321,7 @@ fn paint_cell(ui: &egui::Ui, rect: Rect, cell: &CellValue, pal: Palette) {
                 },
             );
             let galley = painter.layout_job(job);
-            let pos = egui::pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5);
-            painter.galley(pos, galley, pal.text_faint);
+            paint_galley_in_row(&painter, rect, text_rect.left(), galley, pal.text_faint);
         }
         CellValue::Text(text) => {
             let shown: String = if text.chars().count() > 240 {
@@ -365,13 +329,27 @@ fn paint_cell(ui: &egui::Ui, rect: Rect, cell: &CellValue, pal: Palette) {
             } else {
                 text.clone()
             };
-            painter.text(
-                text_rect.left_center(),
-                Align2::LEFT_CENTER,
-                shown,
-                FontId::monospace(12.0),
-                pal.text,
-            );
+            let galley = painter.layout_no_wrap(shown, FontId::monospace(12.0), pal.text);
+            paint_galley_in_row(&painter, rect, text_rect.left(), galley, pal.text);
         }
     }
+}
+
+/// Center the glyph ink in the row, not the fallback font's line box.
+/// Burmese and other mixed scripts use a taller fallback face; centering that
+/// box drifts the ink off the selection rect.
+fn paint_galley_in_row(
+    painter: &egui::Painter,
+    row: Rect,
+    left: f32,
+    galley: std::sync::Arc<egui::Galley>,
+    color: Color32,
+) {
+    let mesh = galley.mesh_bounds;
+    let pos_y = if mesh.height() > 0.5 {
+        row.center().y - mesh.center().y
+    } else {
+        row.center().y - galley.size().y * 0.5
+    };
+    painter.galley(egui::pos2(left, pos_y), galley, color);
 }

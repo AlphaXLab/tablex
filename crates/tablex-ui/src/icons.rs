@@ -41,6 +41,10 @@ pub enum Icon {
     Lock,
     Unlock,
     Database,
+    BarChart,
+    More,
+    PanelBottom,
+    Split,
 }
 
 pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -58,6 +62,13 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                     map(rect, cx as f32, cy as f32),
                     r as f32 / 24.0 * rect.width(),
                     stroke,
+                );
+            }
+            paths::Mark::Dot(cx, cy, r) => {
+                painter.circle_filled(
+                    map(rect, cx as f32, cy as f32),
+                    r as f32 / 24.0 * rect.width(),
+                    color,
                 );
             }
             paths::Mark::Ellipse(cx, cy, rx, ry) => {

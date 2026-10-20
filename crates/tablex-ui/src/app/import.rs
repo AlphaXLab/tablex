@@ -1164,7 +1164,7 @@ fn paint_map_header(ui: &mut egui::Ui, width: f32, pal: Palette) {
 fn labeled_clip(ui: &mut egui::Ui, text: &str, width: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width.max(40.0), 22.0), Sense::hover());
     let mut painter = ui.painter().clone();
-    painter.set_clip_rect(rect);
+    painter.shrink_clip_rect(rect);
     painter.text(
         rect.left_center(),
         Align2::LEFT_CENTER,

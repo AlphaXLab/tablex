@@ -12,8 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use tablex_core::{
-    qualified_name, sheet_from_cells, ConnectionConfig, DatabaseSession, ParsedSheet, RelationInfo,
-    SchemaInfo, StatementOutcome, IMPORT_ROW_CAP,
+    qualified_name, sheet_from_cells, CellValue, ConnectionConfig, DatabaseSession, EngineKind,
+    ParsedSheet, RelationInfo, SchemaInfo, StatementOutcome, IMPORT_ROW_CAP,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
@@ -24,6 +24,10 @@ pub enum EngineEvent {
         connection_id: Uuid,
         schemas: Vec<SchemaInfo>,
         elapsed_ms: u128,
+        /// Short server version, such as `8.0.42` or `3.46.1`.
+        server_version: Option<String>,
+        /// TLS protocol when the session is encrypted, such as `TLSv1.3`.
+        tls_version: Option<String>,
     },
     ConnectFailed {
         connection_id: Uuid,
@@ -302,6 +306,64 @@ fn worker(mut rx: UnboundedReceiver<Job>, events: Arc<Mutex<Vec<EngineEvent>>>) 
     });
 }
 
+async fn connection_banner(session: &dyn DatabaseSession) -> (Option<String>, Option<String>) {
+    let version_sql = match session.engine() {
+        EngineKind::Sqlite => "SELECT sqlite_version()",
+        EngineKind::Mysql => "SELECT VERSION()",
+        EngineKind::Postgres => "SELECT current_setting('server_version')",
+    };
+    let server_version = scalar(session, version_sql)
+        .await
+        .map(|raw| shorten_version(&raw));
+    let tls_sql = match session.engine() {
+        EngineKind::Sqlite => None,
+        EngineKind::Mysql => Some("SHOW STATUS LIKE 'Ssl_version'"),
+        EngineKind::Postgres => {
+            Some("SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+        }
+    };
+    let tls_version = match tls_sql {
+        Some(sql) => scalar(session, sql).await.and_then(|raw| {
+            let text = raw.trim();
+            if text.is_empty()
+                || text == "0"
+                || text.eq_ignore_ascii_case("off")
+                || text.eq_ignore_ascii_case("ssl_version")
+            {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }),
+        None => None,
+    };
+    (server_version, tls_version)
+}
+
+async fn scalar(session: &dyn DatabaseSession, sql: &str) -> Option<String> {
+    let outcome = session.execute(sql, 1).await.ok()?;
+    let row = outcome.result?.rows.into_iter().next()?;
+    row.into_iter().rev().find_map(|cell| match cell {
+        CellValue::Text(text) => {
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+        CellValue::Null => None,
+    })
+}
+
+fn shorten_version(raw: &str) -> String {
+    let raw = raw.trim();
+    raw.split(|c: char| c == '-' || c.is_whitespace())
+        .next()
+        .unwrap_or(raw)
+        .to_string()
+}
+
 async fn dispatch(
     job: Job,
     sessions: Arc<tokio::sync::Mutex<HashMap<Uuid, Arc<dyn DatabaseSession>>>>,
@@ -317,11 +379,12 @@ async fn dispatch(
                     tablex_drivers::seed_demo(session.as_ref()).await?;
                 }
                 let schemas = session.list_schemas().await?;
-                Ok::<_, tablex_core::Error>((session, schemas))
+                let (server_version, tls_version) = connection_banner(session.as_ref()).await;
+                Ok::<_, tablex_core::Error>((session, schemas, server_version, tls_version))
             }
             .await;
             match opened {
-                Ok((session, schemas)) => {
+                Ok((session, schemas, server_version, tls_version)) => {
                     sessions.lock().await.insert(connection_id, session);
                     push(
                         &events,
@@ -329,6 +392,8 @@ async fn dispatch(
                             connection_id,
                             schemas,
                             elapsed_ms: started.elapsed().as_millis(),
+                            server_version,
+                            tls_version,
                         },
                     );
                 }
