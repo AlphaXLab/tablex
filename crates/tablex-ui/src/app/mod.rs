@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 use crate::theme;
 
+mod export_ui;
+mod files;
 mod form;
 mod import;
 mod menu;
@@ -112,6 +114,9 @@ pub struct TableXApp {
     overview: Option<ItemOverview>,
     destructive: Option<DestructiveDialog>,
     clone_dialog: Option<CloneDialog>,
+    export_dialog: Option<export_ui::ExportDialog>,
+    export_run: Option<export_ui::ExportRun>,
+    dump_import: Option<export_ui::DumpImport>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,11 +203,9 @@ enum SideKind {
         name: String,
         purpose: CatalogUse,
     },
-    Export {
-        schema: String,
-        name: String,
-        format: ExportFormat,
-    },
+    ExportColumns,
+    ExportData { index: usize },
+    ExportCatalog { index: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -212,9 +215,10 @@ enum CatalogUse {
     Overview,
 }
 
-#[derive(Clone, Copy)]
-enum ExportFormat {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportFileKind {
     Csv,
+    Json,
     Sql,
 }
 
@@ -497,6 +501,9 @@ impl TableXApp {
             overview: None,
             destructive: None,
             clone_dialog: None,
+            export_dialog: None,
+            export_run: None,
+            dump_import: None,
         }
     }
 
@@ -729,6 +736,10 @@ impl TableXApp {
                     outcome,
                     elapsed_ms,
                 } => {
+                    if self.dump_matches(request_id) {
+                        self.dump_finished(true, None);
+                        continue;
+                    }
                     if request_id != 0 && self.side_queries.contains_key(&request_id) {
                         let query = self.side_queries.remove(&request_id).unwrap();
                         self.finish_side(query, outcome.result);
@@ -813,6 +824,10 @@ impl TableXApp {
                     request_id,
                     message,
                 } => {
+                    if self.dump_matches(request_id) {
+                        self.dump_finished(false, Some(message));
+                        continue;
+                    }
                     if request_id != 0 && self.side_queries.contains_key(&request_id) {
                         let query = self.side_queries.remove(&request_id).unwrap();
                         self.fail_side(query, &message);
@@ -1690,11 +1705,9 @@ impl TableXApp {
                     }
                 }
             }
-            SideKind::Export {
-                schema,
-                name,
-                format,
-            } => self.write_export(query.connection_id, &schema, &name, format, result.as_ref()),
+            SideKind::ExportColumns => self.note_export_columns(result),
+            SideKind::ExportData { index } => self.note_export_data(index, result),
+            SideKind::ExportCatalog { index } => self.note_export_catalog(index, result),
         }
     }
 
@@ -1716,6 +1729,13 @@ impl TableXApp {
                 return;
             }
         }
+        if matches!(
+            query.kind,
+            SideKind::ExportColumns | SideKind::ExportData { .. } | SideKind::ExportCatalog { .. }
+        ) {
+            self.fail_export(message);
+            return;
+        }
         self.push_toast(message.to_string());
     }
 
@@ -1733,61 +1753,6 @@ impl TableXApp {
         }
         self.ctx.copy_text(text.to_string());
         self.push_toast("Copied.");
-    }
-
-    fn write_export(
-        &mut self,
-        connection_id: Uuid,
-        schema: &str,
-        name: &str,
-        format: ExportFormat,
-        result: Option<&ResultSet>,
-    ) {
-        let Some(set) = result else {
-            self.push_toast("The export query returned no rows.");
-            return;
-        };
-        let columns: Vec<String> = set.columns.iter().map(|column| column.name.clone()).collect();
-        let engine = self
-            .store
-            .get(connection_id)
-            .map(|config| config.engine)
-            .unwrap_or(EngineKind::Sqlite);
-        let (ext, body) = match format {
-            ExportFormat::Csv => ("csv", scripts::csv_text(&columns, &set.rows)),
-            ExportFormat::Sql => match scripts::insert_script(engine, schema, name, &columns, &set.rows)
-            {
-                Ok(sql) => ("sql", sql),
-                Err(_) => {
-                    self.push_toast("Could not build the INSERT script.");
-                    return;
-                }
-            },
-        };
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let dir = std::path::PathBuf::from(home).join("tablex-export");
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            self.push_toast(format!("Export failed: {err}"));
-            return;
-        }
-        let safe: String = name
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-                    ch
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let path = dir.join(format!("{safe}.{ext}"));
-        match std::fs::write(&path, body) {
-            Ok(_) => {
-                let truncated = if set.truncated { " (truncated)" } else { "" };
-                self.push_toast(format!("Exported to {}{truncated}", path.display()));
-            }
-            Err(err) => self.push_toast(format!("Export failed: {err}")),
-        }
     }
 
     fn finish_script(&mut self, batch_id: u64, ok: bool, message: Option<String>) {

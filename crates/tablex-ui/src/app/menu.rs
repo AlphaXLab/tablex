@@ -549,11 +549,11 @@ impl TableXApp {
                 let message = self.status.clone();
                 self.push_toast(message);
             }
-            MenuAction::ExportTables => self.stub("Export Tables"),
-            MenuAction::ExportColumns => self.stub("Export this Table with Column Selection"),
+            MenuAction::ExportTables => self.open_export_from_menu(false),
+            MenuAction::ExportColumns => self.open_export_from_menu(true),
             MenuAction::ImportCsv => self.open_import_kind(SourceKind::Csv),
             MenuAction::ImportJson => self.open_import_kind(SourceKind::Json),
-            MenuAction::ImportSql => self.stub("Import from SQL Dump"),
+            MenuAction::ImportSql => self.open_sql_dump(),
             MenuAction::Close => self.close_file(),
             MenuAction::Undo => self.stub("Undo"),
             MenuAction::Redo => self.stub("Redo"),

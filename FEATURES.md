@@ -1,7 +1,6 @@
 # TableX — Features in this build
 
-Inventory of what ships on `main` after [PR #2](https://github.com/AlphaXLab/tablex/pull/2) (squash merge `8b24cf9`, 2026-10-20).  
-Scope: **working** vs **visible but stubbed** vs **not in this build**.
+What this branch does. **Working** means you can use it. **Stub** means the control is visible and shows a toast. **Not in this build** means it is absent.
 
 **Engines (v1):** PostgreSQL · MySQL / MariaDB · SQLite  
 **UI:** egui / eframe (native, no Electron) · dark & light themes · Lucide vector icons  
@@ -42,19 +41,20 @@ Scope: **working** vs **visible but stubbed** vs **not in this build**.
 | Eye — Quick Look | Stub (toast) |
 | List + arrow — Import | Working (opens wizard) |
 | Padlock — read-only session toggle | Working (blocks writes & imports; browsing OK) |
-| Database stack — schema / tree filter | Working |
-| Dim **SQL** label + connection status pill | Working (env · engine · DB/file · TLS when applicable · open table/query) |
+| Database stack — schema filter | Working |
+| Dim **SQL** label + connection status pill | Working (env · engine · DB/file · TLS when applicable · open table/query). The pill fills the gap before the right-hand icons. |
+| Metrics (bar chart) | Stub (toast) |
 | Refresh | Working |
-| Theme (sun/moon) | Working |
-| Toggle left sidebar | Working |
-| Toggle right inspector | Working |
+| Search — Open Anything | Working (focuses sidebar search) |
+| More (…) — Backup, Restore, Cancel queries, User management, Workspace overview, Customize toolbar, Theme | Backup / Restore / Theme working. Cancel, user management, overview, and customize are stubs |
+| Toggle left sidebar / statement log / right inspector | Working (accent when the panel is open) |
 
 ### Menu bar (core menus only)
 
 **File · Edit · View · Connection · Navigate**  
-(Not included yet: Tools, Theme/Plugins, Help.)
+On macOS the same items are the system menu bar. (Not included yet: Tools, Theme/Plugins, Help.)
 
-Shortcuts: **Ctrl** on Linux/Windows, **Cmd** on macOS. While a text field is focused, most shortcuts are skipped (except line comment and run current query).
+Shortcuts: **Ctrl** on Linux/Windows, **Cmd** on macOS. While a text field is focused, most shortcuts are skipped (except line comment and run current query). Shift chords stay specific: Shift+Ctrl+Z does not also fire Ctrl+Z.
 
 #### File
 
@@ -67,11 +67,11 @@ Shortcuts: **Ctrl** on Linux/Windows, **Cmd** on macOS. While a text field is fo
 | New SQL Viewer | Working |
 | Backup… | Working |
 | Restore… | Working |
-| Export ▸ Export Tables… | Stub |
-| Export ▸ Export this Table with Column Selection… | Stub |
+| Export ▸ Export Tables… (Shift+Ctrl+E / ⇧⌘E) | Working (dialog below) |
+| Export ▸ Export this Table with Column Selection… | Working (same dialog, one table, column checklist) |
 | Import ▸ From CSV… | Working (wizard) |
 | Import ▸ From JSON… | Working (wizard entry; JSON import source still “coming soon” in wizard) |
-| Import ▸ From SQL Dump… | Stub |
+| Import ▸ From SQL Dump… | Working (native file picker, transaction, progress, cancel) |
 | Close | Working |
 
 #### Edit
@@ -79,11 +79,13 @@ Shortcuts: **Ctrl** on Linux/Windows, **Cmd** on macOS. While a text field is fo
 | Item | Status |
 | --- | --- |
 | Undo / Redo | Stub |
-| Commit / Discard / Preview | Stub |
+| Commit / Discard | Working for uncommitted cell edits on the open table (needs a primary key) |
+| Preview | Stub |
 | Add Row / Duplicate Rows | Stub |
 | Cut / Paste / Paste to Selected Cells | Stub |
 | Copy / Copy Selected Cells | Working (selected row as TSV) |
-| Delete / Select All | Stub |
+| Delete | Working when rows are selected (confirm, then `DELETE`) |
+| Select All | Stub |
 | Toggle Line Comment | Working (SQL Query tab) |
 | Toggle Block Comment | Stub |
 | Increase / Decrease Font Size | Working |
@@ -137,8 +139,11 @@ Shortcuts: **Ctrl** on Linux/Windows, **Cmd** on macOS. While a text field is fo
 | Search placeholder **Search for item...** | Working |
 | Magnifying glass + sliders filter (Functions / Tables / Views) | Working |
 | Tree sections: Functions, Tables, Views | Working |
+| `+` menu: New Query, New Group, Table, View, Function/Procedure | Working (SQLite has no functions, so that item is disabled there). Groups are session-only |
+| Pin to top | Working for the session (not saved) |
 | New query (Queries) | Working |
 | Session History statements | Working |
+| Right-click a table or view | Working (menu below) |
 
 ### Right inspector
 
@@ -146,13 +151,13 @@ Shortcuts: **Ctrl** on Linux/Windows, **Cmd** on macOS. While a text field is fo
 | --- | --- |
 | Search for field… | Working |
 | No row selected → table meta (data size, index size, total size, rows, comment) | Working |
-| Row selected → field values | Working |
+| Row selected → editable field values | Working (NULL toggle, text fields). Commit / Discard in the inspector and in Edit. Writes need a primary key and are blocked while read-only |
 
 ---
 
 ## 3. Table tabs
 
-Layout (top → bottom): **grid → Filters/Columns/pager footer → Data \| Structure \| Index + add button → statement log**.
+Layout (top → bottom): **grid → one footer row (Data \| Structure \| Index, then Filters, Columns, pager) → statement log**. The grid is clipped above the footer and the log, so they do not paint over the rows.
 
 | Feature | Status |
 | --- | --- |
@@ -170,10 +175,12 @@ Layout (top → bottom): **grid → Filters/Columns/pager footer → Data \| Str
 | **Structure** mode (name, type, nullability, default, key hints) | Working (read-only) |
 | **Index** mode (index list; SQLite PK as `PRIMARY`) | Working (read-only) |
 | **+ Row** / **+ Column** / **+ Index** | Stub (toast) |
-| Bottom statement log (`SELECT`, `COUNT(*)`, size/comment queries) | Working |
-| Inline cell edit / multi-row commit / duplicate / delete | Not in this build |
+| Bottom statement log | Working. Each entry is a timestamp on its own line and the SQL indented under it. Failed statements stay red |
+| Inline cell edit | Working (double-click a cell, or edit in the right inspector). Commit writes `UPDATE`s for dirty cells. Needs a primary key |
+| Delete selected rows | Working (confirm) |
+| Duplicate rows | Stub |
 | Foreign-key follow / Quick Look | Not in this build (Quick Look toast only) |
-| Export from table | Not in this build |
+| Export | Working (File menu and the sidebar Export submenu) |
 
 ---
 
@@ -212,6 +219,54 @@ Full-screen: source left · target right · flow arrow · mapping grid · **Gene
 | Run (executes script one statement at a time; stops on first error) | Working |
 | Read-only blocks Run | Working |
 | Preview / script row cap (~2,000 per source) | Working |
+| Sidebar **Import ▸ From CSV…** | Working (opens this wizard with that table as the target, Append rows) |
+
+---
+
+## 5b. Export
+
+Opened from **File ▸ Export** or a table’s **Export** submenu. Shift+Ctrl+E (⇧⌘E on macOS) opens Export Tables from either place.
+
+| Feature | Status |
+| --- | --- |
+| Choose tables (current one starts selected) | Working |
+| Export this table with a column checklist | Working |
+| CSV (header row, delimiter, NULL text) | Working |
+| JSON (NULL as JSON null, or as the NULL text) | Working |
+| SQL INSERT, optional CREATE TABLE | Working |
+| Output file, or a folder when more than one table is selected | Working. Browse opens a native dialog (zenity on Linux, the system panel on macOS). The path can also be typed |
+| Reads up to 100,000 rows per table | Working (toast says when a table was truncated) |
+
+## 5c. Import a SQL dump
+
+**Import ▸ From SQL Dump…** picks a `.sql` file and runs it on the focused connection.
+
+| Feature | Status |
+| --- | --- |
+| Split on semicolons outside quotes, `--` / `#` / `/* */` comments, and `$tag$` bodies | Working (PostgreSQL, MySQL, SQLite dumps) |
+| Run inside a transaction, then commit | Working. If the file already has `BEGIN` / `COMMIT`, those statements run as written |
+| Progress bar and Cancel | Working. Cancel rolls back when TableX opened the transaction. The current statement finishes first; the engine has no mid-statement cancel |
+| Stop at the first error and show the line | Working |
+| Console log | Working, summarized (`-- import file — N statements`, a line every 50 statements, then the result). The dump itself is not copied into the log |
+| Read-only | Blocks the import |
+
+## 5d. Sidebar table menu
+
+Right-click one table or view. Shift-click and Ctrl/Cmd-click change the selection used by Truncate and Delete.
+
+| Item | Status |
+| --- | --- |
+| Open in new tab / Open structure | Working |
+| Item overview (rows, sizes, comment, DDL) | Working |
+| Copy name (every selected name) | Working |
+| Pin to top / Unpin | Working for the session |
+| Export ▸ Export Tables… / Export this Table with Column Selection… | Working |
+| Import ▸ From CSV… / From SQL Dump… | Working |
+| New ▸ Table, View, Function/Procedure, New Group | Same as the sidebar `+` menu |
+| Copy Script As ▸ CREATION, DROP, TRUNCATE, Laravel Migration | Working (copied to the clipboard). TRUNCATE is commented out on SQLite. Laravel is a PHP migration from the column catalog |
+| Clone… | Working (`CREATE TABLE … AS SELECT` plus indexes) |
+| Truncate… / Delete… | Working after confirm. Views are skipped. SQLite uses `DELETE FROM` |
+| Generate diagram ▸ ER diagram | Stub (toast) |
 
 ---
 
@@ -239,7 +294,7 @@ cargo run
 
 | Feature | Status |
 | --- | --- |
-| Unit tests (URL parse, quoting, CSV planning, connection file) | Working |
+| Unit tests (URL parse, quoting, CSV planning, connection file, SQL dump splitter, CSV/SQL exporters) | Working |
 | Integration tests (temp SQLite via driver + engine, CSV import) | Working |
 | Bundled Inter + JetBrains Mono (OFL) | Working |
 | Lucide icons (ISC) | Working |
@@ -251,11 +306,10 @@ cargo run
 - Redis, MongoDB, and other non-SQL engines  
 - SSH tunnels and jump hosts  
 - ER diagrams / Metrics Board / Process List / User Management (TablePlus Tools)  
-- Inline editing, commit/discard workflow, multi-row write  
-- Full Export UX  
 - OS keychain for secrets  
 - Custom CA / `verify-full` hostname pinning  
-- Native OS file picker (paths are typed / pasted)  
+- Native file picker for every path (export and SQL dump use one; other paths are still typed)  
+- Cancel a single statement while it is running  
 - Virtualized unlimited grids (paging used instead)  
 - Plugin system  
 
@@ -266,7 +320,8 @@ cargo run
 1. Save PG / MySQL / SQLite connections (or open the demo DB).  
 2. Browse tables with Filters, Columns, sort, Limit/Offset, Structure, Index, and a statement log.  
 3. Run SQL in a dedicated Query tab (Beautify, limits, results + log).  
-4. Import CSV or copy from another DB via the wizard (Generate script or Run).  
-5. Toggle read-only, theme, and sidebars; use the core menus for the wired actions above.
+4. Import CSV or copy from another DB via the wizard (Generate script or Run). Import a `.sql` dump from the File menu or a table’s Import submenu.  
+5. Export tables to CSV, JSON, or SQL (Shift+Ctrl+E), including a column checklist for one table.  
+6. Edit cells in the grid or the right inspector, then Commit. Toggle read-only, theme, and sidebars.
 
 Anything marked **Stub** shows a toast that it is not in this version yet.

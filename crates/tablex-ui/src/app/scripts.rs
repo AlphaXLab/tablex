@@ -307,26 +307,109 @@ pub(super) fn clone_script(
     }
 }
 
-pub(super) fn csv_text(columns: &[String], rows: &[Vec<CellValue>]) -> String {
-    let mut out = columns
-        .iter()
-        .map(|column| csv_field(column))
-        .collect::<Vec<_>>()
-        .join(",");
+#[derive(Clone, Debug)]
+pub(super) struct CsvOptions {
+    pub header: bool,
+    pub delimiter: String,
+    pub null_as: String,
+}
+
+impl Default for CsvOptions {
+    fn default() -> Self {
+        Self {
+            header: true,
+            delimiter: ",".into(),
+            null_as: String::new(),
+        }
+    }
+}
+
+pub(super) fn csv_export(columns: &[String], rows: &[Vec<CellValue>], options: &CsvOptions) -> String {
+    let delimiter = csv_delimiter(&options.delimiter);
+    let mut out = String::new();
+    if options.header {
+        out.push_str(
+            &columns
+                .iter()
+                .map(|column| csv_field(column, delimiter))
+                .collect::<Vec<_>>()
+                .join(&delimiter.to_string()),
+        );
+    }
     for row in rows {
-        out.push('\n');
+        if !out.is_empty() {
+            out.push('\n');
+        }
         let fields: Vec<String> = columns
             .iter()
             .enumerate()
             .map(|(index, _)| match row.get(index) {
-                Some(CellValue::Text(text)) => csv_field(text),
-                _ => String::new(),
+                Some(CellValue::Text(text)) => csv_field(text, delimiter),
+                _ => csv_field(&options.null_as, delimiter),
             })
             .collect();
-        out.push_str(&fields.join(","));
+        out.push_str(&fields.join(&delimiter.to_string()));
     }
-    out.push('\n');
+    if !out.is_empty() {
+        out.push('\n');
+    }
     out
+}
+
+pub(super) fn json_export(columns: &[String], rows: &[Vec<CellValue>], null_as: &str) -> String {
+    let json_null = null_as.is_empty() || null_as.eq_ignore_ascii_case("null");
+    let mut lines = vec!["[".to_string()];
+    for (row_index, row) in rows.iter().enumerate() {
+        let mut fields = Vec::new();
+        for (index, column) in columns.iter().enumerate() {
+            let value = match row.get(index) {
+                Some(CellValue::Text(text)) => json_string(text),
+                _ if json_null => "null".to_string(),
+                _ => json_string(null_as),
+            };
+            fields.push(format!("{}: {value}", json_string(column)));
+        }
+        let comma = if row_index + 1 == rows.len() { "" } else { "," };
+        lines.push(format!("  {{{}}}{comma}", fields.join(", ")));
+    }
+    lines.push("]".to_string());
+    lines.join("\n")
+}
+
+pub(super) fn export_sql(
+    engine: EngineKind,
+    schema: &str,
+    table: &str,
+    structure: Option<&[ColumnDef]>,
+    columns: &[String],
+    rows: &[Vec<CellValue>],
+    include_structure: bool,
+    include_data: bool,
+) -> tablex_core::Result<String> {
+    let mut parts = Vec::new();
+    if include_structure {
+        if let Some(defs) = structure {
+            let defs: Vec<ColumnDef> = if columns.is_empty() {
+                defs.to_vec()
+            } else {
+                defs.iter()
+                    .filter(|column| columns.iter().any(|name| name == &column.name))
+                    .cloned()
+                    .collect()
+            };
+            parts.push(create_script(engine, schema, table, &defs)?);
+        }
+    }
+    if include_data {
+        parts.push(insert_script(engine, schema, table, columns, rows)?);
+    }
+    if parts.is_empty() {
+        return Ok(format!(
+            "-- nothing to export for {}",
+            qualified_name(engine, schema, table).unwrap_or_else(|_| table.to_string())
+        ));
+    }
+    Ok(parts.join("\n"))
 }
 
 pub(super) fn insert_script(
@@ -448,12 +531,37 @@ fn primary_flag(raw: &str) -> bool {
     raw == "pri" || raw.starts_with("pri") || raw.parse::<u32>().ok().is_some_and(|value| value > 0)
 }
 
-fn csv_field(value: &str) -> String {
-    if value.contains([',', '"', '\n', '\r']) {
+fn csv_delimiter(raw: &str) -> char {
+    if raw == "\\t" || raw == "\t" {
+        '\t'
+    } else {
+        raw.chars().next().unwrap_or(',')
+    }
+}
+
+fn csv_field(value: &str, delimiter: char) -> String {
+    if value.contains([delimiter, '"', '\n', '\r']) {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
         value.to_string()
     }
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if other.is_control() => out.push_str(&format!("\\u{:04x}", other as u32)),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 enum IntKind {
@@ -888,12 +996,80 @@ mod tests {
             vec![CellValue::Text("1".into()), CellValue::Text("Ada, Lovelace".into())],
             vec![CellValue::Text("2".into()), CellValue::Null],
         ];
-        assert_eq!(csv_text(&columns, &rows), "id,name\n1,\"Ada, Lovelace\"\n2,\n");
+        assert_eq!(
+            csv_export(&columns, &rows, &CsvOptions::default()),
+            "id,name\n1,\"Ada, Lovelace\"\n2,\n"
+        );
+        let options = CsvOptions {
+            header: false,
+            delimiter: ";".into(),
+            null_as: "\\N".into(),
+        };
+        let semi = vec![
+            vec![CellValue::Text("1".into()), CellValue::Text("Ada; Lovelace".into())],
+            vec![CellValue::Text("2".into()), CellValue::Null],
+        ];
+        assert_eq!(
+            csv_export(&columns, &semi, &options),
+            "1;\"Ada; Lovelace\"\n2;\\N\n"
+        );
         assert_eq!(
             insert_script(EngineKind::Sqlite, "main", "customers", &columns, &rows).unwrap(),
             "INSERT INTO \"customers\" (\"id\", \"name\") VALUES\n    \
              ('1', 'Ada, Lovelace'),\n    \
              ('2', NULL);"
         );
+    }
+
+    #[test]
+    fn sql_export_can_include_create_and_inserts() {
+        let columns = vec!["id".into(), "name".into()];
+        let defs = vec![
+            col("id", "integer", false, true, None),
+            col("name", "text", true, false, None),
+            col("city", "text", true, false, None),
+        ];
+        let rows = vec![vec![CellValue::Text("1".into()), CellValue::Text("Ada".into())]];
+        let data_only = export_sql(
+            EngineKind::Sqlite,
+            "main",
+            "customers",
+            None,
+            &columns,
+            &rows,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(data_only.starts_with("INSERT INTO \"customers\""), "{data_only}");
+        assert!(!data_only.contains("CREATE TABLE"));
+        let both = export_sql(
+            EngineKind::Sqlite,
+            "main",
+            "customers",
+            Some(&defs),
+            &columns,
+            &rows,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(both.contains("CREATE TABLE \"customers\""), "{both}");
+        assert!(!both.contains("\"city\""), "{both}");
+        assert!(both.contains("INSERT INTO \"customers\" (\"id\", \"name\")"), "{both}");
+        let structure = export_sql(
+            EngineKind::Postgres,
+            "public",
+            "customers",
+            Some(&defs),
+            &[],
+            &[],
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(structure.contains("CREATE TABLE \"public\".\"customers\""), "{structure}");
+        assert!(structure.contains("\"city\" text"), "{structure}");
+        assert!(!structure.contains("INSERT"), "{structure}");
     }
 }

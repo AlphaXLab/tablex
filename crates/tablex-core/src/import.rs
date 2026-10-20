@@ -356,6 +356,232 @@ pub fn script_for(
     Ok(ImportScript { statements, text })
 }
 
+/// One statement from a dump, with the 1-based line where it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlPiece {
+    pub sql: String,
+    pub line: usize,
+}
+
+/// Split a SQL dump on semicolons that are outside quotes, comments, and dollar bodies.
+///
+/// Handles doubled quotes, MySQL backslash escapes, `--` and `#` line comments,
+/// `/* */` block comments (including nested ones), and PostgreSQL `$tag$` bodies.
+pub fn split_sql_dump(script: &str) -> Vec<SqlPiece> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut index = 0;
+    let mut line = 1usize;
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut start_line = 1usize;
+    let mut saw_code = false;
+    let mut mode = DumpMode::Code;
+    while index < chars.len() {
+        let ch = chars[index];
+        match mode {
+            DumpMode::Code => {
+                if ch == '\n' {
+                    line += 1;
+                    buf.push(ch);
+                    index += 1;
+                } else if starts_with(&chars, index, "--") {
+                    mode = DumpMode::LineComment;
+                    buf.push_str("--");
+                    index += 2;
+                } else if starts_with(&chars, index, "/*") {
+                    mode = DumpMode::Block(1);
+                    buf.push_str("/*");
+                    index += 2;
+                } else if ch == '#' {
+                    mode = DumpMode::LineComment;
+                    buf.push(ch);
+                    index += 1;
+                } else if ch == '\'' {
+                    note_code(&mut saw_code, &mut start_line, line);
+                    mode = DumpMode::Single;
+                    buf.push(ch);
+                    index += 1;
+                } else if ch == '"' {
+                    note_code(&mut saw_code, &mut start_line, line);
+                    mode = DumpMode::Double;
+                    buf.push(ch);
+                    index += 1;
+                } else if ch == '`' {
+                    note_code(&mut saw_code, &mut start_line, line);
+                    mode = DumpMode::Tick;
+                    buf.push(ch);
+                    index += 1;
+                } else if let Some((tag, len)) = dollar_open(&chars, index) {
+                    note_code(&mut saw_code, &mut start_line, line);
+                    buf.push_str(&tag);
+                    index += len;
+                    mode = DumpMode::Dollar(tag);
+                } else if ch == ';' {
+                    push_piece(&mut out, &mut buf, &mut saw_code, start_line);
+                    index += 1;
+                } else {
+                    if !ch.is_whitespace() {
+                        note_code(&mut saw_code, &mut start_line, line);
+                    }
+                    buf.push(ch);
+                    index += 1;
+                }
+            }
+            DumpMode::LineComment => {
+                buf.push(ch);
+                index += 1;
+                if ch == '\n' {
+                    line += 1;
+                    mode = DumpMode::Code;
+                }
+            }
+            DumpMode::Block(depth) => {
+                if ch == '\n' {
+                    line += 1;
+                    buf.push(ch);
+                    index += 1;
+                } else if starts_with(&chars, index, "/*") {
+                    buf.push_str("/*");
+                    index += 2;
+                    mode = DumpMode::Block(depth + 1);
+                } else if starts_with(&chars, index, "*/") {
+                    buf.push_str("*/");
+                    index += 2;
+                    mode = if depth <= 1 {
+                        DumpMode::Code
+                    } else {
+                        DumpMode::Block(depth - 1)
+                    };
+                } else {
+                    buf.push(ch);
+                    index += 1;
+                }
+            }
+            DumpMode::Single => {
+                if ch == '\n' {
+                    line += 1;
+                }
+                if ch == '\\' && index + 1 < chars.len() {
+                    buf.push(ch);
+                    buf.push(chars[index + 1]);
+                    if chars[index + 1] == '\n' {
+                        line += 1;
+                    }
+                    index += 2;
+                    continue;
+                }
+                buf.push(ch);
+                index += 1;
+                if ch == '\'' {
+                    if chars.get(index) == Some(&'\'') {
+                        buf.push('\'');
+                        index += 1;
+                    } else {
+                        mode = DumpMode::Code;
+                    }
+                }
+            }
+            DumpMode::Double => {
+                if ch == '\n' {
+                    line += 1;
+                }
+                buf.push(ch);
+                index += 1;
+                if ch == '"' {
+                    if chars.get(index) == Some(&'"') {
+                        buf.push('"');
+                        index += 1;
+                    } else {
+                        mode = DumpMode::Code;
+                    }
+                }
+            }
+            DumpMode::Tick => {
+                if ch == '\n' {
+                    line += 1;
+                }
+                buf.push(ch);
+                index += 1;
+                if ch == '`' {
+                    if chars.get(index) == Some(&'`') {
+                        buf.push('`');
+                        index += 1;
+                    } else {
+                        mode = DumpMode::Code;
+                    }
+                }
+            }
+            DumpMode::Dollar(ref tag) => {
+                if ch == '\n' {
+                    line += 1;
+                }
+                if starts_with(&chars, index, tag) {
+                    buf.push_str(tag);
+                    index += tag.chars().count();
+                    mode = DumpMode::Code;
+                } else {
+                    buf.push(ch);
+                    index += 1;
+                }
+            }
+        }
+    }
+    push_piece(&mut out, &mut buf, &mut saw_code, start_line);
+    out
+}
+
+enum DumpMode {
+    Code,
+    LineComment,
+    Block(u32),
+    Single,
+    Double,
+    Tick,
+    Dollar(String),
+}
+
+fn note_code(saw_code: &mut bool, start_line: &mut usize, line: usize) {
+    if !*saw_code {
+        *start_line = line;
+    }
+    *saw_code = true;
+}
+
+fn push_piece(out: &mut Vec<SqlPiece>, buf: &mut String, saw_code: &mut bool, start_line: usize) {
+    let sql = buf.trim().to_string();
+    if *saw_code && !sql.is_empty() {
+        out.push(SqlPiece {
+            sql,
+            line: start_line,
+        });
+    }
+    buf.clear();
+    *saw_code = false;
+}
+
+fn starts_with(chars: &[char], index: usize, needle: &str) -> bool {
+    let needle: Vec<char> = needle.chars().collect();
+    if index + needle.len() > chars.len() {
+        return false;
+    }
+    chars[index..index + needle.len()] == needle
+}
+
+fn dollar_open(chars: &[char], index: usize) -> Option<(String, usize)> {
+    if chars.get(index) != Some(&'$') {
+        return None;
+    }
+    let mut end = index + 1;
+    while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+        end += 1;
+    }
+    if chars.get(end) != Some(&'$') {
+        return None;
+    }
+    let tag: String = chars[index..=end].iter().collect();
+    Some((tag, end - index + 1))
+}
+
 /// Split a script on semicolons that are outside single-quoted literals.
 pub fn split_statements(script: &str) -> Vec<String> {
     let mut statements = Vec::new();
@@ -625,5 +851,36 @@ mod tests {
         let parts = split_statements("INSERT INTO t VALUES ('a;b');\nSELECT 1;");
         assert_eq!(parts.len(), 2);
         assert!(parts[0].contains("'a;b'"));
+    }
+
+    #[test]
+    fn dump_split_keeps_quotes_comments_and_dollar_bodies() {
+        let script = "\
+-- header; not a split
+SELECT 'a;b';
+SELECT 1; -- trailing; still one
+/* block; comment */
+SELECT 2;
+SELECT $$ body; still $$;
+SELECT $fn$ BEGIN
+  RETURN 'x;y';
+END; $fn$;
+SELECT 'it\\'s; fine';
+# mysql; comment
+SELECT 3;
+";
+        let parts = split_sql_dump(script);
+        let sql: Vec<&str> = parts.iter().map(|piece| piece.sql.as_str()).collect();
+        assert_eq!(parts.len(), 7, "{sql:?}");
+        assert!(parts[0].sql.contains("'a;b'"), "{}", parts[0].sql);
+        assert_eq!(parts[0].line, 2);
+        assert!(parts[1].sql.contains("SELECT 1"), "{}", parts[1].sql);
+        assert!(parts[2].sql.contains("SELECT 2"), "{}", parts[2].sql);
+        assert!(parts[3].sql.contains("$$ body; still $$"), "{}", parts[3].sql);
+        assert!(parts[4].sql.contains("RETURN 'x;y'"), "{}", parts[4].sql);
+        assert!(parts[4].sql.contains("END;"), "{}", parts[4].sql);
+        assert!(parts[5].sql.contains("it\\'s; fine") || parts[5].sql.contains("it's; fine"), "{}", parts[5].sql);
+        assert!(parts[6].sql.contains("SELECT 3"), "{}", parts[6].sql);
+        assert!(parts[6].line > parts[4].line);
     }
 }

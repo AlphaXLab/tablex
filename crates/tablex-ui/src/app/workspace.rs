@@ -17,7 +17,7 @@ use crate::widgets;
 use super::scripts::{self, DdlSource};
 use super::table_sql::{self, FilterOp, RowFilter};
 use super::{
-    file_name, CatalogUse, DestructiveAction, ExportFormat, LiveState, ScriptBatch, SideKind,
+    file_name, CatalogUse, DestructiveAction, LiveState, ScriptBatch, SideKind,
     SidebarItem, SidebarTab, TabKind, TableMode, TableXApp,
 };
 
@@ -2404,24 +2404,24 @@ impl TableXApp {
             }
             ItemAction::CopyNames => self.copy_sidebar_names(connection_id),
             ItemAction::Pin(schema, name) => self.toggle_pin(connection_id, &schema, &name),
-            ItemAction::ExportCsv(schema, name) => {
-                self.export_table(connection_id, &schema, &name, ExportFormat::Csv);
+            ItemAction::ExportTables(schema, name) => {
+                self.open_export_dialog(Some((schema, name)), false);
             }
-            ItemAction::ExportJson => {
-                self.push_toast("JSON export is not in this version yet.");
-            }
-            ItemAction::ExportSql(schema, name) => {
-                self.export_table(connection_id, &schema, &name, ExportFormat::Sql);
+            ItemAction::ExportColumns(schema, name) => {
+                self.open_export_dialog(Some((schema, name)), true);
             }
             ItemAction::ImportCsv(schema, name) => {
                 self.import
                     .prepare_csv_target(Some(connection_id), &schema, &name);
                 self.open_import();
             }
-            ItemAction::ImportStub(label) => {
-                self.push_toast(format!("{label} is not in this version yet."));
-            }
+            ItemAction::ImportDump => self.open_sql_dump(),
             ItemAction::New(kind) => self.open_create(kind),
+            ItemAction::NewGroup => {
+                self.naming_group = true;
+                self.group_draft.clear();
+                self.focus_group_name = true;
+            }
             ItemAction::CopyCreation(schema, name, kind) => {
                 self.copy_creation(connection_id, &schema, &name, kind);
             }
@@ -2449,7 +2449,7 @@ impl TableXApp {
         }
     }
 
-    fn engine_of(&self, connection_id: Uuid) -> Option<EngineKind> {
+    pub(super) fn engine_of(&self, connection_id: Uuid) -> Option<EngineKind> {
         self.store.get(connection_id).map(|config| config.engine)
     }
 
@@ -2507,32 +2507,6 @@ impl TableXApp {
                 500,
             ),
             Err(_) => self.push_toast("Could not read the column catalog."),
-        }
-    }
-
-    fn export_table(
-        &mut self,
-        connection_id: Uuid,
-        schema: &str,
-        name: &str,
-        format: ExportFormat,
-    ) {
-        let Some(engine) = self.engine_of(connection_id) else {
-            self.push_toast("Connect to a database first.");
-            return;
-        };
-        match scripts::select_all_sql(engine, schema, name) {
-            Ok(sql) => self.run_side(
-                connection_id,
-                sql,
-                SideKind::Export {
-                    schema: schema.to_string(),
-                    name: name.to_string(),
-                    format,
-                },
-                100_000,
-            ),
-            Err(_) => self.push_toast("Could not build the export query."),
         }
     }
 
@@ -2809,6 +2783,8 @@ impl TableXApp {
         self.show_overview(ctx);
         self.show_clone_dialog(ctx);
         self.show_destructive_dialog(ctx);
+        self.show_export_dialog(ctx);
+        self.show_dump_import(ctx);
     }
 
     fn show_overview(&mut self, ctx: &egui::Context) {
@@ -3670,12 +3646,12 @@ enum ItemAction {
     Overview(String, String, RelationKind),
     CopyNames,
     Pin(String, String),
-    ExportCsv(String, String),
-    ExportJson,
-    ExportSql(String, String),
+    ExportTables(String, String),
+    ExportColumns(String, String),
     ImportCsv(String, String),
-    ImportStub(&'static str),
+    ImportDump,
     New(CreateKind),
+    NewGroup,
     CopyCreation(String, String, RelationKind),
     CopyDrop(String, String, RelationKind),
     CopyTruncate(String, String),
@@ -3799,36 +3775,28 @@ fn item_menu(
         action = ItemAction::Pin(target.schema.clone(), target.name.clone());
     }
     overflow_separator(ui);
-    action = submenu(ui, "Export", action, |ui, action| {
-        if menu_row(ui, "CSV", true) {
+    action = submenu(ui, "Export", 460.0, action, |ui, action| {
+        if menu_row_hint(ui, "Export Tables…", export_shortcut(), true) {
             ui.close();
-            *action = ItemAction::ExportCsv(target.schema.clone(), target.name.clone());
+            *action = ItemAction::ExportTables(target.schema.clone(), target.name.clone());
         }
-        if menu_row(ui, "JSON", true) {
+        if menu_row(ui, "Export this Table with Column Selection…", true) {
             ui.close();
-            *action = ItemAction::ExportJson;
-        }
-        if menu_row(ui, "SQL INSERTs", true) {
-            ui.close();
-            *action = ItemAction::ExportSql(target.schema.clone(), target.name.clone());
+            *action = ItemAction::ExportColumns(target.schema.clone(), target.name.clone());
         }
     });
-    action = submenu(ui, "Import", action, |ui, action| {
+    action = submenu(ui, "Import", 220.0, action, |ui, action| {
         if menu_row(ui, "From CSV…", true) {
             ui.close();
             *action = ItemAction::ImportCsv(target.schema.clone(), target.name.clone());
         }
-        if menu_row(ui, "From JSON…", true) {
-            ui.close();
-            *action = ItemAction::ImportStub("JSON import");
-        }
         if menu_row(ui, "From SQL Dump…", true) {
             ui.close();
-            *action = ItemAction::ImportStub("Import from SQL Dump");
+            *action = ItemAction::ImportDump;
         }
     });
     overflow_separator(ui);
-    action = submenu(ui, "New", action, |ui, action| {
+    action = submenu(ui, "New", 220.0, action, |ui, action| {
         if menu_row(ui, "Table", true) {
             ui.close();
             *action = ItemAction::New(CreateKind::Table);
@@ -3841,8 +3809,13 @@ fn item_menu(
             ui.close();
             *action = ItemAction::New(CreateKind::Function);
         }
+        overflow_separator(ui);
+        if menu_row(ui, "New Group", true) {
+            ui.close();
+            *action = ItemAction::NewGroup;
+        }
     });
-    action = submenu(ui, "Copy Script As", action, |ui, action| {
+    action = submenu(ui, "Copy Script As", 220.0, action, |ui, action| {
         if menu_row(ui, "CREATION", true) {
             ui.close();
             *action = ItemAction::CopyCreation(
@@ -3882,7 +3855,7 @@ fn item_menu(
         action = ItemAction::Delete;
     }
     overflow_separator(ui);
-    submenu(ui, "Generate diagram", action, |ui, action| {
+    submenu(ui, "Generate diagram", 220.0, action, |ui, action| {
         if menu_row(ui, "ER diagram", true) {
             ui.close();
             *action = ItemAction::Diagram;
@@ -3893,17 +3866,26 @@ fn item_menu(
 fn submenu(
     ui: &mut egui::Ui,
     label: &str,
+    min_width: f32,
     action: ItemAction,
     contents: impl FnOnce(&mut egui::Ui, &mut ItemAction),
 ) -> ItemAction {
     let mut action = action;
     let response = submenu_row(ui, label);
     egui::menu::SubMenu::new().show(ui, &response, |ui| {
-        ui.set_min_width(200.0);
+        ui.set_min_width(min_width);
         ui.spacing_mut().item_spacing.y = 1.0;
         contents(ui, &mut action);
     });
     action
+}
+
+fn export_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⇧⌘E"
+    } else {
+        "Shift+Ctrl+E"
+    }
 }
 
 fn submenu_row(ui: &mut egui::Ui, label: &str) -> egui::Response {
