@@ -5,7 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use tablex_core::{
     demo_database_path, parse_connection_url, qualified_name, quote_ident, CellValue, ConnectionConfig,
-    ConnectionStore, EngineKind, Environment, RelationInfo, ResultSet, SslMode, ThemePreference,
+    ConnectionStore, EngineKind, Environment, RelationInfo, RelationKind, ResultSet, SslMode,
+    ThemePreference,
 };
 use tablex_engine::{EngineEvent, EngineHandle};
 use uuid::Uuid;
@@ -17,6 +18,7 @@ mod import;
 mod menu;
 mod menu_model;
 mod native_menu;
+mod scripts;
 mod table_sql;
 mod welcome;
 mod workspace;
@@ -98,6 +100,18 @@ pub struct TableXApp {
     hide_null_fields: bool,
     /// Same menu command already applied during this pass (native menu + key).
     menu_guard: Option<(String, u64)>,
+    /// Tables pinned to the top of the Items list, per connection, for this session.
+    pinned_items: HashMap<Uuid, Vec<(String, String)>>,
+    /// Sidebar multi-selection. Copy name, Truncate, and Delete use every item.
+    sidebar_selected: Vec<SidebarItem>,
+    sidebar_anchor: Option<(String, String)>,
+    sidebar_connection: Option<Uuid>,
+    side_queries: HashMap<u64, SideQuery>,
+    script_requests: HashMap<u64, u64>,
+    script_batches: HashMap<u64, ScriptBatch>,
+    overview: Option<ItemOverview>,
+    destructive: Option<DestructiveDialog>,
+    clone_dialog: Option<CloneDialog>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,6 +132,101 @@ struct ConsoleEntry {
     at: String,
     sql: String,
     failed: bool,
+}
+
+#[derive(Clone)]
+struct SidebarItem {
+    schema: String,
+    name: String,
+    kind: RelationKind,
+}
+
+impl SidebarItem {
+    fn same(&self, schema: &str, name: &str) -> bool {
+        self.schema == schema && self.name == name
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DestructiveAction {
+    Truncate,
+    Delete,
+}
+
+#[derive(Clone)]
+struct DestructiveDialog {
+    connection_id: Uuid,
+    engine: EngineKind,
+    action: DestructiveAction,
+    items: Vec<SidebarItem>,
+    cascade: bool,
+}
+
+#[derive(Clone)]
+struct CloneDialog {
+    connection_id: Uuid,
+    engine: EngineKind,
+    schema: String,
+    table: String,
+    name: String,
+    include_data: bool,
+}
+
+#[derive(Clone)]
+struct ItemOverview {
+    schema: String,
+    name: String,
+    kind: RelationKind,
+    engine: EngineKind,
+    rows: Option<u64>,
+    meta: TableMeta,
+    ddl: String,
+}
+
+struct SideQuery {
+    connection_id: Uuid,
+    kind: SideKind,
+}
+
+enum SideKind {
+    OverviewCount { schema: String, name: String },
+    OverviewMeta { schema: String, name: String },
+    OverviewDdl { schema: String, name: String },
+    CopyDdl,
+    Catalog {
+        schema: String,
+        name: String,
+        purpose: CatalogUse,
+    },
+    Export {
+        schema: String,
+        name: String,
+        format: ExportFormat,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum CatalogUse {
+    Laravel,
+    Create,
+    Overview,
+}
+
+#[derive(Clone, Copy)]
+enum ExportFormat {
+    Csv,
+    Sql,
+}
+
+struct ScriptBatch {
+    connection_id: Uuid,
+    left: usize,
+    failed: bool,
+    message: String,
+    schemas: Vec<String>,
+    toast: String,
+    deleted: Vec<(String, String)>,
+    refresh: Vec<(String, String)>,
 }
 
 struct LiveConn {
@@ -378,6 +487,16 @@ impl TableXApp {
             import: import::ImportState::default(),
             hide_null_fields: false,
             menu_guard: None,
+            pinned_items: HashMap::new(),
+            sidebar_selected: Vec::new(),
+            sidebar_anchor: None,
+            sidebar_connection: None,
+            side_queries: HashMap::new(),
+            script_requests: HashMap::new(),
+            script_batches: HashMap::new(),
+            overview: None,
+            destructive: None,
+            clone_dialog: None,
         }
     }
 
@@ -610,6 +729,15 @@ impl TableXApp {
                     outcome,
                     elapsed_ms,
                 } => {
+                    if request_id != 0 && self.side_queries.contains_key(&request_id) {
+                        let query = self.side_queries.remove(&request_id).unwrap();
+                        self.finish_side(query, outcome.result);
+                        continue;
+                    }
+                    if let Some(batch_id) = self.script_requests.remove(&request_id) {
+                        self.finish_script(batch_id, true, None);
+                        continue;
+                    }
                     if request_id != 0 && self.commit_requests.contains_key(&request_id) {
                         let tab_id = self.commit_requests.remove(&request_id).unwrap_or(0);
                         let still = self.commit_requests.values().any(|id| *id == tab_id);
@@ -685,6 +813,15 @@ impl TableXApp {
                     request_id,
                     message,
                 } => {
+                    if request_id != 0 && self.side_queries.contains_key(&request_id) {
+                        let query = self.side_queries.remove(&request_id).unwrap();
+                        self.fail_side(query, &message);
+                        continue;
+                    }
+                    if let Some(batch_id) = self.script_requests.remove(&request_id) {
+                        self.finish_script(batch_id, false, Some(message));
+                        continue;
+                    }
                     if request_id != 0 && self.commit_requests.contains_key(&request_id) {
                         let tab_id = self.commit_requests.remove(&request_id).unwrap_or(0);
                         self.commit_failed = true;
@@ -1018,15 +1155,31 @@ impl TableXApp {
     }
 
     fn open_table(&mut self, connection_id: Uuid, schema: &str, table: &str) {
-        if let Some(index) = self.tabs.iter().position(|tab| {
-            tab.kind == TabKind::Table
-                && tab.connection_id == Some(connection_id)
-                && tab.schema == schema
-                && tab.table == table
-        }) {
-            self.active_tab = index;
-            self.reload_table(index);
-            return;
+        self.open_table_mode(connection_id, schema, table, TableMode::Data, false);
+    }
+
+    fn open_table_mode(
+        &mut self,
+        connection_id: Uuid,
+        schema: &str,
+        table: &str,
+        mode: TableMode,
+        force_new: bool,
+    ) {
+        if !force_new {
+            if let Some(index) = self.tabs.iter().position(|tab| {
+                tab.kind == TabKind::Table
+                    && tab.connection_id == Some(connection_id)
+                    && tab.schema == schema
+                    && tab.table == table
+            }) {
+                self.active_tab = index;
+                if mode != TableMode::Data {
+                    self.tabs[index].mode = mode;
+                }
+                self.reload_table(index);
+                return;
+            }
         }
         let title = if schema.is_empty() || schema.eq_ignore_ascii_case("main") {
             table.to_string()
@@ -1057,7 +1210,7 @@ impl TableXApp {
             meta_request: 0,
             row_total: None,
             meta: TableMeta::default(),
-            mode: TableMode::Data,
+            mode,
             filters: Vec::new(),
             applied_filters: Vec::new(),
             filters_open: false,
@@ -1441,6 +1594,274 @@ impl TableXApp {
             return;
         };
         self.log_on_connection(connection_id, tablex_engine::schema_list_sql(engine));
+    }
+
+    fn run_side(&mut self, connection_id: Uuid, sql: String, kind: SideKind, max_rows: u64) {
+        let request = self.alloc_request();
+        self.log_on_connection(connection_id, &sql);
+        self.side_queries.insert(
+            request,
+            SideQuery {
+                connection_id,
+                kind,
+            },
+        );
+        self.engine.execute(request, connection_id, sql, max_rows);
+        self.request_tick();
+    }
+
+    fn start_script(&mut self, mut batch: ScriptBatch, statements: Vec<String>) {
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        if statements.is_empty() {
+            self.push_toast("Nothing to run.");
+            return;
+        }
+        let connection_id = batch.connection_id;
+        batch.left = statements.len();
+        let batch_id = self.alloc_request();
+        self.script_batches.insert(batch_id, batch);
+        for sql in statements {
+            let request = self.alloc_request();
+            self.log_on_connection(connection_id, &sql);
+            self.script_requests.insert(request, batch_id);
+            self.engine.execute(request, connection_id, sql, 1);
+        }
+        self.status = "Running…".into();
+        self.request_tick();
+    }
+
+    fn finish_side(&mut self, query: SideQuery, result: Option<ResultSet>) {
+        match query.kind {
+            SideKind::OverviewCount { schema, name } => {
+                if let Some(overview) = self.overview_mut(&schema, &name) {
+                    overview.rows = first_count(&result);
+                }
+            }
+            SideKind::OverviewMeta { schema, name } => {
+                if let Some(overview) = self.overview_mut(&schema, &name) {
+                    apply_table_meta(&mut overview.meta, &result);
+                }
+            }
+            SideKind::OverviewDdl { schema, name } => {
+                let text = result.as_ref().map(scripts::ddl_text).unwrap_or_default();
+                if let Some(overview) = self.overview_mut(&schema, &name) {
+                    overview.ddl = text;
+                }
+            }
+            SideKind::CopyDdl => {
+                let text = result.as_ref().map(scripts::ddl_text).unwrap_or_default();
+                self.copy_text_toast(&text);
+            }
+            SideKind::Catalog {
+                schema,
+                name,
+                purpose,
+            } => {
+                let columns = result.as_ref().map(scripts::parse_columns).unwrap_or_default();
+                if columns.is_empty() {
+                    self.push_toast("No columns came back for that table.");
+                    return;
+                }
+                let engine = self
+                    .store
+                    .get(query.connection_id)
+                    .map(|config| config.engine)
+                    .unwrap_or(EngineKind::Sqlite);
+                match purpose {
+                    CatalogUse::Laravel => {
+                        let php = scripts::laravel_migration(&name, &columns);
+                        self.copy_text_toast(&php);
+                    }
+                    CatalogUse::Create | CatalogUse::Overview => {
+                        match scripts::create_script(engine, &schema, &name, &columns) {
+                            Ok(sql) => match purpose {
+                                CatalogUse::Overview => {
+                                    if let Some(overview) = self.overview_mut(&schema, &name) {
+                                        overview.ddl = sql;
+                                    }
+                                }
+                                _ => self.copy_text_toast(&sql),
+                            },
+                            Err(_) => self.push_toast("Could not build the creation script."),
+                        }
+                    }
+                }
+            }
+            SideKind::Export {
+                schema,
+                name,
+                format,
+            } => self.write_export(query.connection_id, &schema, &name, format, result.as_ref()),
+        }
+    }
+
+    fn fail_side(&mut self, query: SideQuery, message: &str) {
+        self.log_on_connection(query.connection_id, &format!("-- {message}"));
+        if let SideKind::OverviewMeta { schema, name } = &query.kind {
+            let sqlite = self
+                .store
+                .get(query.connection_id)
+                .is_some_and(|config| config.engine == EngineKind::Sqlite);
+            if sqlite {
+                let path = self
+                    .store
+                    .get(query.connection_id)
+                    .map(|config| config.file_path.clone());
+                if let Some(overview) = self.overview_mut(schema, name) {
+                    fill_sqlite_file_size(path.as_deref(), &mut overview.meta);
+                }
+                return;
+            }
+        }
+        self.push_toast(message.to_string());
+    }
+
+    fn overview_mut(&mut self, schema: &str, name: &str) -> Option<&mut ItemOverview> {
+        self.overview
+            .as_mut()
+            .filter(|overview| overview.schema == schema && overview.name == name)
+    }
+
+    fn copy_text_toast(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            self.push_toast("Nothing to copy.");
+            return;
+        }
+        self.ctx.copy_text(text.to_string());
+        self.push_toast("Copied.");
+    }
+
+    fn write_export(
+        &mut self,
+        connection_id: Uuid,
+        schema: &str,
+        name: &str,
+        format: ExportFormat,
+        result: Option<&ResultSet>,
+    ) {
+        let Some(set) = result else {
+            self.push_toast("The export query returned no rows.");
+            return;
+        };
+        let columns: Vec<String> = set.columns.iter().map(|column| column.name.clone()).collect();
+        let engine = self
+            .store
+            .get(connection_id)
+            .map(|config| config.engine)
+            .unwrap_or(EngineKind::Sqlite);
+        let (ext, body) = match format {
+            ExportFormat::Csv => ("csv", scripts::csv_text(&columns, &set.rows)),
+            ExportFormat::Sql => match scripts::insert_script(engine, schema, name, &columns, &set.rows)
+            {
+                Ok(sql) => ("sql", sql),
+                Err(_) => {
+                    self.push_toast("Could not build the INSERT script.");
+                    return;
+                }
+            },
+        };
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let dir = std::path::PathBuf::from(home).join("tablex-export");
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.push_toast(format!("Export failed: {err}"));
+            return;
+        }
+        let safe: String = name
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = dir.join(format!("{safe}.{ext}"));
+        match std::fs::write(&path, body) {
+            Ok(_) => {
+                let truncated = if set.truncated { " (truncated)" } else { "" };
+                self.push_toast(format!("Exported to {}{truncated}", path.display()));
+            }
+            Err(err) => self.push_toast(format!("Export failed: {err}")),
+        }
+    }
+
+    fn finish_script(&mut self, batch_id: u64, ok: bool, message: Option<String>) {
+        let Some(batch) = self.script_batches.get_mut(&batch_id) else {
+            return;
+        };
+        if !ok {
+            batch.failed = true;
+            if batch.message.is_empty() {
+                batch.message = message.clone().unwrap_or_else(|| "The statement failed.".into());
+            }
+        }
+        batch.left = batch.left.saturating_sub(1);
+        if batch.left > 0 {
+            return;
+        }
+        let batch = self.script_batches.remove(&batch_id).unwrap();
+        if batch.failed {
+            let message = batch.message;
+            self.log_on_connection(batch.connection_id, &format!("-- {message}"));
+            self.push_toast(message);
+            return;
+        }
+        let connection_id = batch.connection_id;
+        for (schema, name) in &batch.deleted {
+            self.close_tabs_for(connection_id, schema, name);
+            if let Some(pins) = self.pinned_items.get_mut(&connection_id) {
+                pins.retain(|(pinned_schema, pinned_name)| pinned_schema != schema || pinned_name != name);
+            }
+            self.sidebar_selected
+                .retain(|item| !item.same(schema, name));
+        }
+        for schema in &batch.schemas {
+            self.load_schema(connection_id, schema);
+        }
+        let refresh = batch.refresh.clone();
+        let toast = batch.toast.clone();
+        for (schema, name) in refresh {
+            let indexes: Vec<usize> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, tab)| {
+                    if tab.kind == TabKind::Table
+                        && tab.connection_id == Some(connection_id)
+                        && tab.schema == schema
+                        && tab.table == name
+                    {
+                        Some(index)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for index in indexes {
+                self.reload_table(index);
+            }
+        }
+        self.push_toast(toast);
+    }
+
+    fn close_tabs_for(&mut self, connection_id: Uuid, schema: &str, name: &str) {
+        let mut index = self.tabs.len();
+        while index > 0 {
+            index -= 1;
+            let tab = &self.tabs[index];
+            if tab.kind == TabKind::Table
+                && tab.connection_id == Some(connection_id)
+                && tab.schema == schema
+                && tab.table == name
+            {
+                self.close_tab(index);
+            }
+        }
     }
 
     fn log_on_connection(&mut self, connection_id: Uuid, sql: &str) {

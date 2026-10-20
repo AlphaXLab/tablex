@@ -387,6 +387,8 @@ impl TableXApp {
         }
         if self.take(cmd_shift(Key::Delete)) {
             self.apply_menu(MenuAction::Discard);
+        } else if !editing && self.alt_delete() {
+            self.open_truncate_confirm();
         } else if !editing && self.take(cmd(Key::Delete)) {
             self.apply_menu(MenuAction::Delete);
         }
@@ -498,6 +500,23 @@ impl TableXApp {
             .input_mut(|input| input.consume_shortcut(&shortcut))
     }
 
+    /// Alt+Delete / ⌥⌫. Extra modifiers are not ignored, unlike [`Self::take`].
+    fn alt_delete(&mut self) -> bool {
+        let hit = self.ctx.input(|input| {
+            let modifiers = input.modifiers;
+            modifiers.alt
+                && !modifiers.command
+                && !modifiers.shift
+                && input.key_pressed(Key::Delete)
+        });
+        if hit {
+            self.ctx.input_mut(|input| {
+                input.consume_key(Modifiers::ALT, Key::Delete);
+            });
+        }
+        hit
+    }
+
     pub(super) fn apply_menu(&mut self, action: MenuAction) {
         let key = action.id();
         let pass = self.ctx.cumulative_pass_nr();
@@ -548,7 +567,7 @@ impl TableXApp {
             MenuAction::Cut => self.stub("Cut"),
             MenuAction::Copy | MenuAction::CopyCells => self.copy_selected_row(),
             MenuAction::Paste | MenuAction::PasteCells => self.stub("Paste"),
-            MenuAction::Delete => self.stub("Delete"),
+            MenuAction::Delete => self.open_delete_confirm(),
             MenuAction::SelectAll => self.stub("Select All"),
             MenuAction::LineComment => self.toggle_line_comment(),
             MenuAction::BlockComment => self.stub("Toggle Block Comment"),
