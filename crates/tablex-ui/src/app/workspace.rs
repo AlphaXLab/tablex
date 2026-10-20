@@ -3,7 +3,10 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, ScrollArea,
     Sense, Stroke, StrokeKind, UiBuilder,
 };
-use tablex_core::{CellValue, ConnectionConfig, EngineKind, Environment, RelationKind};
+use tablex_core::{
+    qualified_name, CellValue, ConnectionConfig, EngineKind, Environment, RelationKind,
+};
+use uuid::Uuid;
 
 use crate::grid;
 use crate::highlight;
@@ -300,6 +303,7 @@ impl TableXApp {
                             node.error = None;
                         }
                     }
+                    self.log_schema_list(id);
                     self.engine.refresh_schemas(id);
                     self.request_tick();
                 }
@@ -408,178 +412,385 @@ impl TableXApp {
         self.kind_functions = kind_functions;
         ui.add_space(6.0);
 
-        let Some(connection_id) = self.focus_id() else {
-            ui.label(widgets::faint("Connect to browse tables.", pal));
-            return;
-        };
-        let needs_reconnect = match self.live.get(&connection_id).map(|live| &live.state) {
-            None => {
-                ui.label(widgets::faint("Connect to browse tables.", pal));
-                true
-            }
-            Some(LiveState::Connecting) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Connecting…");
-                });
-                return;
-            }
-            Some(LiveState::Failed(message)) => {
-                widgets::error_banner(ui, message);
-                true
-            }
-            Some(LiveState::Connected) => false,
-        };
-        if needs_reconnect && ui.button("Reconnect").clicked() {
-            self.connect_id(connection_id);
-            return;
-        }
-        if needs_reconnect {
-            return;
-        }
+        let naming = self.naming_group;
+        let bottom_h = if naming { 72.0 } else { 36.0 };
+        let available = ui.available_rect_before_wrap();
+        let tree_bottom = (available.max.y - bottom_h).max(available.min.y);
+        let tree = Rect::from_min_max(available.min, egui::pos2(available.max.x, tree_bottom));
+        let bottom = Rect::from_min_max(egui::pos2(available.min.x, tree_bottom), available.max);
+        let _ = ui.allocate_rect(tree, Sense::hover());
+        let _ = ui.allocate_rect(bottom, Sense::hover());
 
-        let snapshot = self
-            .live
-            .get(&connection_id)
-            .map(|live| live.schemas.clone())
-            .unwrap_or_default();
-        let filter = self.item_filter.trim().to_ascii_lowercase();
-        let prefix_schema = snapshot.len() > 1;
-        let mut load = Vec::new();
-        let mut tables = Vec::new();
-        let mut views = Vec::new();
-        for schema in &snapshot {
-            match &schema.relations {
-                None => {
-                    if !schema.loading {
-                        load.push(schema.name.clone());
-                    }
-                }
-                Some(relations) => {
-                    for relation in relations {
-                        if self
-                            .schema_focus
-                            .as_ref()
-                            .is_some_and(|focus| focus != &schema.name)
-                        {
-                            continue;
-                        }
-                        if !filter.is_empty()
-                            && !relation.name.to_ascii_lowercase().contains(&filter)
-                            && !schema.name.to_ascii_lowercase().contains(&filter)
-                        {
-                            continue;
-                        }
-                        let label = if prefix_schema && !schema.name.eq_ignore_ascii_case("main") {
-                            format!("{}.{}", schema.name, relation.name)
-                        } else {
-                            relation.name.clone()
-                        };
-                        let row = (schema.name.clone(), relation.name.clone(), label);
-                        if relation.kind == RelationKind::View {
-                            views.push(row);
-                        } else {
-                            tables.push(row);
-                        }
-                    }
-                }
-            }
-        }
-        let active = self.tabs.get(self.active_tab).and_then(|tab| {
-            if tab.kind == TabKind::Table && tab.connection_id == Some(connection_id) {
-                Some((tab.schema.clone(), tab.table.clone()))
-            } else {
-                None
-            }
+        let connection_id = self.focus_id();
+        let engine = connection_id.and_then(|id| self.store.get(id).map(|config| config.engine));
+        let live = connection_id.and_then(|id| {
+            self.live.get(&id).map(|conn| match &conn.state {
+                LiveState::Connecting => ItemLive::Connecting,
+                LiveState::Failed(message) => ItemLive::Failed(message.clone()),
+                LiveState::Connected => ItemLive::Connected,
+            })
         });
+
+        let mut load = Vec::new();
+        let mut open_relation = None;
+        let mut reconnect = false;
         let mut tables_open = self.show_tables;
         let mut views_open = self.show_views;
         let mut functions_open = self.show_functions;
-        let mut open_relation = None;
+        let mut collapsed = self.collapsed_item_groups.clone();
 
-        egui::ScrollArea::vertical()
-            .id_salt(("items", connection_id))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                if self.kind_functions {
-                    functions_open = widgets::section_header(
-                        ui,
-                        ui.scope_id().with("functions"),
-                        "Functions",
-                        Icon::Function,
-                        functions_open,
-                    );
-                    if functions_open {
-                        ui.add_space(2.0);
+        {
+            let mut tree_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(tree)
+                    .layout(Layout::top_down(egui::Align::Min)),
+            );
+            tree_ui.shrink_clip_rect(tree);
+            match (&connection_id, &live) {
+                (None, _) | (Some(_), None) => {
+                    tree_ui.label(widgets::faint("Connect to browse tables.", pal));
+                }
+                (_, Some(ItemLive::Connecting)) => {
+                    tree_ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Connecting…");
+                    });
+                }
+                (_, Some(ItemLive::Failed(message))) => {
+                    widgets::error_banner(&mut tree_ui, message);
+                    if tree_ui.button("Reconnect").clicked() {
+                        reconnect = true;
                     }
                 }
-                if self.kind_tables {
-                    tables_open = widgets::section_header(
-                        ui,
-                        ui.scope_id().with("tables"),
-                        "Tables",
-                        Icon::Table,
-                        tables_open,
-                    );
-                    if tables_open {
-                        if tables.is_empty() && load.is_empty() {
-                            ui.label(widgets::faint("No tables", pal));
-                        }
-                        for (schema, name, label) in &tables {
-                            let on = active
-                                .as_ref()
-                                .is_some_and(|(s, t)| s == schema && t == name);
-                            if relation_row(ui, Icon::Table, label, on).clicked() {
-                                open_relation = Some((schema.clone(), name.clone()));
+                (Some(connection_id), Some(ItemLive::Connected)) => {
+                    let snapshot = self
+                        .live
+                        .get(connection_id)
+                        .map(|conn| conn.schemas.clone())
+                        .unwrap_or_default();
+                    let filter = self.item_filter.trim().to_ascii_lowercase();
+                    let prefix_schema = snapshot.len() > 1;
+                    let mut tables = Vec::new();
+                    let mut views = Vec::new();
+                    for schema in &snapshot {
+                        match &schema.relations {
+                            None => {
+                                if !schema.loading {
+                                    load.push(schema.name.clone());
+                                }
+                            }
+                            Some(relations) => {
+                                for relation in relations {
+                                    if self
+                                        .schema_focus
+                                        .as_ref()
+                                        .is_some_and(|focus| focus != &schema.name)
+                                    {
+                                        continue;
+                                    }
+                                    if !filter.is_empty()
+                                        && !relation.name.to_ascii_lowercase().contains(&filter)
+                                        && !schema.name.to_ascii_lowercase().contains(&filter)
+                                    {
+                                        continue;
+                                    }
+                                    let label = if prefix_schema
+                                        && !schema.name.eq_ignore_ascii_case("main")
+                                    {
+                                        format!("{}.{}", schema.name, relation.name)
+                                    } else {
+                                        relation.name.clone()
+                                    };
+                                    let row = (schema.name.clone(), relation.name.clone(), label);
+                                    if relation.kind == RelationKind::View {
+                                        views.push(row);
+                                    } else {
+                                        tables.push(row);
+                                    }
+                                }
                             }
                         }
-                        if !load.is_empty() {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(widgets::faint("Loading…", pal));
-                            });
-                        }
                     }
-                }
-                if self.kind_views {
-                    views_open = widgets::section_header(
-                        ui,
-                        ui.scope_id().with("views"),
-                        "Views",
-                        Icon::View,
-                        views_open,
-                    );
-                    if views_open {
-                        if views.is_empty() {
-                            ui.label(widgets::faint("No views", pal));
+                    let active = self.tabs.get(self.active_tab).and_then(|tab| {
+                        if tab.kind == TabKind::Table && tab.connection_id == Some(*connection_id)
+                        {
+                            Some((tab.schema.clone(), tab.table.clone()))
+                        } else {
+                            None
                         }
-                        for (schema, name, label) in &views {
-                            let on = active
-                                .as_ref()
-                                .is_some_and(|(s, t)| s == schema && t == name);
-                            if relation_row(ui, Icon::View, label, on).clicked() {
-                                open_relation = Some((schema.clone(), name.clone()));
+                    });
+                    let groups = self
+                        .item_groups
+                        .get(connection_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let show_functions = self.kind_functions;
+                    let show_tables = self.kind_tables;
+                    let show_views = self.kind_views;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("items", *connection_id))
+                        .auto_shrink([false, false])
+                        .show(&mut tree_ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for name in &groups {
+                                let key = format!("{connection_id}:{name}");
+                                let open = !collapsed.contains(&key);
+                                let now = group_header(ui, name, open);
+                                if now != open {
+                                    if now {
+                                        collapsed.remove(&key);
+                                    } else {
+                                        collapsed.insert(key);
+                                    }
+                                }
+                                if now {
+                                    ui.label(widgets::faint("Empty", pal));
+                                }
                             }
-                        }
-                    }
+                            if show_functions {
+                                functions_open = widgets::section_header(
+                                    ui,
+                                    ui.scope_id().with("functions"),
+                                    "Functions",
+                                    Icon::Function,
+                                    functions_open,
+                                );
+                                if functions_open {
+                                    ui.add_space(2.0);
+                                }
+                            }
+                            if show_tables {
+                                tables_open = widgets::section_header(
+                                    ui,
+                                    ui.scope_id().with("tables"),
+                                    "Tables",
+                                    Icon::Table,
+                                    tables_open,
+                                );
+                                if tables_open {
+                                    if tables.is_empty() && load.is_empty() {
+                                        ui.label(widgets::faint("No tables", pal));
+                                    }
+                                    for (schema, name, label) in &tables {
+                                        let on = active
+                                            .as_ref()
+                                            .is_some_and(|(s, t)| s == schema && t == name);
+                                        if relation_row(ui, Icon::Table, label, on).clicked() {
+                                            open_relation = Some((schema.clone(), name.clone()));
+                                        }
+                                    }
+                                    if !load.is_empty() {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(widgets::faint("Loading…", pal));
+                                        });
+                                    }
+                                }
+                            }
+                            if show_views {
+                                views_open = widgets::section_header(
+                                    ui,
+                                    ui.scope_id().with("views"),
+                                    "Views",
+                                    Icon::View,
+                                    views_open,
+                                );
+                                if views_open {
+                                    if views.is_empty() {
+                                        ui.label(widgets::faint("No views", pal));
+                                    }
+                                    for (schema, name, label) in &views {
+                                        let on = active
+                                            .as_ref()
+                                            .is_some_and(|(s, t)| s == schema && t == name);
+                                        if relation_row(ui, Icon::View, label, on).clicked() {
+                                            open_relation = Some((schema.clone(), name.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                            for schema in &snapshot {
+                                if let Some(error) = &schema.error {
+                                    widgets::error_banner(ui, error);
+                                }
+                            }
+                        });
                 }
-                for schema in &snapshot {
-                    if let Some(error) = &schema.error {
-                        widgets::error_banner(ui, error);
+            }
+        }
+
+        let mut commit_group = false;
+        let mut cancel_group = false;
+        let mut new_item = NewItem::None;
+        let grab_group = self.focus_group_name;
+        self.focus_group_name = false;
+        {
+            let mut bar = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(bottom)
+                    .layout(Layout::top_down(egui::Align::Min)),
+            );
+            if naming {
+                bar.horizontal(|ui| {
+                    let width = (ui.available_width() - 64.0).max(40.0);
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.group_draft)
+                            .id(ui.make_persistent_id("new-group-name"))
+                            .hint_text("Group name")
+                            .desired_width(width),
+                    );
+                    if grab_group {
+                        response.request_focus();
                     }
-                }
-            });
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Add").size(12.5)))
+                        .clicked()
+                    {
+                        commit_group = true;
+                    }
+                    if response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        commit_group = true;
+                    }
+                    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                        cancel_group = true;
+                    }
+                });
+            }
+            let functions_on = engine.is_some_and(function_create_enabled);
+            let plus = widgets::icon_button(&mut bar, Icon::Plus, "New", false, 28.0);
+            egui::Popup::menu(&plus)
+                .align(egui::RectAlign::TOP_START)
+                .align_alternatives(&[egui::RectAlign::TOP_START])
+                .gap(6.0)
+                .width(240.0)
+                .show(|ui| {
+                    ui.set_min_width(220.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    if menu_row(ui, "New Table", true) {
+                        new_item = NewItem::Table;
+                    }
+                    if menu_row(ui, "New View", true) {
+                        new_item = NewItem::View;
+                    }
+                    if menu_row(ui, "New Function/Procedure", functions_on) {
+                        new_item = NewItem::Function;
+                    }
+                    overflow_separator(ui);
+                    if menu_row(ui, "New Group…", true) {
+                        new_item = NewItem::Group;
+                    }
+                });
+        }
 
         self.show_tables = tables_open;
         self.show_views = views_open;
         self.show_functions = functions_open;
-        for schema in load {
-            self.load_schema(connection_id, &schema);
+        self.collapsed_item_groups = collapsed;
+        if let Some(id) = connection_id {
+            if reconnect {
+                self.connect_id(id);
+            }
+            for schema in load {
+                self.load_schema(id, &schema);
+            }
+            if let Some((schema, table)) = open_relation {
+                self.open_table(id, &schema, &table);
+            }
         }
-        if let Some((schema, table)) = open_relation {
-            self.open_table(connection_id, &schema, &table);
+        if cancel_group {
+            self.naming_group = false;
+            self.group_draft.clear();
+        } else if commit_group {
+            self.add_item_group();
         }
+        match new_item {
+            NewItem::None => {}
+            NewItem::Group => {
+                if self.focus_id().is_some() {
+                    self.naming_group = true;
+                    self.group_draft.clear();
+                    self.focus_group_name = true;
+                } else {
+                    self.push_toast("Connect to a database first.");
+                }
+            }
+            NewItem::Table => self.open_create(CreateKind::Table),
+            NewItem::View => self.open_create(CreateKind::View),
+            NewItem::Function => self.open_create(CreateKind::Function),
+        }
+    }
+
+    fn open_create(&mut self, kind: CreateKind) {
+        let Some(id) = self.focus_id().filter(|id| self.is_connected(*id)) else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        let Some(engine) = self.store.get(id).map(|config| config.engine) else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        if kind == CreateKind::Function && !function_create_enabled(engine) {
+            return;
+        }
+        let schema = self.template_schema(id);
+        let sql = create_template(engine, kind, &schema);
+        let title = match kind {
+            CreateKind::Table => "New Table",
+            CreateKind::View => "New View",
+            CreateKind::Function => "New Function",
+        };
+        self.open_query(id, title, &sql);
+    }
+
+    fn template_schema(&self, connection_id: Uuid) -> String {
+        if let Some(focus) = &self.schema_focus {
+            if !focus.is_empty() {
+                return focus.clone();
+            }
+        }
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.connection_id == Some(connection_id) && !tab.schema.is_empty() {
+                return tab.schema.clone();
+            }
+        }
+        if let Some(name) = self
+            .live
+            .get(&connection_id)
+            .and_then(|conn| conn.schemas.first())
+            .map(|schema| schema.name.clone())
+            .filter(|name| !name.is_empty())
+        {
+            return name;
+        }
+        match self.store.get(connection_id).map(|config| config.engine) {
+            Some(EngineKind::Postgres) => "public".into(),
+            Some(EngineKind::Mysql) => self
+                .store
+                .get(connection_id)
+                .map(|config| config.database.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "database".into()),
+            _ => "main".into(),
+        }
+    }
+
+    fn add_item_group(&mut self) {
+        let name = self.group_draft.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let Some(id) = self.focus_id() else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        let groups = self.item_groups.entry(id).or_default();
+        if !groups.iter().any(|existing| existing == &name) {
+            groups.push(name);
+        }
+        self.group_draft.clear();
+        self.naming_group = false;
     }
 
     fn queries_tab(&mut self, ui: &mut egui::Ui) {
@@ -692,16 +903,21 @@ impl TableXApp {
             Stroke::new(1.0, pal.separator),
         );
 
-        let entries: Vec<(String, String, bool)> = self
-            .tabs
-            .get(index)
-            .map(|tab| {
-                tab.log
-                    .iter()
-                    .map(|entry| (entry.at.clone(), entry.sql.clone(), entry.failed))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let connection_id = self.tabs.get(index).and_then(|tab| tab.connection_id);
+        let mut blocks = Vec::new();
+        if let Some(id) = connection_id {
+            if let Some(live) = self.live.get(&id) {
+                for entry in &live.startup {
+                    blocks.push(format_log_block(&entry.at, &entry.sql));
+                }
+            }
+        }
+        if let Some(tab) = self.tabs.get(index) {
+            for entry in &tab.log {
+                blocks.push(format_log_block(&entry.at, &entry.sql));
+            }
+        }
+        let text = blocks.join("\n\n");
         let highlight = self.highlight_sql;
         let dark = ui.visuals().dark_mode;
         let tab_id = self.tabs.get(index).map(|tab| tab.id).unwrap_or(0);
@@ -715,31 +931,25 @@ impl TableXApp {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(&mut body_ui, |ui| {
-                if entries.is_empty() {
+                if text.is_empty() {
                     let hint = match self.tabs.get(index).map(|tab| tab.kind) {
                         Some(TabKind::Table) => "SQL that loaded this table shows up here.",
                         _ => "Statements from this query show up here.",
                     };
                     ui.label(widgets::faint(hint, pal));
-                }
-                for (at, sql, failed) in &entries {
-                    ui.label(
-                        egui::RichText::new(format!("-- {at}"))
-                            .font(theme::mono(11.0))
-                            .color(if *failed { pal.danger } else { pal.text_faint }),
-                    );
-                    if highlight {
-                        let mut job = highlight::job(sql, dark);
-                        job.wrap.max_width = ui.available_width();
-                        ui.label(job);
-                    } else {
-                        ui.label(
-                            egui::RichText::new(sql)
-                                .font(theme::mono(12.0))
+                } else if highlight {
+                    let mut job = highlight::job(&text, dark);
+                    job.wrap.max_width = ui.available_width();
+                    ui.add(egui::Label::new(job).selectable(true));
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(text)
+                                .font(theme::mono(13.0))
                                 .color(pal.text),
-                        );
-                    }
-                    ui.add_space(8.0);
+                        )
+                        .selectable(true),
+                    );
                 }
             });
 
@@ -756,6 +966,11 @@ impl TableXApp {
         if clear {
             if let Some(tab) = self.tabs.get_mut(index) {
                 tab.log.clear();
+            }
+            if let Some(id) = connection_id {
+                if let Some(live) = self.live.get_mut(&id) {
+                    live.startup.clear();
+                }
             }
         }
         self.highlight_sql = highlight_sql;
@@ -1787,6 +2002,125 @@ impl TableXApp {
     }
 }
 
+enum ItemLive {
+    Connecting,
+    Connected,
+    Failed(String),
+}
+
+enum NewItem {
+    None,
+    Table,
+    View,
+    Function,
+    Group,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateKind {
+    Table,
+    View,
+    Function,
+}
+
+fn function_create_enabled(engine: EngineKind) -> bool {
+    engine != EngineKind::Sqlite
+}
+
+fn create_template(engine: EngineKind, kind: CreateKind, schema: &str) -> String {
+    let object = match kind {
+        CreateKind::Table => "new_table",
+        CreateKind::View => "new_view",
+        CreateKind::Function => "new_function",
+    };
+    let qualify = |ident: &str| {
+        qualified_name(engine, schema, ident).unwrap_or_else(|_| ident.to_string())
+    };
+    let qualified = qualify(object);
+    match kind {
+        CreateKind::Table => {
+            let (id_ty, name_ty) = match engine {
+                EngineKind::Mysql => ("BIGINT NOT NULL PRIMARY KEY", "VARCHAR(255)"),
+                EngineKind::Postgres => ("integer PRIMARY KEY", "text"),
+                EngineKind::Sqlite => ("INTEGER PRIMARY KEY", "TEXT"),
+            };
+            format!("CREATE TABLE {qualified} (\n    id {id_ty},\n    name {name_ty}\n);")
+        }
+        CreateKind::View => {
+            let source = qualify("new_table");
+            format!("CREATE VIEW {qualified} AS\nSELECT\n    *\nFROM\n    {source};")
+        }
+        CreateKind::Function => match engine {
+            EngineKind::Postgres => format!(
+                "CREATE OR REPLACE FUNCTION {qualified}()\nRETURNS text\nLANGUAGE sql\nAS $$\nSELECT 'ok';\n$$;"
+            ),
+            EngineKind::Mysql => format!(
+                "CREATE FUNCTION {qualified}()\nRETURNS VARCHAR(255)\nDETERMINISTIC\nBEGIN\n    RETURN 'ok';\nEND;"
+            ),
+            EngineKind::Sqlite => String::new(),
+        },
+    }
+}
+
+fn format_log_block(at: &str, sql: &str) -> String {
+    let body = if sql.trim_start().starts_with("--") {
+        sql.trim().to_string()
+    } else {
+        super::beautify_sql(sql)
+    };
+    format!("-- {at}\n{body}")
+}
+
+fn menu_row(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    if !enabled {
+        let pal = theme::palette(ui.visuals().dark_mode);
+        let width = ui.available_width().max(220.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::hover());
+        ui.painter().text(
+            rect.left_center() + egui::vec2(10.0, 0.0),
+            Align2::LEFT_CENTER,
+            label,
+            theme::ui(13.0),
+            pal.text_faint,
+        );
+        return false;
+    }
+    overflow_row(ui, label).clicked()
+}
+
+fn group_header(ui: &mut egui::Ui, title: &str, open: bool) -> bool {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), pal.hover);
+    }
+    let chevron = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    icons::paint(
+        ui.painter(),
+        Rect::from_min_size(rect.min + egui::vec2(2.0, 4.0), egui::vec2(16.0, 16.0)),
+        chevron,
+        pal.text_faint,
+    );
+    ui.painter().text(
+        rect.left_center() + egui::vec2(22.0, 0.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::semi(12.0),
+        pal.text,
+    );
+    if response.clicked() {
+        !open
+    } else {
+        open
+    }
+}
+
 enum OverflowAction {
     None,
     Backup,
@@ -2313,12 +2647,12 @@ fn relation_row(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> e
         rect.min + egui::vec2(18.0, (rect.height() - 16.0) * 0.5),
         egui::vec2(16.0, 16.0),
     );
-    icons::paint(
-        &painter,
-        icon_rect,
-        icon,
-        if selected { pal.accent } else { pal.text_muted },
-    );
+    let icon_color = if selected || matches!(icon, Icon::Table) {
+        pal.accent
+    } else {
+        pal.text_muted
+    };
+    icons::paint(&painter, icon_rect, icon, icon_color);
     painter.shrink_clip_rect(rect.shrink2(egui::vec2(38.0, 0.0)));
     painter.text(
         rect.left_center() + egui::vec2(38.0, 0.0),
@@ -2399,6 +2733,40 @@ mod tests {
         }
         assert!(saw, "expected the relation label to be painted");
         full.textures_delta.clear();
+    }
+
+    #[test]
+    fn create_templates_follow_the_engine() {
+        let sqlite = create_template(EngineKind::Sqlite, CreateKind::Table, "main");
+        assert!(sqlite.starts_with("CREATE TABLE \"new_table\""));
+        assert!(!sqlite.contains("main."));
+        assert!(sqlite.contains("INTEGER PRIMARY KEY"));
+
+        let view = create_template(EngineKind::Mysql, CreateKind::View, "shop");
+        assert!(view.contains("CREATE VIEW `shop`.`new_view`"));
+        assert!(view.contains("FROM\n    `shop`.`new_table`"));
+
+        let function = create_template(EngineKind::Postgres, CreateKind::Function, "public");
+        assert!(function.contains("CREATE OR REPLACE FUNCTION \"public\".\"new_function\"()"));
+        assert!(function.contains("LANGUAGE sql"));
+        assert!(create_template(EngineKind::Sqlite, CreateKind::Function, "main").is_empty());
+    }
+
+    #[test]
+    fn sqlite_function_item_is_disabled() {
+        assert!(!function_create_enabled(EngineKind::Sqlite));
+        assert!(function_create_enabled(EngineKind::Mysql));
+        assert!(function_create_enabled(EngineKind::Postgres));
+    }
+
+    #[test]
+    fn log_block_indents_under_a_timestamp() {
+        let block = format_log_block("2026-10-20 00:26:12.8130", "select a from t where id = 1");
+        assert!(block.starts_with("-- 2026-10-20 00:26:12.8130\n"));
+        assert!(block.contains("SELECT\n    a\nFROM"));
+        assert!(block.contains("WHERE\n    id = 1"));
+        let error = format_log_block("2026-10-20 00:26:12.8130", "-- no such table");
+        assert_eq!(error, "-- 2026-10-20 00:26:12.8130\n-- no such table");
     }
 
     fn shape_has_label(shape: &egui::Shape, needle: &str) -> bool {

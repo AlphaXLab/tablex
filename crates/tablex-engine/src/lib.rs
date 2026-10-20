@@ -28,6 +28,8 @@ pub enum EngineEvent {
         server_version: Option<String>,
         /// TLS protocol when the session is encrypted, such as `TLSv1.3`.
         tls_version: Option<String>,
+        /// Metadata statements run while opening the session, in order.
+        startup_sql: Vec<String>,
     },
     ConnectFailed {
         connection_id: Uuid,
@@ -306,22 +308,48 @@ fn worker(mut rx: UnboundedReceiver<Job>, events: Arc<Mutex<Vec<EngineEvent>>>) 
     });
 }
 
-async fn connection_banner(session: &dyn DatabaseSession) -> (Option<String>, Option<String>) {
-    let version_sql = match session.engine() {
+pub fn schema_list_sql(engine: EngineKind) -> &'static str {
+    match engine {
+        EngineKind::Sqlite => "PRAGMA database_list",
+        EngineKind::Mysql => {
+            "SELECT schema_name AS name FROM information_schema.schemata WHERE schema_name <> 'information_schema' ORDER BY schema_name"
+        }
+        EngineKind::Postgres => {
+            "SELECT n.nspname AS name FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema' ORDER BY n.nspname"
+        }
+    }
+}
+
+fn version_sql(engine: EngineKind) -> &'static str {
+    match engine {
         EngineKind::Sqlite => "SELECT sqlite_version()",
         EngineKind::Mysql => "SELECT VERSION()",
         EngineKind::Postgres => "SELECT current_setting('server_version')",
-    };
+    }
+}
+
+fn tls_sql(engine: EngineKind) -> Option<&'static str> {
+    match engine {
+        EngineKind::Sqlite => None,
+        EngineKind::Mysql => Some("SHOW STATUS LIKE 'Ssl_version'"),
+        EngineKind::Postgres => Some("SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()"),
+    }
+}
+
+fn startup_statements(engine: EngineKind) -> Vec<String> {
+    let mut sql = vec![schema_list_sql(engine).to_string(), version_sql(engine).to_string()];
+    if let Some(tls) = tls_sql(engine) {
+        sql.push(tls.to_string());
+    }
+    sql
+}
+
+async fn connection_banner(session: &dyn DatabaseSession) -> (Option<String>, Option<String>) {
+    let version_sql = version_sql(session.engine());
     let server_version = scalar(session, version_sql)
         .await
         .map(|raw| shorten_version(&raw));
-    let tls_sql = match session.engine() {
-        EngineKind::Sqlite => None,
-        EngineKind::Mysql => Some("SHOW STATUS LIKE 'Ssl_version'"),
-        EngineKind::Postgres => {
-            Some("SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
-        }
-    };
+    let tls_sql = tls_sql(session.engine());
     let tls_version = match tls_sql {
         Some(sql) => scalar(session, sql).await.and_then(|raw| {
             let text = raw.trim();
@@ -380,11 +408,18 @@ async fn dispatch(
                 }
                 let schemas = session.list_schemas().await?;
                 let (server_version, tls_version) = connection_banner(session.as_ref()).await;
-                Ok::<_, tablex_core::Error>((session, schemas, server_version, tls_version))
+                let startup_sql = startup_statements(session.engine());
+                Ok::<_, tablex_core::Error>((
+                    session,
+                    schemas,
+                    server_version,
+                    tls_version,
+                    startup_sql,
+                ))
             }
             .await;
             match opened {
-                Ok((session, schemas, server_version, tls_version)) => {
+                Ok((session, schemas, server_version, tls_version, startup_sql)) => {
                     sessions.lock().await.insert(connection_id, session);
                     push(
                         &events,
@@ -394,6 +429,7 @@ async fn dispatch(
                             elapsed_ms: started.elapsed().as_millis(),
                             server_version,
                             tls_version,
+                            startup_sql,
                         },
                     );
                 }

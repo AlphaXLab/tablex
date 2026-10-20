@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use tablex_core::{
-    demo_database_path, parse_connection_url, qualified_name, CellValue, ConnectionConfig,
+    demo_database_path, parse_connection_url, qualified_name, quote_ident, CellValue, ConnectionConfig,
     ConnectionStore, EngineKind, Environment, RelationInfo, ResultSet, SslMode, ThemePreference,
 };
 use tablex_engine::{EngineEvent, EngineHandle};
@@ -62,6 +62,13 @@ pub struct TableXApp {
     schema_focus: Option<String>,
     /// Blocks statements that change data. Table browsing still runs.
     read_only: bool,
+    /// Named folders in the Items tree, kept for this session.
+    item_groups: HashMap<Uuid, Vec<String>>,
+    collapsed_item_groups: HashSet<String>,
+    naming_group: bool,
+    group_draft: String,
+    /// Focus the new-group field once, on the frame it opens.
+    focus_group_name: bool,
     /// Connections opened this session, newest first. File → Open Recent.
     recent: Vec<Uuid>,
     /// Statement log under the grid and under SQL results.
@@ -112,6 +119,8 @@ struct LiveConn {
     schemas: Vec<SchemaNode>,
     server_version: Option<String>,
     tls_version: Option<String>,
+    /// Schema list, version, and TLS statements from connect.
+    startup: Vec<ConsoleEntry>,
 }
 
 #[derive(Clone)]
@@ -135,6 +144,7 @@ impl LiveConn {
             schemas: Vec::new(),
             server_version: None,
             tls_version: None,
+            startup: Vec::new(),
         }
     }
 
@@ -325,6 +335,11 @@ impl TableXApp {
             kind_functions: true,
             schema_focus: None,
             read_only: false,
+            item_groups: HashMap::new(),
+            collapsed_item_groups: HashSet::new(),
+            naming_group: false,
+            group_draft: String::new(),
+            focus_group_name: false,
             recent: Vec::new(),
             show_log: true,
             show_results: true,
@@ -435,7 +450,16 @@ impl TableXApp {
                     elapsed_ms,
                     server_version,
                     tls_version,
+                    startup_sql,
                 } => {
+                    let startup = startup_sql
+                        .into_iter()
+                        .map(|sql| ConsoleEntry {
+                            at: timestamp_now(),
+                            sql,
+                            failed: false,
+                        })
+                        .collect();
                     self.live.insert(
                         connection_id,
                         LiveConn {
@@ -446,6 +470,7 @@ impl TableXApp {
                                 .collect(),
                             server_version,
                             tls_version,
+                            startup,
                         },
                     );
                     self.status = format!("Connected in {elapsed_ms} ms");
@@ -472,6 +497,7 @@ impl TableXApp {
                             schemas: Vec::new(),
                             server_version: None,
                             tls_version: None,
+                            startup: Vec::new(),
                         },
                     );
                     if self.demo_pending == Some(connection_id) {
@@ -1268,8 +1294,42 @@ impl TableXApp {
                 node.error = None;
             }
         }
+        if let Some(engine) = self
+            .store
+            .get(connection_id)
+            .map(|config| config.engine)
+        {
+            let sql = relations_log_sql(engine, schema);
+            self.log_on_connection(connection_id, &sql);
+        }
         self.engine.list_relations(connection_id, schema);
         self.request_tick();
+    }
+
+    fn log_schema_list(&mut self, connection_id: Uuid) {
+        let Some(engine) = self.store.get(connection_id).map(|config| config.engine) else {
+            return;
+        };
+        self.log_on_connection(connection_id, tablex_engine::schema_list_sql(engine));
+    }
+
+    fn log_on_connection(&mut self, connection_id: Uuid, sql: &str) {
+        let index = if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.connection_id == Some(connection_id))
+        {
+            Some(self.active_tab)
+        } else {
+            self.tabs
+                .iter()
+                .rposition(|tab| tab.connection_id == Some(connection_id))
+        };
+        if let Some(index) = index {
+            self.note_table_sql(index, sql);
+        } else {
+            self.push_log(sql, false);
+        }
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -1504,31 +1564,48 @@ fn cursor_status(sql: &str, cursor: usize) -> (usize, usize, usize) {
 
 fn beautify_sql(sql: &str) -> String {
     let tokens = sql_tokens(sql);
-    let mut out = String::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut select_list = false;
+    let mut indent_body = false;
+    let mut depth = 0i32;
+
+    let push_line = |lines: &mut Vec<String>, line: &mut String| {
+        let trimmed = line.trim_end();
+        if !trimmed.trim().is_empty() {
+            lines.push(trimmed.to_string());
+        }
+        line.clear();
+    };
+
     for token in tokens {
         match token {
             SqlToken::Space => {}
             SqlToken::Comment(text) | SqlToken::String(text) => {
-                if needs_space(&out) {
-                    out.push(' ');
+                if line.is_empty() && indent_body {
+                    line.push_str("    ");
+                } else if needs_space(&line) {
+                    line.push(' ');
                 }
-                out.push_str(&text);
+                line.push_str(&text);
             }
             SqlToken::Word(word) => {
                 let upper = word.to_ascii_uppercase();
+                let previous = last_word(&line);
                 let join_tail = upper == "JOIN"
                     && matches!(
-                        last_word(&out).as_deref(),
+                        previous.as_deref(),
                         Some("LEFT" | "RIGHT" | "INNER" | "FULL" | "CROSS")
                     );
+                let by_tail =
+                    upper == "BY" && matches!(previous.as_deref(), Some("GROUP" | "ORDER"));
+                let stacked = matches!(upper.as_str(), "SELECT" | "FROM" | "WHERE" | "HAVING")
+                    && depth == 0
+                    && !join_tail;
                 let clause = matches!(
                     upper.as_str(),
-                    "SELECT"
-                        | "FROM"
-                        | "WHERE"
-                        | "GROUP"
+                    "GROUP"
                         | "ORDER"
-                        | "HAVING"
                         | "LIMIT"
                         | "OFFSET"
                         | "UNION"
@@ -1538,48 +1615,64 @@ fn beautify_sql(sql: &str) -> String {
                         | "UPDATE"
                         | "INSERT"
                         | "DELETE"
-                ) && !join_tail;
-                if clause && !out.is_empty() {
-                    out.push('\n');
-                } else if needs_space(&out) {
-                    out.push(' ');
-                }
-                if is_sql_keyword(&upper) {
-                    out.push_str(&upper);
+                ) && depth == 0
+                    && !join_tail
+                    && !by_tail;
+                let logic = matches!(upper.as_str(), "AND" | "OR") && depth == 0 && !line.trim().is_empty();
+                if stacked || clause {
+                    push_line(&mut lines, &mut line);
+                    select_list = upper == "SELECT";
+                    indent_body = stacked;
+                    line.push_str(&upper);
+                    if stacked {
+                        push_line(&mut lines, &mut line);
+                    }
+                } else if logic {
+                    push_line(&mut lines, &mut line);
+                    line.push_str("    ");
+                    line.push_str(&upper);
                 } else {
-                    out.push_str(&word);
+                    if line.is_empty() && indent_body {
+                        line.push_str("    ");
+                    } else if needs_space(&line) {
+                        line.push(' ');
+                    }
+                    if is_sql_keyword(&upper) {
+                        line.push_str(&upper);
+                    } else {
+                        line.push_str(&word);
+                    }
                 }
             }
             SqlToken::Punct(ch) => {
-                if ch == ',' {
-                    out.push(',');
-                    out.push(' ');
+                if ch == '(' {
+                    depth += 1;
+                    line.push('(');
+                } else if ch == ')' {
+                    depth = depth.saturating_sub(1);
+                    line.push(')');
+                } else if ch == ',' && select_list && depth == 0 {
+                    line.push(',');
+                    push_line(&mut lines, &mut line);
+                } else if ch == ',' {
+                    line.push(',');
+                    line.push(' ');
                 } else if ch == ';' {
-                    out.push(';');
-                    out.push('\n');
-                } else if ch == '(' || ch == ')' || ch == '.' {
-                    out.push(ch);
+                    line.push(';');
+                } else if ch == '.' {
+                    line.push('.');
                 } else {
-                    if needs_space(&out) && ch != ',' {
-                        out.push(' ');
+                    if needs_space(&line) {
+                        line.push(' ');
                     }
-                    out.push(ch);
+                    line.push(ch);
                 }
             }
         }
     }
-    let mut cleaned = String::new();
-    for line in out.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !cleaned.is_empty() {
-            cleaned.push('\n');
-        }
-        cleaned.push_str(trimmed);
-    }
-    if sql.trim_end().ends_with(';') && !cleaned.ends_with(';') {
+    push_line(&mut lines, &mut line);
+    let mut cleaned = lines.join("\n");
+    if sql.trim_end().ends_with(';') && !cleaned.trim_end().ends_with(';') {
         cleaned.push(';');
     }
     cleaned
@@ -1725,19 +1818,48 @@ fn is_sql_keyword(upper: &str) -> bool {
     )
 }
 
+fn relations_log_sql(engine: EngineKind, schema: &str) -> String {
+    match engine {
+        EngineKind::Sqlite => {
+            let master = if schema.is_empty() || schema.eq_ignore_ascii_case("main") {
+                "sqlite_master".to_string()
+            } else {
+                quote_ident(EngineKind::Sqlite, schema)
+                    .map(|name| format!("{name}.sqlite_master"))
+                    .unwrap_or_else(|_| "sqlite_master".into())
+            };
+            format!(
+                "SELECT name, type AS kind FROM {master} WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        }
+        EngineKind::Mysql => {
+            let schema = schema.replace('\'', "''");
+            format!(
+                "SELECT table_name AS name, table_type AS kind FROM information_schema.tables WHERE table_schema = '{schema}' ORDER BY table_name"
+            )
+        }
+        EngineKind::Postgres => {
+            let schema = schema.replace('\'', "''");
+            format!(
+                "SELECT c.relname AS name, CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'view' ELSE 'table' END AS kind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '{schema}' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') ORDER BY c.relname"
+            )
+        }
+    }
+}
+
 fn timestamp_now() -> String {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let secs = dur.as_secs();
-    let millis = dur.subsec_millis();
     let days = (secs / 86_400) as i64;
     let tod = secs % 86_400;
     let (year, month, day) = civil_from_days(days);
     let hour = tod / 3600;
     let minute = (tod % 3600) / 60;
     let second = tod % 60;
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{millis:03}")
+    let frac = dur.subsec_micros() / 100;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{frac:04}")
 }
 
 /// Howard Hinnant's civil_from_days, days since Unix epoch.
@@ -1797,6 +1919,7 @@ fn file_name(path: &str) -> String {
 mod tests {
     use super::{
         beautify_sql, cursor_status, statement_at, statement_is_read_only, table_meta_sql,
+        timestamp_now,
     };
     use tablex_core::EngineKind;
 
@@ -1847,9 +1970,17 @@ mod tests {
     #[test]
     fn beautify_breaks_clauses_and_keeps_strings() {
         let pretty = beautify_sql("select a,b from t where name = 'from here'");
-        assert!(pretty.contains("SELECT"));
-        assert!(pretty.contains("\nFROM"));
-        assert!(pretty.contains("\nWHERE"));
-        assert!(pretty.contains("'from here'"));
+        assert!(pretty.contains("SELECT\n    a,"));
+        assert!(pretty.contains("\n    b\nFROM"));
+        assert!(pretty.contains("FROM\n    t\nWHERE"));
+        assert!(pretty.contains("WHERE\n    name = 'from here'"));
+    }
+
+    #[test]
+    fn timestamp_has_four_fraction_digits() {
+        let stamp = timestamp_now();
+        let fraction = stamp.rsplit('.').next().unwrap();
+        assert_eq!(fraction.len(), 4);
+        assert!(fraction.chars().all(|ch| ch.is_ascii_digit()));
     }
 }

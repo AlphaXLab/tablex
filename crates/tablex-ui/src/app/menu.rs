@@ -800,6 +800,7 @@ impl TableXApp {
                         node.error = None;
                     }
                 }
+                self.log_schema_list(id);
                 self.engine.refresh_schemas(id);
                 self.request_tick();
             }
