@@ -385,7 +385,7 @@ impl TableXApp {
         if !editing && self.take(cmd(Key::A)) {
             self.apply_menu(MenuAction::SelectAll);
         }
-        if !editing && self.take(cmd_shift(Key::Delete)) {
+        if self.take(cmd_shift(Key::Delete)) {
             self.apply_menu(MenuAction::Discard);
         } else if !editing && self.take(cmd(Key::Delete)) {
             self.apply_menu(MenuAction::Delete);
@@ -538,8 +538,8 @@ impl TableXApp {
             MenuAction::Close => self.close_file(),
             MenuAction::Undo => self.stub("Undo"),
             MenuAction::Redo => self.stub("Redo"),
-            MenuAction::Commit => self.stub("Commit"),
-            MenuAction::Discard => self.stub("Discard"),
+            MenuAction::Commit => self.commit_table_edits(),
+            MenuAction::Discard => self.discard_table_edits(),
             MenuAction::Preview => self.push_toast("Quick Look is not in this version yet."),
             MenuAction::AddRow => self.push_toast(
                 "Adding rows is not in this version yet. TODO: inline insert and commit.",
@@ -840,7 +840,7 @@ impl TableXApp {
         }
     }
 
-    fn active_table_index(&self) -> Option<usize> {
+    pub(super) fn active_table_index(&self) -> Option<usize> {
         let index = self.active_index()?;
         (self.tabs[index].kind == TabKind::Table).then_some(index)
     }

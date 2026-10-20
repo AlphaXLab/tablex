@@ -86,7 +86,13 @@ pub struct TableXApp {
     console: Vec<ConsoleEntry>,
     highlight_sql: bool,
     editor_ratio: f32,
-    selected_rows: HashMap<u64, usize>,
+    selected_rows: HashMap<u64, Vec<usize>>,
+    selection_anchor: HashMap<u64, usize>,
+    /// In-flight UPDATE requests, mapped to the table tab that owns them.
+    commit_requests: HashMap<u64, u64>,
+    commit_failed: bool,
+    grid_edit: Option<crate::grid::GridEdit>,
+    field_editor: Option<FieldEditor>,
     import: import::ImportState,
     /// Inspector filter: skip NULL cells.
     hide_null_fields: bool,
@@ -219,6 +225,11 @@ struct Tab {
     sort_desc: bool,
     known_columns: Vec<String>,
     hidden_columns: Vec<String>,
+    /// Uncommitted cell edits, keyed by the row index in the current page.
+    pending: HashMap<usize, HashMap<String, table_sql::PendingValue>>,
+    pk_columns: Vec<String>,
+    pk_known: bool,
+    pk_request: u64,
 }
 
 #[derive(Clone)]
@@ -238,6 +249,13 @@ impl Default for TableMeta {
             comment: String::new(),
         }
     }
+}
+
+#[derive(Clone)]
+struct FieldEditor {
+    tab_id: u64,
+    column: String,
+    text: String,
 }
 
 struct FormState {
@@ -352,6 +370,11 @@ impl TableXApp {
             highlight_sql: true,
             editor_ratio: 0.5,
             selected_rows: HashMap::new(),
+            selection_anchor: HashMap::new(),
+            commit_requests: HashMap::new(),
+            commit_failed: false,
+            grid_edit: None,
+            field_editor: None,
             import: import::ImportState::default(),
             hide_null_fields: false,
             menu_guard: None,
@@ -432,12 +455,15 @@ impl TableXApp {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let Some(index) = self.selected_rows.get(&tab.id).copied() else {
+        let id = tab.id;
+        let len = tab.result.as_ref().map(|set| set.rows.len()).unwrap_or(0);
+        let Some(rows) = self.selected_rows.get_mut(&id) else {
             return;
         };
-        let len = tab.result.as_ref().map(|set| set.rows.len()).unwrap_or(0);
-        if index >= len {
-            self.selected_rows.remove(&tab.id);
+        rows.retain(|index| *index < len);
+        if rows.is_empty() {
+            self.selected_rows.remove(&id);
+            self.selection_anchor.remove(&id);
         }
     }
 
@@ -584,6 +610,34 @@ impl TableXApp {
                     outcome,
                     elapsed_ms,
                 } => {
+                    if request_id != 0 && self.commit_requests.contains_key(&request_id) {
+                        let tab_id = self.commit_requests.remove(&request_id).unwrap_or(0);
+                        let still = self.commit_requests.values().any(|id| *id == tab_id);
+                        if !still {
+                            let failed = self.commit_failed;
+                            self.commit_failed = false;
+                            if !failed {
+                                if let Some(index) =
+                                    self.tabs.iter().position(|tab| tab.id == tab_id)
+                                {
+                                    self.tabs[index].pending.clear();
+                                    self.status = "Committed.".into();
+                                    self.push_toast("Committed.");
+                                    self.reload_table(index);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| tab.pk_request == request_id && request_id != 0)
+                    {
+                        tab.pk_columns = pk_names(&outcome.result);
+                        tab.pk_known = true;
+                        continue;
+                    }
                     if let Some(tab) = self
                         .tabs
                         .iter_mut()
@@ -600,7 +654,10 @@ impl TableXApp {
                         apply_table_meta(&mut tab.meta, &outcome.result);
                         continue;
                     }
+                    let mut discarded_edits = false;
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.request == request_id) {
+                        discarded_edits = !tab.pending.is_empty();
+                        tab.pending.clear();
                         tab.loading = false;
                         tab.error = None;
                         tab.message = outcome.message.clone();
@@ -620,11 +677,45 @@ impl TableXApp {
                         }
                         self.status = format!("{} · {elapsed_ms} ms", tab.message);
                     }
+                    if discarded_edits {
+                        self.push_toast("Uncommitted edits were discarded.");
+                    }
                 }
                 EngineEvent::QueryFailed {
                     request_id,
                     message,
                 } => {
+                    if request_id != 0 && self.commit_requests.contains_key(&request_id) {
+                        let tab_id = self.commit_requests.remove(&request_id).unwrap_or(0);
+                        self.commit_failed = true;
+                        self.commit_requests.retain(|_, id| *id != tab_id);
+                        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                            tab.log.push(ConsoleEntry {
+                                at: timestamp_now(),
+                                sql: format!("-- {message}"),
+                                failed: true,
+                            });
+                        }
+                        self.push_log(format!("-- {message}"), true);
+                        self.push_toast(&message);
+                        self.status = message;
+                        continue;
+                    }
+                    if self
+                        .tabs
+                        .iter()
+                        .any(|tab| request_id != 0 && tab.pk_request == request_id)
+                    {
+                        if let Some(tab) = self
+                            .tabs
+                            .iter_mut()
+                            .find(|tab| tab.pk_request == request_id)
+                        {
+                            tab.pk_known = true;
+                            tab.pk_columns.clear();
+                        }
+                        continue;
+                    }
                     let meta_connection = self.tabs.iter().find_map(|tab| {
                         if request_id != 0 && tab.meta_request == request_id {
                             tab.connection_id
@@ -979,6 +1070,10 @@ impl TableXApp {
             sort_desc: true,
             known_columns: Vec::new(),
             hidden_columns: Vec::new(),
+            pending: HashMap::new(),
+            pk_columns: Vec::new(),
+            pk_known: false,
+            pk_request: 0,
         });
         self.active_tab = self.tabs.len() - 1;
         let index = self.active_tab;
@@ -1023,6 +1118,10 @@ impl TableXApp {
             sort_desc: true,
             known_columns: Vec::new(),
             hidden_columns: Vec::new(),
+            pending: HashMap::new(),
+            pk_columns: Vec::new(),
+            pk_known: false,
+            pk_request: 0,
         });
         self.active_tab = self.tabs.len() - 1;
     }
@@ -1079,6 +1178,10 @@ impl TableXApp {
             sort_desc: true,
             known_columns: Vec::new(),
             hidden_columns: Vec::new(),
+            pending: HashMap::new(),
+            pk_columns: Vec::new(),
+            pk_known: false,
+            pk_request: 0,
         });
         self.active_tab = self.tabs.len() - 1;
         self.screen = Screen::Workspace;
@@ -1178,20 +1281,44 @@ impl TableXApp {
         };
         let count_sql = table_sql::table_count_sql(engine, &schema, &table, count_filters);
         let meta_sql = table_meta_sql(engine, &meta_schema, &table);
+        let pk_sql = if mode == TableMode::Data {
+            table_sql::primary_key_sql(engine, &meta_schema, &table)
+        } else {
+            None
+        };
         let request = self.alloc_request();
         let count_request = self.alloc_request();
         let meta_request = self.alloc_request();
-        self.selected_rows.remove(&tab_id);
+        let pk_request = if pk_sql.is_some() {
+            self.alloc_request()
+        } else {
+            0
+        };
         self.tabs[index].request = request;
         self.tabs[index].count_request = count_request;
         self.tabs[index].meta_request = meta_request;
+        self.tabs[index].pk_request = pk_request;
+        if pk_sql.is_some() {
+            self.tabs[index].pk_known = false;
+            self.tabs[index].pk_columns.clear();
+        }
         self.tabs[index].loading = true;
         self.tabs[index].error = None;
+        if self
+            .grid_edit
+            .as_ref()
+            .is_some_and(|edit| edit.tab_id == tab_id)
+        {
+            self.grid_edit = None;
+        }
         self.note_table_sql(index, &load_sql);
         if let Some(sql) = &count_sql {
             self.note_table_sql(index, sql);
         }
         if let Some(sql) = &meta_sql {
+            self.note_table_sql(index, sql);
+        }
+        if let Some(sql) = &pk_sql {
             self.note_table_sql(index, sql);
         }
         let max_rows = match mode {
@@ -1205,6 +1332,9 @@ impl TableXApp {
         }
         if let Some(sql) = meta_sql {
             self.engine.execute(meta_request, connection_id, sql, 1);
+        }
+        if let Some(sql) = pk_sql {
+            self.engine.execute(pk_request, connection_id, sql, 32);
         }
         self.request_tick();
     }
@@ -1347,6 +1477,233 @@ impl TableXApp {
         }
     }
 
+    fn commit_table_edits(&mut self) {
+        self.flush_grid_edit();
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Nothing to commit.");
+            return;
+        };
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        if self.tabs[index].pending.is_empty() {
+            self.push_toast("Nothing to commit.");
+            return;
+        }
+        if !self.tabs[index].pk_known {
+            self.push_toast("Still reading the primary key for this table.");
+            return;
+        }
+        let Some(connection_id) = self.tabs[index].connection_id else {
+            self.push_toast("Connect to a database before committing.");
+            return;
+        };
+        let Some(engine) = self.store.get(connection_id).map(|config| config.engine) else {
+            return;
+        };
+        let Some(result) = self.tabs[index].result.clone() else {
+            self.push_toast("Nothing to commit.");
+            return;
+        };
+        let columns: Vec<String> = result
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
+        let pk = self.tabs[index].pk_columns.clone();
+        let schema = self.tabs[index].schema.clone();
+        let table = self.tabs[index].table.clone();
+        let pending = self.tabs[index].pending.clone();
+        let mut statements = Vec::new();
+        for (row, cells) in &pending {
+            if cells.is_empty() {
+                continue;
+            }
+            let Some(original) = result.rows.get(*row) else {
+                continue;
+            };
+            let changes: Vec<(String, table_sql::PendingValue)> = cells
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            match table_sql::update_sql(
+                engine,
+                &schema,
+                &table,
+                &pk,
+                &columns,
+                original,
+                &changes,
+            ) {
+                Ok(sql) if sql.is_empty() => {}
+                Ok(sql) => statements.push(sql),
+                Err(err) => {
+                    self.push_toast(err.message());
+                    return;
+                }
+            }
+        }
+        if statements.is_empty() {
+            self.push_toast("Nothing to commit.");
+            return;
+        }
+        self.commit_failed = false;
+        let tab_id = self.tabs[index].id;
+        for sql in statements {
+            let request = self.alloc_request();
+            self.note_table_sql(index, &sql);
+            self.commit_requests.insert(request, tab_id);
+            self.engine.execute(request, connection_id, sql, 1);
+        }
+        self.status = "Saving…".into();
+        self.request_tick();
+    }
+
+    fn discard_table_edits(&mut self) {
+        self.grid_edit = None;
+        self.field_editor = None;
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Nothing to discard.");
+            return;
+        };
+        if self.tabs[index].pending.is_empty() {
+            self.push_toast("Nothing to discard.");
+            return;
+        }
+        self.tabs[index].pending.clear();
+        self.push_toast("Discarded uncommitted edits.");
+    }
+
+    fn flush_grid_edit(&mut self) {
+        let Some(edit) = self.grid_edit.take() else {
+            return;
+        };
+        self.write_cell(
+            edit.tab_id,
+            edit.row,
+            edit.column,
+            table_sql::PendingValue::Text(edit.text),
+        );
+    }
+
+    fn note_pane_edit(
+        &mut self,
+        tab_id: u64,
+        rows: &[usize],
+        column: &str,
+        value: &table_sql::PendingValue,
+    ) {
+        let column_index = {
+            let Some(edit) = self.grid_edit.as_ref() else {
+                return;
+            };
+            if edit.tab_id != tab_id || !rows.contains(&edit.row) {
+                return;
+            }
+            edit.column
+        };
+        let same_column = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.result.as_ref())
+            .and_then(|set| set.columns.get(column_index))
+            .is_some_and(|info| info.name == column);
+        if !same_column {
+            return;
+        }
+        match value {
+            table_sql::PendingValue::Text(text) => {
+                if let Some(edit) = self.grid_edit.as_mut() {
+                    edit.text = text.clone();
+                }
+            }
+            table_sql::PendingValue::Null
+            | table_sql::PendingValue::Default
+            | table_sql::PendingValue::Now => {
+                self.grid_edit = None;
+            }
+        }
+    }
+
+    fn write_cell(
+        &mut self,
+        tab_id: u64,
+        row: usize,
+        column: usize,
+        value: table_sql::PendingValue,
+    ) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let name = self.tabs[index].result.as_ref().and_then(|set| {
+            set.columns
+                .get(column)
+                .map(|column| column.name.clone())
+        });
+        let Some(name) = name else {
+            return;
+        };
+        let selected = self
+            .selected_rows
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+        let targets = if selected.contains(&row) {
+            selected
+        } else {
+            vec![row]
+        };
+        self.write_rows(index, &targets, &name, value);
+    }
+
+    fn write_rows(
+        &mut self,
+        index: usize,
+        rows: &[usize],
+        column: &str,
+        value: table_sql::PendingValue,
+    ) {
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        let Some(result) = self.tabs[index].result.clone() else {
+            return;
+        };
+        let Some(col) = result.columns.iter().position(|item| item.name == column) else {
+            return;
+        };
+        for &row in rows {
+            let original = result
+                .rows
+                .get(row)
+                .and_then(|cells| cells.get(col))
+                .cloned()
+                .unwrap_or(CellValue::Null);
+            let same = match (&original, &value) {
+                (CellValue::Null, table_sql::PendingValue::Null) => true,
+                (CellValue::Text(text), table_sql::PendingValue::Text(next)) => text == next,
+                _ => false,
+            };
+            let pending = &mut self.tabs[index].pending;
+            if same {
+                if let Some(cells) = pending.get_mut(&row) {
+                    cells.remove(column);
+                    if cells.is_empty() {
+                        pending.remove(&row);
+                    }
+                }
+            } else {
+                pending
+                    .entry(row)
+                    .or_default()
+                    .insert(column.to_string(), value.clone());
+            }
+        }
+    }
+
     fn set_theme(&mut self, theme: ThemePreference) {
         self.store.set_theme(theme);
         theme::apply(&self.ctx, theme);
@@ -1358,7 +1715,7 @@ impl TableXApp {
     fn active_row(&self) -> Option<Vec<(String, tablex_core::CellValue)>> {
         let tab = self.tabs.get(self.active_tab)?;
         let result = tab.result.as_ref()?;
-        let row_index = *self.selected_rows.get(&tab.id)?;
+        let row_index = self.selected_rows.get(&tab.id)?.first().copied()?;
         let row = result.rows.get(row_index)?;
         Some(
             result
@@ -1433,6 +1790,19 @@ fn apply_table_meta(meta: &mut TableMeta, result: &Option<ResultSet>) {
             _ => {}
         }
     }
+}
+
+fn pk_names(result: &Option<ResultSet>) -> Vec<String> {
+    let Some(set) = result else {
+        return Vec::new();
+    };
+    set.rows
+        .iter()
+        .filter_map(|row| match row.first() {
+            Some(CellValue::Text(text)) if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn fill_sqlite_file_size(path: Option<&str>, meta: &mut TableMeta) {

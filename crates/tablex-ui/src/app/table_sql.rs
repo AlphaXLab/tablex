@@ -3,7 +3,7 @@
 //! Filters, hidden columns, sort, and the limit/offset popover all become part
 //! of this statement. The table tab logs the same text it executes.
 
-use tablex_core::{qualified_name, quote_ident, EngineKind};
+use tablex_core::{qualified_name, quote_ident, CellValue, EngineKind};
 
 use super::sql_literal;
 
@@ -278,6 +278,177 @@ fn where_clause(engine: EngineKind, filters: &[RowFilter]) -> Option<String> {
     }
 }
 
+/// A cell the user changed and has not committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PendingValue {
+    Null,
+    Text(String),
+    /// `SET col = DEFAULT`
+    Default,
+    /// Engine clock: `CURRENT_TIMESTAMP` on SQLite, `NOW()` on Postgres and MySQL.
+    Now,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum UpdateError {
+    NoPrimaryKey,
+    MissingKey(String),
+}
+
+impl UpdateError {
+    pub(super) fn message(&self) -> String {
+        match self {
+            Self::NoPrimaryKey => {
+                "This table has no primary key, so the row cannot be updated.".into()
+            }
+            Self::MissingKey(name) => format!(
+                "The primary key column {name} is not in this result, so the row cannot be updated."
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Consensus {
+    Same(PendingValue),
+    Multiple,
+}
+
+/// One value when every selected row agrees, otherwise `(multiple values)`.
+pub(super) fn consensus(values: &[PendingValue]) -> Option<Consensus> {
+    let first = values.first()?;
+    if values.iter().all(|value| value == first) {
+        Some(Consensus::Same(first.clone()))
+    } else {
+        Some(Consensus::Multiple)
+    }
+}
+
+pub(super) fn cell_pending(cell: &CellValue) -> PendingValue {
+    match cell {
+        CellValue::Null => PendingValue::Null,
+        CellValue::Text(text) => PendingValue::Text(text.clone()),
+    }
+}
+
+pub(super) fn pending_display(value: &PendingValue) -> String {
+    match value {
+        PendingValue::Null => String::new(),
+        PendingValue::Text(text) => text.clone(),
+        PendingValue::Default => "DEFAULT".into(),
+        PendingValue::Now => "NOW()".into(),
+    }
+}
+
+pub(super) fn is_temporal(type_name: &str) -> bool {
+    let kind = type_name.to_ascii_lowercase();
+    kind.contains("date") || kind.contains("time")
+}
+
+pub(super) fn primary_key_sql(engine: EngineKind, schema: &str, table: &str) -> Option<String> {
+    let table_lit = sql_literal(table);
+    match engine {
+        EngineKind::Sqlite => {
+            let source = if schema.is_empty() || schema.eq_ignore_ascii_case("main") {
+                format!("pragma_table_info({table_lit})")
+            } else {
+                format!("pragma_table_info({table_lit}, {})", sql_literal(schema))
+            };
+            Some(format!(
+                "SELECT c.name AS name FROM {source} AS c WHERE c.pk > 0 ORDER BY c.pk"
+            ))
+        }
+        EngineKind::Postgres => {
+            if schema.is_empty() {
+                return None;
+            }
+            let schema_lit = sql_literal(schema);
+            Some(format!(
+                "SELECT kcu.column_name AS name \
+                 FROM information_schema.table_constraints tc \
+                 JOIN information_schema.key_column_usage kcu \
+                   ON kcu.constraint_name = tc.constraint_name \
+                  AND kcu.table_schema = tc.table_schema \
+                  AND kcu.table_name = tc.table_name \
+                 WHERE tc.table_schema = {schema_lit} AND tc.table_name = {table_lit} \
+                   AND tc.constraint_type = 'PRIMARY KEY' \
+                 ORDER BY kcu.ordinal_position"
+            ))
+        }
+        EngineKind::Mysql => {
+            if schema.is_empty() {
+                return None;
+            }
+            let schema_lit = sql_literal(schema);
+            Some(format!(
+                "SELECT kcu.COLUMN_NAME AS name \
+                 FROM information_schema.TABLE_CONSTRAINTS tc \
+                 JOIN information_schema.KEY_COLUMN_USAGE kcu \
+                   ON kcu.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
+                  AND kcu.TABLE_SCHEMA = tc.TABLE_SCHEMA \
+                  AND kcu.TABLE_NAME = tc.TABLE_NAME \
+                 WHERE tc.TABLE_SCHEMA = {schema_lit} AND tc.TABLE_NAME = {table_lit} \
+                   AND tc.CONSTRAINT_TYPE = 'PRIMARY KEY' \
+                 ORDER BY kcu.ORDINAL_POSITION"
+            ))
+        }
+    }
+}
+
+/// `UPDATE` for one row. `WHERE` uses the original primary-key cells, so editing
+/// the key itself still finds the row. `SET` lists only changed columns.
+pub(super) fn update_sql(
+    engine: EngineKind,
+    schema: &str,
+    table: &str,
+    pk_columns: &[String],
+    columns: &[String],
+    original: &[CellValue],
+    changes: &[(String, PendingValue)],
+) -> Result<String, UpdateError> {
+    if pk_columns.is_empty() {
+        return Err(UpdateError::NoPrimaryKey);
+    }
+    if changes.is_empty() {
+        return Ok(String::new());
+    }
+    let target = qualified_name(engine, schema, table).map_err(|_| UpdateError::NoPrimaryKey)?;
+    let mut assignments = Vec::new();
+    for (name, value) in changes {
+        let quoted = quote_ident(engine, name).map_err(|_| UpdateError::MissingKey(name.clone()))?;
+        assignments.push(format!("{quoted} = {}", pending_literal(value, engine)));
+    }
+    let mut keys = Vec::new();
+    for name in pk_columns {
+        let quoted = quote_ident(engine, name).map_err(|_| UpdateError::MissingKey(name.clone()))?;
+        let Some(index) = columns.iter().position(|column| column == name) else {
+            return Err(UpdateError::MissingKey(name.clone()));
+        };
+        let cell = original.get(index).unwrap_or(&CellValue::Null);
+        keys.push(match cell {
+            CellValue::Null => format!("{quoted} IS NULL"),
+            CellValue::Text(text) => format!("{quoted} = {}", sql_literal(text)),
+        });
+    }
+    Ok(format!(
+        "UPDATE {target} SET {} WHERE {}",
+        assignments.join(", "),
+        keys.join(" AND ")
+    ))
+}
+
+fn pending_literal(value: &PendingValue, engine: EngineKind) -> String {
+    match value {
+        PendingValue::Null => "NULL".into(),
+        PendingValue::Text(text) => sql_literal(text),
+        PendingValue::Default => "DEFAULT".into(),
+        PendingValue::Now => match engine {
+            EngineKind::Sqlite => "CURRENT_TIMESTAMP".into(),
+            EngineKind::Postgres | EngineKind::Mysql => "NOW()".into(),
+        },
+    }
+}
+
 fn sql_value(raw: &str) -> String {
     let value = raw.trim();
     if is_plain_number(value) {
@@ -412,5 +583,229 @@ mod tests {
         let pg_idx = index_sql(EngineKind::Postgres, "public", "orders").unwrap();
         assert!(pg_idx.contains("pg_indexes"));
         assert!(index_sql(EngineKind::Postgres, "", "orders").is_none());
+    }
+
+    #[test]
+    fn primary_key_sql_follows_the_engine() {
+        let sqlite = primary_key_sql(EngineKind::Sqlite, "main", "customers").unwrap();
+        assert!(sqlite.contains("pragma_table_info('customers')"));
+        assert!(sqlite.contains("c.pk > 0"));
+        assert!(!sqlite.contains("pragma_table_info('customers',"));
+
+        let mysql = primary_key_sql(EngineKind::Mysql, "shop", "orders").unwrap();
+        assert!(mysql.contains("information_schema.TABLE_CONSTRAINTS"));
+        assert!(mysql.contains("'shop'"));
+        assert!(mysql.contains("PRIMARY KEY"));
+
+        let postgres = primary_key_sql(EngineKind::Postgres, "public", "orders").unwrap();
+        assert!(postgres.contains("information_schema.table_constraints"));
+        assert!(postgres.contains("'public'"));
+        assert!(postgres.contains("ordinal_position"));
+        assert!(primary_key_sql(EngineKind::Postgres, "", "orders").is_none());
+    }
+
+    #[test]
+    fn update_sets_changed_columns_and_keys_on_the_original_primary_key() {
+        let columns = ["id".to_string(), "name".to_string(), "city".to_string()];
+        let original = [
+            CellValue::Text("1".into()),
+            CellValue::Text("Ada".into()),
+            CellValue::Text("London".into()),
+        ];
+        let changes = [
+            ("city".to_string(), PendingValue::Text("Rangoon".into())),
+            ("name".to_string(), PendingValue::Null),
+        ];
+        let sqlite = update_sql(
+            EngineKind::Sqlite,
+            "main",
+            "customers",
+            &["id".into()],
+            &columns,
+            &original,
+            &changes,
+        )
+        .unwrap();
+        assert_eq!(
+            sqlite,
+            "UPDATE \"customers\" SET \"city\" = 'Rangoon', \"name\" = NULL WHERE \"id\" = '1'"
+        );
+
+        let mysql = update_sql(
+            EngineKind::Mysql,
+            "shop",
+            "orders",
+            &["id".into(), "line".into()],
+            &["id".into(), "line".into(), "qty".into()],
+            &[
+                CellValue::Text("4".into()),
+                CellValue::Text("2".into()),
+                CellValue::Text("9".into()),
+            ],
+            &[("qty".into(), PendingValue::Text("3".into()))],
+        )
+        .unwrap();
+        assert_eq!(
+            mysql,
+            "UPDATE `shop`.`orders` SET `qty` = '3' WHERE `id` = '4' AND `line` = '2'"
+        );
+
+        let postgres = update_sql(
+            EngineKind::Postgres,
+            "public",
+            "brands",
+            &["id".into()],
+            &["id".into(), "updated_at".into(), "title".into()],
+            &[
+                CellValue::Text("73".into()),
+                CellValue::Text("2025-09-08 07:29:22".into()),
+                CellValue::Text("old".into()),
+            ],
+            &[
+                ("updated_at".into(), PendingValue::Now),
+                ("title".into(), PendingValue::Default),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            postgres,
+            "UPDATE \"public\".\"brands\" SET \"updated_at\" = NOW(), \"title\" = DEFAULT WHERE \"id\" = '73'"
+        );
+
+        let clock = update_sql(
+            EngineKind::Sqlite,
+            "main",
+            "brands",
+            &["id".into()],
+            &["id".into(), "updated_at".into()],
+            &[
+                CellValue::Text("1".into()),
+                CellValue::Text("old".into()),
+            ],
+            &[("updated_at".into(), PendingValue::Now)],
+        )
+        .unwrap();
+        assert!(clock.contains("CURRENT_TIMESTAMP"));
+        assert!(!clock.contains("NOW()"));
+    }
+
+    #[test]
+    fn update_uses_the_original_key_when_the_key_itself_changes() {
+        let sql = update_sql(
+            EngineKind::Postgres,
+            "public",
+            "customers",
+            &["id".into()],
+            &["id".into(), "city".into()],
+            &[CellValue::Text("1".into()), CellValue::Text("London".into())],
+            &[("id".into(), PendingValue::Text("9".into()))],
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "UPDATE \"public\".\"customers\" SET \"id\" = '9' WHERE \"id\" = '1'"
+        );
+    }
+
+    #[test]
+    fn update_refuses_a_table_without_a_primary_key() {
+        let err = update_sql(
+            EngineKind::Sqlite,
+            "main",
+            "notes",
+            &[],
+            &["body".into()],
+            &[CellValue::Text("x".into())],
+            &[("body".into(), PendingValue::Text("y".into()))],
+        )
+        .unwrap_err();
+        assert_eq!(err, UpdateError::NoPrimaryKey);
+        assert!(err.message().contains("no primary key"));
+
+        let hidden = update_sql(
+            EngineKind::Mysql,
+            "shop",
+            "orders",
+            &["id".into()],
+            &["name".into()],
+            &[CellValue::Text("Ada".into())],
+            &[("name".into(), PendingValue::Text("Grace".into()))],
+        )
+        .unwrap_err();
+        assert_eq!(hidden, UpdateError::MissingKey("id".into()));
+    }
+
+    #[test]
+    fn differing_cells_are_multiple_values() {
+        let same = consensus(&[
+            cell_pending(&CellValue::Text("London".into())),
+            cell_pending(&CellValue::Text("London".into())),
+        ]);
+        assert_eq!(
+            same,
+            Some(Consensus::Same(PendingValue::Text("London".into())))
+        );
+        let mixed = consensus(&[
+            PendingValue::Text("London".into()),
+            PendingValue::Null,
+        ]);
+        assert_eq!(mixed, Some(Consensus::Multiple));
+        assert_eq!(consensus(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn sqlite_update_changes_only_the_keyed_row() {
+        use tablex_core::ConnectionConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shop.db");
+        let mut config = ConnectionConfig::sqlite("shop", path.display().to_string());
+        config.create_if_missing = true;
+        let session = tablex_drivers::connect(&config).await.unwrap();
+        session
+            .execute(
+                "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, city TEXT);
+                 INSERT INTO customers (id, name, city) VALUES (1, 'Ada', 'London'), (2, 'Grace', 'New York');
+                 CREATE TABLE notes (body TEXT);
+                 INSERT INTO notes (body) VALUES ('x');",
+                10,
+            )
+            .await
+            .unwrap();
+
+        let sql = update_sql(
+            EngineKind::Sqlite,
+            "main",
+            "customers",
+            &["id".into()],
+            &["id".into(), "name".into(), "city".into()],
+            &[
+                CellValue::Text("1".into()),
+                CellValue::Text("Ada".into()),
+                CellValue::Text("London".into()),
+            ],
+            &[("city".into(), PendingValue::Text("Rangoon".into()))],
+        )
+        .unwrap();
+        session.execute(&sql, 10).await.unwrap();
+
+        let got = session
+            .execute("SELECT city FROM customers ORDER BY id", 10)
+            .await
+            .unwrap();
+        let rows = got.result.unwrap().rows;
+        assert_eq!(rows[0][0], CellValue::Text("Rangoon".into()));
+        assert_eq!(rows[1][0], CellValue::Text("New York".into()));
+
+        let refused = update_sql(
+            EngineKind::Sqlite,
+            "main",
+            "notes",
+            &[],
+            &["body".into()],
+            &[CellValue::Text("x".into())],
+            &[("body".into(), PendingValue::Text("y".into()))],
+        );
+        assert!(matches!(refused, Err(UpdateError::NoPrimaryKey)));
     }
 }

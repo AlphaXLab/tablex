@@ -1,26 +1,47 @@
 //! Compact result grid: sticky header, resizable columns, zebra rows, and
 //! row selection for the inspector.
 
+use std::collections::{HashMap, HashSet};
+
 use eframe::egui::scroll_area::ScrollBarVisibility;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Rangef, Rect, ScrollArea,
-    Sense, Stroke, TextFormat, UiBuilder,
+    Sense, Stroke, StrokeKind, TextFormat, UiBuilder,
 };
 use tablex_core::{CellValue, ResultSet};
 
 use crate::theme::{self, Palette};
 
+pub struct GridEdit {
+    pub tab_id: u64,
+    pub row: usize,
+    pub column: usize,
+    pub text: String,
+    /// Grab the caret on the frame the edit opens.
+    pub focus: bool,
+}
+
 pub struct GridOutput {
-    pub selected: Option<usize>,
+    pub selected: Vec<usize>,
+    pub anchor: usize,
     pub header_clicked: Option<String>,
+    /// Double-click started an edit on this cell.
+    pub started_edit: Option<(usize, usize, String)>,
+    pub edit_commit: bool,
+    pub edit_cancel: bool,
 }
 
 pub fn data_grid(
     ui: &mut egui::Ui,
     tab_id: u64,
     result: &ResultSet,
-    selected: Option<usize>,
+    selected: &[usize],
+    anchor: usize,
     sort: Option<(&str, bool)>,
+    dirty: &HashSet<(usize, usize)>,
+    overlay: &HashMap<(usize, usize), CellValue>,
+    edit: Option<&mut GridEdit>,
+    editable: bool,
 ) -> GridOutput {
     let pal = theme::palette(ui.visuals().dark_mode);
     if result.columns.is_empty() && result.rows.is_empty() {
@@ -30,8 +51,12 @@ pub fn data_grid(
                 .size(12.5),
         );
         return GridOutput {
-            selected,
+            selected: selected.to_vec(),
+            anchor,
             header_clicked: None,
+            started_edit: None,
+            edit_commit: false,
+            edit_cancel: false,
         };
     }
 
@@ -42,8 +67,12 @@ pub fn data_grid(
     let body_rect = Rect::from_min_max(egui::pos2(area.min.x, header_rect.max.y), area.max);
     if header_rect.width() < 2.0 || body_rect.height() < 2.0 {
         return GridOutput {
-            selected,
+            selected: selected.to_vec(),
+            anchor,
             header_clicked: None,
+            started_edit: None,
+            edit_commit: false,
+            edit_cancel: false,
         };
     }
 
@@ -58,7 +87,11 @@ pub fn data_grid(
         widths = default_widths(ui, result);
     }
 
-    let mut selection = selected;
+    let mut selection = selected.to_vec();
+    let mut next_anchor = anchor;
+    let mut started_edit = None;
+    let mut edit_commit = false;
+    let mut edit_cancel = false;
     let mut body_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(body_rect)
@@ -73,7 +106,24 @@ pub fn data_grid(
         .min_scrolled_height(body_rect.height())
         .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
         .show_viewport(&mut body_ui, |ui, viewport| {
-            selection = body_rows(ui, tab_id, result, &widths, selected, pal);
+            let rows = body_rows(
+                ui,
+                tab_id,
+                result,
+                &widths,
+                selected,
+                anchor,
+                dirty,
+                overlay,
+                edit,
+                editable,
+                pal,
+            );
+            selection = rows.selected;
+            next_anchor = rows.anchor;
+            started_edit = rows.started_edit;
+            edit_commit = rows.edit_commit;
+            edit_cancel = rows.edit_cancel;
             extend_sheet(ui, &widths, viewport.height(), row_count, pal);
         });
 
@@ -91,7 +141,11 @@ pub fn data_grid(
     ui.data_mut(|data| data.insert_temp(width_id, widths));
     GridOutput {
         selected: selection,
+        anchor: next_anchor,
         header_clicked,
+        started_edit,
+        edit_commit,
+        edit_cancel,
     }
 }
 
@@ -243,16 +297,35 @@ fn default_widths(ui: &egui::Ui, result: &ResultSet) -> Vec<f32> {
         .collect()
 }
 
+struct RowPick {
+    selected: Vec<usize>,
+    anchor: usize,
+    started_edit: Option<(usize, usize, String)>,
+    edit_commit: bool,
+    edit_cancel: bool,
+}
+
 fn body_rows(
     ui: &mut egui::Ui,
     tab_id: u64,
     result: &ResultSet,
     widths: &[f32],
-    selected: Option<usize>,
+    selected: &[usize],
+    anchor: usize,
+    dirty: &HashSet<(usize, usize)>,
+    overlay: &HashMap<(usize, usize), CellValue>,
+    mut edit: Option<&mut GridEdit>,
+    editable: bool,
     pal: Palette,
-) -> Option<usize> {
+) -> RowPick {
     let total = widths.iter().sum::<f32>();
-    let mut selection = selected;
+    let mut pick = RowPick {
+        selected: selected.to_vec(),
+        anchor,
+        started_edit: None,
+        edit_commit: false,
+        edit_cancel: false,
+    };
     if result.rows.is_empty() {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total.max(160.0), 36.0), Sense::hover());
         ui.painter().text(
@@ -262,13 +335,15 @@ fn body_rows(
             theme::ui(12.5),
             pal.text_faint,
         );
-        return selection;
+        return pick;
     }
 
+    let mods = ui.input(|input| input.modifiers);
     for (row_index, row) in result.rows.iter().enumerate() {
         let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(total, theme::ROW_H), Sense::click());
-        let bg = if selected == Some(row_index) {
+            ui.allocate_exact_size(egui::vec2(total, theme::ROW_H), Sense::hover());
+        let on = selected.contains(&row_index);
+        let bg = if on {
             pal.selection
         } else if response.hovered() {
             pal.hover
@@ -288,16 +363,96 @@ fn body_rows(
         for (col_index, width) in widths.iter().copied().enumerate() {
             let cell_rect =
                 Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(width, theme::ROW_H));
-            let cell = row.get(col_index).unwrap_or(&CellValue::Null);
-            paint_cell(ui, cell_rect, cell, pal);
+            let key = (row_index, col_index);
+            let shown = overlay.get(&key).or_else(|| row.get(col_index));
+            let cell = shown.unwrap_or(&CellValue::Null);
+            let editing = edit
+                .as_ref()
+                .is_some_and(|edit| edit.row == row_index && edit.column == col_index);
+            if dirty.contains(&key) || editing {
+                ui.painter().rect_stroke(
+                    cell_rect.shrink(1.0),
+                    CornerRadius::same(3),
+                    Stroke::new(1.0, pal.accent),
+                    StrokeKind::Inside,
+                );
+            }
+            if editing {
+                if let Some(edit) = edit.as_mut() {
+                    let mut child = ui.new_child(
+                        UiBuilder::new().max_rect(cell_rect.shrink2(egui::vec2(4.0, 3.0))),
+                    );
+                    let field = child.add(
+                        egui::TextEdit::singleline(&mut edit.text)
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_width(cell_rect.width() - 8.0)
+                            .id(child.make_persistent_id((
+                                "grid-edit",
+                                tab_id,
+                                row_index,
+                                col_index,
+                            ))),
+                    );
+                    if edit.focus {
+                        field.request_focus();
+                        edit.focus = false;
+                    }
+                    if child.input(|input| input.key_pressed(egui::Key::Escape)) {
+                        pick.edit_cancel = true;
+                    } else if field.lost_focus() {
+                        pick.edit_commit = true;
+                    }
+                }
+            } else {
+                paint_cell(ui, cell_rect, cell, pal);
+                let hit = ui.interact(
+                    cell_rect,
+                    ui.scope_id().with(("cell", tab_id, row_index, col_index)),
+                    Sense::click(),
+                );
+                if hit.double_clicked() && editable {
+                    let text = match cell {
+                        CellValue::Null => String::new(),
+                        CellValue::Text(text) => text.clone(),
+                    };
+                    pick.started_edit = Some((row_index, col_index, text));
+                } else if hit.clicked() {
+                    let (rows, next_anchor) = click_selection(selected, anchor, row_index, mods);
+                    pick.selected = rows;
+                    pick.anchor = next_anchor;
+                }
+            }
             x += width;
         }
-        if response.clicked() {
-            selection = Some(row_index);
-        }
-        let _ = tab_id;
     }
-    selection
+    pick
+}
+
+fn click_selection(
+    selected: &[usize],
+    anchor: usize,
+    row: usize,
+    mods: egui::Modifiers,
+) -> (Vec<usize>, usize) {
+    if mods.shift {
+        let (lo, hi) = if anchor <= row {
+            (anchor, row)
+        } else {
+            (row, anchor)
+        };
+        ((lo..=hi).collect(), anchor)
+    } else if mods.command {
+        let mut rows = selected.to_vec();
+        if let Some(index) = rows.iter().position(|item| *item == row) {
+            rows.remove(index);
+        } else {
+            rows.push(row);
+            rows.sort_unstable();
+        }
+        (rows, row)
+    } else {
+        (vec![row], row)
+    }
 }
 
 fn paint_cell(ui: &egui::Ui, rect: Rect, cell: &CellValue, pal: Palette) {

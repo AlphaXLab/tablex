@@ -14,7 +14,7 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
-use super::table_sql::{FilterOp, RowFilter};
+use super::table_sql::{self, FilterOp, RowFilter};
 use super::{file_name, LiveState, SidebarTab, TabKind, TableMode, TableXApp};
 
 impl TableXApp {
@@ -68,6 +68,7 @@ impl TableXApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(pal.canvas).inner_margin(Margin::same(0)))
             .show(ui, |ui| self.main_area(ui));
+        self.show_field_editor(ui.ctx());
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -976,27 +977,6 @@ impl TableXApp {
         self.highlight_sql = highlight_sql;
     }
 
-    fn selected_fields(&self) -> Option<Vec<(String, String, CellValue)>> {
-        let tab = self.tabs.get(self.active_tab)?;
-        let result = tab.result.as_ref()?;
-        let row_index = *self.selected_rows.get(&tab.id)?;
-        let row = result.rows.get(row_index)?;
-        Some(
-            result
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(index, column)| {
-                    (
-                        column.name.clone(),
-                        column.type_name.clone(),
-                        row.get(index).cloned().unwrap_or(CellValue::Null),
-                    )
-                })
-                .collect(),
-        )
-    }
-
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
         let mut hide_null = self.hide_null_fields;
@@ -1034,8 +1014,16 @@ impl TableXApp {
                 None
             }
         });
-        let fields = self.selected_fields();
-        let Some(fields) = fields else {
+        let editable = self.tabs.get(self.active_tab).is_some_and(|tab| {
+            tab.kind == TabKind::Table && tab.mode == TableMode::Data
+        }) && !self.read_only;
+        let rows = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| self.selected_rows.get(&tab.id).cloned())
+            .unwrap_or_default();
+        let fields = self.field_rows(&rows);
+        let Some(mut fields) = fields else {
             if let Some((meta, row_total)) = table_meta {
                 paint_table_meta(ui, &meta, row_total, pal);
             } else {
@@ -1053,46 +1041,112 @@ impl TableXApp {
                 .vline(edge.left(), edge.y_range(), Stroke::new(1.0, pal.separator));
             return;
         };
+        let tab_id = self.tabs.get(self.active_tab).map(|tab| tab.id).unwrap_or(0);
+        let mut actions = Vec::new();
         egui::ScrollArea::vertical()
-            .id_salt("inspector-fields")
+            .id_salt(("inspector-fields", tab_id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut shown = 0;
-                for (name, type_name, value) in &fields {
-                    if hide_null && matches!(value, CellValue::Null) {
+                for field in &mut fields {
+                    if hide_null && field.hidden_null {
                         continue;
                     }
-                    if !filter.is_empty() && !name.to_ascii_lowercase().contains(&filter) {
+                    if !filter.is_empty() && !field.name.to_ascii_lowercase().contains(&filter) {
                         continue;
                     }
                     shown += 1;
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(name).color(pal.text).size(12.5));
+                        ui.label(egui::RichText::new(&field.name).color(pal.text).size(12.0));
                         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            let ty = if type_name.is_empty() {
+                            let ty = if field.type_name.is_empty() {
                                 "—"
                             } else {
-                                type_name.as_str()
+                                field.type_name.as_str()
                             };
-                            ui.label(egui::RichText::new(ty).color(pal.text_faint).size(11.5));
+                            ui.label(egui::RichText::new(ty).color(pal.text_faint).size(11.0));
                         });
                     });
-                    match value {
-                        CellValue::Null => {
-                            ui.label(
-                                egui::RichText::new("NULL")
-                                    .font(theme::mono(13.0))
-                                    .italics()
-                                    .color(pal.text_faint),
+                    let before = field.draft.clone();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let chevron_w = 22.0;
+                        let width = (ui.available_width() - chevron_w - 4.0).max(40.0);
+                        let edit = if field.multiline {
+                            egui::TextEdit::multiline(&mut field.draft)
+                                .desired_rows(3)
+                                .desired_width(width)
+                        } else {
+                            egui::TextEdit::singleline(&mut field.draft).desired_width(width)
+                        };
+                        let response = ui.add(
+                            edit.font(theme::mono(13.0))
+                                .hint_text(
+                                    egui::RichText::new(&field.hint)
+                                        .color(pal.text_faint)
+                                        .italics()
+                                        .size(13.0),
+                                )
+                                .interactive(editable)
+                                .id(ui.make_persistent_id(("row-field", tab_id, &field.name))),
+                        );
+                        if field.dirty {
+                            ui.painter().rect_stroke(
+                                response.rect.expand(1.0),
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, pal.accent),
+                                StrokeKind::Inside,
                             );
                         }
-                        CellValue::Text(text) => {
-                            ui.label(
-                                egui::RichText::new(text)
-                                    .font(theme::mono(13.0))
-                                    .color(pal.text),
-                            );
-                        }
+                        let menu = widgets::icon_button(ui, Icon::ChevronDown, "Value actions", false, 22.0);
+                        egui::Popup::menu(&menu)
+                            .align(egui::RectAlign::BOTTOM_END)
+                            .gap(4.0)
+                            .width(180.0)
+                            .show(|ui| {
+                                ui.set_min_width(168.0);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                if menu_row(ui, "Set NULL", editable) {
+                                    actions.push(FieldAction::Set(
+                                        field.name.clone(),
+                                        table_sql::PendingValue::Null,
+                                    ));
+                                }
+                                if menu_row(ui, "Set Empty", editable) {
+                                    actions.push(FieldAction::Set(
+                                        field.name.clone(),
+                                        table_sql::PendingValue::Text(String::new()),
+                                    ));
+                                }
+                                if menu_row(ui, "Set Default", editable) {
+                                    actions.push(FieldAction::Set(
+                                        field.name.clone(),
+                                        table_sql::PendingValue::Default,
+                                    ));
+                                }
+                                if field.temporal && menu_row(ui, "Now()", editable) {
+                                    actions.push(FieldAction::Set(
+                                        field.name.clone(),
+                                        table_sql::PendingValue::Now,
+                                    ));
+                                }
+                                overflow_separator(ui);
+                                if menu_row(ui, "Copy", true) {
+                                    actions.push(FieldAction::Copy(field.copy.clone()));
+                                }
+                                if menu_row(ui, "Open in Editor", true) {
+                                    actions.push(FieldAction::Open(
+                                        field.name.clone(),
+                                        field.draft.clone(),
+                                    ));
+                                }
+                            });
+                    });
+                    if field.draft != before {
+                        actions.push(FieldAction::Set(
+                            field.name.clone(),
+                            table_sql::PendingValue::Text(field.draft.clone()),
+                        ));
                     }
                     ui.add_space(8.0);
                 }
@@ -1103,6 +1157,168 @@ impl TableXApp {
         let edge = ui.max_rect();
         ui.painter()
             .vline(edge.left(), edge.y_range(), Stroke::new(1.0, pal.separator));
+        let index = self.active_tab;
+        let rows = rows.clone();
+        for action in actions {
+            match action {
+                FieldAction::Set(column, value) => {
+                    if !self.read_only {
+                        self.note_pane_edit(tab_id, &rows, &column, &value);
+                    }
+                    self.write_rows(index, &rows, &column, value);
+                }
+                FieldAction::Copy(text) => {
+                    ui.ctx().copy_text(text);
+                    self.push_toast("Copied.");
+                }
+                FieldAction::Open(column, text) => {
+                    self.field_editor = Some(super::FieldEditor {
+                        tab_id,
+                        column,
+                        text,
+                    });
+                }
+            }
+        }
+    }
+
+    fn field_rows(&self, rows: &[usize]) -> Option<Vec<FieldRow>> {
+        if rows.is_empty() {
+            return None;
+        }
+        let tab = self.tabs.get(self.active_tab)?;
+        let result = tab.result.as_ref()?;
+        let mut fields = Vec::new();
+        for (col, column) in result.columns.iter().enumerate() {
+            let mut values = Vec::new();
+            let mut any_null = true;
+            for row in rows {
+                let cell = result
+                    .rows
+                    .get(*row)
+                    .and_then(|cells| cells.get(col))
+                    .cloned()
+                    .unwrap_or(CellValue::Null);
+                let pending = tab
+                    .pending
+                    .get(row)
+                    .and_then(|cells| cells.get(&column.name))
+                    .cloned();
+                let value = pending.unwrap_or_else(|| table_sql::cell_pending(&cell));
+                any_null &= matches!(value, table_sql::PendingValue::Null);
+                values.push(value);
+            }
+            let agreed = table_sql::consensus(&values);
+            let live = self.grid_edit.as_ref().filter(|edit| {
+                edit.tab_id == tab.id && edit.column == col && rows.contains(&edit.row)
+            });
+            let (draft, hint, copy, mut dirty) = match agreed {
+                Some(table_sql::Consensus::Same(value)) => {
+                    let dirty = rows.iter().any(|row| {
+                        tab.pending
+                            .get(row)
+                            .is_some_and(|cells| cells.contains_key(&column.name))
+                    });
+                    let copy = match &value {
+                        table_sql::PendingValue::Null => "NULL".into(),
+                        other => table_sql::pending_display(other),
+                    };
+                    let hint = match &value {
+                        table_sql::PendingValue::Null => "NULL".to_string(),
+                        _ => String::new(),
+                    };
+                    (table_sql::pending_display(&value), hint, copy, dirty)
+                }
+                Some(table_sql::Consensus::Multiple) | None => (
+                    String::new(),
+                    "(multiple values)".into(),
+                    "(multiple values)".into(),
+                    rows.iter().any(|row| {
+                        tab.pending
+                            .get(row)
+                            .is_some_and(|cells| cells.contains_key(&column.name))
+                    }),
+                ),
+            };
+            let draft = if let Some(edit) = live {
+                dirty = true;
+                edit.text.clone()
+            } else {
+                draft
+            };
+            let multiline = draft.chars().count() > 48
+                || draft.contains('\n')
+                || draft.contains("://");
+            fields.push(FieldRow {
+                name: column.name.clone(),
+                type_name: column.type_name.clone(),
+                draft,
+                hint,
+                copy,
+                dirty,
+                multiline,
+                temporal: table_sql::is_temporal(&column.type_name),
+                hidden_null: any_null,
+            });
+        }
+        Some(fields)
+    }
+
+    fn show_field_editor(&mut self, ctx: &egui::Context) {
+        let Some(editor) = self.field_editor.clone() else {
+            return;
+        };
+        let mut text = editor.text.clone();
+        let mut apply = false;
+        let mut close = false;
+        let editable = !self.read_only;
+        egui::Window::new(format!("Edit {}", editor.column))
+            .id(egui::Id::unique("field-editor"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .desired_rows(12)
+                        .desired_width(420.0)
+                        .font(theme::mono(13.0))
+                        .interactive(editable),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                    if ui
+                        .add_enabled(editable, egui::Button::new("Apply"))
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                });
+            });
+        if let Some(slot) = &mut self.field_editor {
+            slot.text = text.clone();
+        }
+        if apply {
+            let rows = self
+                .selected_rows
+                .get(&editor.tab_id)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(index) = self.tabs.iter().position(|tab| tab.id == editor.tab_id) {
+                self.write_rows(
+                    index,
+                    &rows,
+                    &editor.column,
+                    table_sql::PendingValue::Text(text),
+                );
+            }
+            self.field_editor = None;
+        } else if close {
+            self.field_editor = None;
+        }
     }
 
     fn main_area(&mut self, ui: &mut egui::Ui) {
@@ -1292,7 +1508,12 @@ impl TableXApp {
             .is_some_and(|set| !set.columns.is_empty());
         let error = self.tabs[index].error.clone();
         let loading = self.tabs[index].loading;
-        let selected = self.selected_rows.get(&tab_id).copied();
+        let selected = self
+            .selected_rows
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+        let anchor = self.selection_anchor.get(&tab_id).copied().unwrap_or(0);
 
         let show_results = self.show_results && has_rows;
         let show_log = self.show_log;
@@ -1317,7 +1538,8 @@ impl TableXApp {
                 egui::pos2(grid_rect.min.x, grid_rect.min.y + banner_h),
                 grid_rect.max,
             );
-            let mut new_sel = selected;
+            let mut new_sel = selected.clone();
+            let mut new_anchor = anchor;
             if let Some(result) = self.tabs[index].result.as_ref() {
                 let mut child = ui.new_child(
                     UiBuilder::new()
@@ -1325,11 +1547,28 @@ impl TableXApp {
                         .layout(Layout::top_down(egui::Align::Min)),
                 );
                 child.shrink_clip_rect(grid_body);
-                new_sel = grid::data_grid(&mut child, tab_id, result, selected, None).selected;
+                let output = grid::data_grid(
+                    &mut child,
+                    tab_id,
+                    result,
+                    &selected,
+                    anchor,
+                    None,
+                    &std::collections::HashSet::new(),
+                    &std::collections::HashMap::new(),
+                    None,
+                    false,
+                );
+                new_sel = output.selected;
+                new_anchor = output.anchor;
             }
             if new_sel != selected {
-                if let Some(row) = new_sel {
-                    self.selected_rows.insert(tab_id, row);
+                if new_sel.is_empty() {
+                    self.selected_rows.remove(&tab_id);
+                    self.selection_anchor.remove(&tab_id);
+                } else {
+                    self.selected_rows.insert(tab_id, new_sel);
+                    self.selection_anchor.insert(tab_id, new_anchor);
                 }
             }
             if show_log {
@@ -1530,7 +1769,14 @@ impl TableXApp {
             .unwrap_or(0);
         let error = self.tabs[index].error.clone();
         let loading = self.tabs[index].loading;
-        let selected = self.selected_rows.get(&tab_id).copied();
+        let selected = self
+            .selected_rows
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+        let anchor = self.selection_anchor.get(&tab_id).copied().unwrap_or(0);
+        let pending = self.tabs[index].pending.clone();
+        let dirty_count = pending.values().map(|cells| cells.len()).sum::<usize>();
         let mode = self.tabs[index].mode;
         let mut filters_open = self.tabs[index].filters_open;
         let mut columns_open = self.tabs[index].columns_open;
@@ -1607,8 +1853,17 @@ impl TableXApp {
         } else {
             None
         };
-        let mut new_sel = selected;
+        let mut new_sel = selected.clone();
+        let mut new_anchor = anchor;
         let mut header_clicked = None;
+        let mut started_edit = None;
+        let mut edit_commit = false;
+        let mut edit_cancel = false;
+        let (dirty, overlay) = cell_overlay(result.as_ref(), &pending);
+        let mut grid_edit = self.grid_edit.take();
+        let edit_for_tab = grid_edit
+            .as_mut()
+            .filter(|edit| edit.tab_id == tab_id && mode == TableMode::Data);
         if let Some(result) = result.as_ref() {
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -1616,9 +1871,24 @@ impl TableXApp {
                     .layout(Layout::top_down(egui::Align::Min)),
             );
             child.shrink_clip_rect(grid_rect);
-            let output = grid::data_grid(&mut child, tab_id, result, selected, sort);
+            let output = grid::data_grid(
+                &mut child,
+                tab_id,
+                result,
+                &selected,
+                anchor,
+                sort,
+                &dirty,
+                &overlay,
+                edit_for_tab,
+                mode == TableMode::Data && !self.read_only,
+            );
             new_sel = output.selected;
+            new_anchor = output.anchor;
             header_clicked = output.header_clicked;
+            started_edit = output.started_edit;
+            edit_commit = output.edit_commit;
+            edit_cancel = output.edit_cancel;
         } else if loading {
             let mut child = ui.new_child(UiBuilder::new().max_rect(grid_rect));
             child.horizontal(|ui| {
@@ -1758,6 +2028,9 @@ impl TableXApp {
         let mut columns_clicked = false;
         let mut mode_pick = None;
         let mut add_clicked = false;
+        let mut commit_clicked = false;
+        let mut discard_clicked = false;
+        let count = footer_status(new_sel.len(), offset, row_count, row_total);
         {
             ui.painter()
                 .rect_filled(footer, CornerRadius::ZERO, pal.chrome);
@@ -1782,6 +2055,14 @@ impl TableXApp {
                 };
                 if plus_button(ui, add_label).clicked() {
                     add_clicked = true;
+                }
+                if dirty_count > 0 && mode == TableMode::Data {
+                    if footer_button(ui, "Commit", true).clicked() {
+                        commit_clicked = true;
+                    }
+                    if footer_button(ui, "Discard", false).clicked() {
+                        discard_clicked = true;
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -1855,18 +2136,23 @@ impl TableXApp {
                     if footer_button(ui, "Filters", filters_open).clicked() {
                         filters_clicked = true;
                     }
+                    // Whatever is left sits between the row actions and Filters.
+                    // Centering here keeps the count off Commit and Discard.
+                    let gap = ui.available_size();
+                    if gap.x > 8.0 {
+                        let (rect, _) = ui.allocate_exact_size(gap, Sense::hover());
+                        let mut label = ui.painter().clone();
+                        label.shrink_clip_rect(rect);
+                        label.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            &count,
+                            theme::ui(12.5),
+                            pal.text_muted,
+                        );
+                    }
                 });
             });
-            let count = footer_status(selected, offset, row_count, row_total);
-            let mut label = ui.painter().clone();
-            label.shrink_clip_rect(footer.shrink2(egui::vec2(280.0, 0.0)));
-            label.text(
-                footer.center(),
-                Align2::CENTER_CENTER,
-                count,
-                theme::ui(12.5),
-                pal.text_muted,
-            );
         }
 
         if log_h > 0.0 {
@@ -1946,10 +2232,42 @@ impl TableXApp {
                 reload = true;
             }
         }
-        if new_sel != selected {
-            if let Some(row) = new_sel {
-                self.selected_rows.insert(tab_id, row);
+        if edit_cancel {
+            grid_edit = None;
+        } else if edit_commit {
+            if let Some(edit) = grid_edit.take() {
+                self.write_cell(
+                    edit.tab_id,
+                    edit.row,
+                    edit.column,
+                    table_sql::PendingValue::Text(edit.text),
+                );
             }
+        }
+        if let Some((row, column, text)) = started_edit {
+            grid_edit = Some(grid::GridEdit {
+                tab_id,
+                row,
+                column,
+                text,
+                focus: true,
+            });
+        }
+        self.grid_edit = grid_edit;
+        if new_sel != selected {
+            if new_sel.is_empty() {
+                self.selected_rows.remove(&tab_id);
+                self.selection_anchor.remove(&tab_id);
+            } else {
+                self.selected_rows.insert(tab_id, new_sel);
+                self.selection_anchor.insert(tab_id, new_anchor);
+            }
+        }
+        if commit_clicked {
+            self.commit_table_edits();
+        }
+        if discard_clicked {
+            self.discard_table_edits();
         }
         if mode == TableMode::Data {
             if let Some(column) = header_clicked {
@@ -2119,6 +2437,24 @@ fn group_header(ui: &mut egui::Ui, title: &str, open: bool) -> bool {
     } else {
         open
     }
+}
+
+enum FieldAction {
+    Set(String, table_sql::PendingValue),
+    Copy(String),
+    Open(String, String),
+}
+
+struct FieldRow {
+    name: String,
+    type_name: String,
+    draft: String,
+    hint: String,
+    copy: String,
+    dirty: bool,
+    multiline: bool,
+    temporal: bool,
+    hidden_null: bool,
 }
 
 enum OverflowAction {
@@ -2559,14 +2895,14 @@ fn pill_text(
 }
 
 fn footer_status(
-    selected: Option<usize>,
+    selected_count: usize,
     offset: u64,
     row_count: usize,
     row_total: Option<u64>,
 ) -> String {
     let total = row_total.unwrap_or(offset + row_count as u64);
-    if selected.is_some() {
-        format!("1 of {total} rows selected")
+    if selected_count > 0 {
+        format!("{selected_count} of {total} rows selected")
     } else if row_count == 0 {
         format!("0 of {total} rows")
     } else {
@@ -2574,6 +2910,36 @@ fn footer_status(
         let end = offset + row_count as u64;
         format!("{start}-{end} of {total} rows")
     }
+}
+
+fn cell_overlay(
+    result: Option<&tablex_core::ResultSet>,
+    pending: &std::collections::HashMap<usize, std::collections::HashMap<String, table_sql::PendingValue>>,
+) -> (
+    std::collections::HashSet<(usize, usize)>,
+    std::collections::HashMap<(usize, usize), CellValue>,
+) {
+    let mut dirty = std::collections::HashSet::new();
+    let mut overlay = std::collections::HashMap::new();
+    let Some(result) = result else {
+        return (dirty, overlay);
+    };
+    for (row, cells) in pending {
+        for (name, value) in cells {
+            let Some(column) = result.columns.iter().position(|column| &column.name == name) else {
+                continue;
+            };
+            dirty.insert((*row, column));
+            let shown = match value {
+                table_sql::PendingValue::Null => CellValue::Null,
+                table_sql::PendingValue::Text(text) => CellValue::Text(text.clone()),
+                table_sql::PendingValue::Default => CellValue::Text("DEFAULT".into()),
+                table_sql::PendingValue::Now => CellValue::Text("NOW()".into()),
+            };
+            overlay.insert((*row, column), shown);
+        }
+    }
+    (dirty, overlay)
 }
 
 fn segmented(ui: &mut egui::Ui, current: SidebarTab) -> Option<SidebarTab> {
@@ -2689,12 +3055,10 @@ mod tests {
 
     #[test]
     fn footer_count_follows_selection() {
-        assert_eq!(
-            footer_status(Some(0), 0, 62, Some(62)),
-            "1 of 62 rows selected"
-        );
-        assert_eq!(footer_status(None, 0, 300, Some(553)), "1-300 of 553 rows");
-        assert_eq!(footer_status(None, 0, 0, Some(10)), "0 of 10 rows");
+        assert_eq!(footer_status(1, 0, 62, Some(62)), "1 of 62 rows selected");
+        assert_eq!(footer_status(3, 0, 62, Some(62)), "3 of 62 rows selected");
+        assert_eq!(footer_status(0, 0, 300, Some(553)), "1-300 of 553 rows");
+        assert_eq!(footer_status(0, 0, 0, Some(10)), "0 of 10 rows");
     }
 
     #[test]
