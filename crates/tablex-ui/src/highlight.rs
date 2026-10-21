@@ -42,7 +42,13 @@ pub(crate) fn job(text: &str, dark: bool) -> LayoutJob {
     while let Some((start, ch)) = chars.next() {
         if ch == '-' && chars.peek().map(|(_, next)| *next) == Some('-') {
             chars.next();
-            let end = take_until(&mut chars, text.len(), |c| c == '\n');
+            let mut end = text.len();
+            for (index, next) in chars.by_ref() {
+                end = index + next.len_utf8();
+                if next == '\n' {
+                    break;
+                }
+            }
             push(&mut job, &text[start..end], &comment);
             continue;
         }
@@ -96,21 +102,6 @@ fn format_for(color: Color32) -> TextFormat {
 
 fn push(job: &mut LayoutJob, text: &str, format: &TextFormat) {
     job.append(text, 0.0, format.clone());
-}
-
-fn take_until(
-    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
-    len: usize,
-    stop: impl Fn(char) -> bool,
-) -> usize {
-    let mut end = len;
-    for (index, ch) in chars.by_ref() {
-        if stop(ch) {
-            return index;
-        }
-        end = index + ch.len_utf8();
-    }
-    end
 }
 
 fn take_while(

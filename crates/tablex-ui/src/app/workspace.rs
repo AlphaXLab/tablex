@@ -3,7 +3,10 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, ScrollArea,
     Sense, Stroke, StrokeKind, UiBuilder,
 };
-use tablex_core::{CellValue, ConnectionConfig, EngineKind, Environment, RelationKind, SslMode};
+use tablex_core::{
+    qualified_name, CellValue, ConnectionConfig, EngineKind, Environment, RelationKind,
+};
+use uuid::Uuid;
 
 use crate::grid;
 use crate::highlight;
@@ -11,8 +14,12 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
-use super::table_sql::{FilterOp, RowFilter};
-use super::{file_name, LiveState, SidebarTab, TabKind, TableMode, TableXApp};
+use super::scripts::{self, DdlSource};
+use super::table_sql::{self, FilterOp, RowFilter};
+use super::{
+    file_name, CatalogUse, DestructiveAction, LiveState, ScriptBatch, SideKind,
+    SidebarItem, SidebarTab, TabKind, TableMode, TableXApp,
+};
 
 impl TableXApp {
     pub(super) fn show_workspace(&mut self, ui: &mut egui::Ui) {
@@ -65,6 +72,8 @@ impl TableXApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(pal.canvas).inner_margin(Margin::same(0)))
             .show(ui, |ui| self.main_area(ui));
+        self.show_field_editor(ui.ctx());
+        self.show_item_dialogs(ui.ctx());
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -77,6 +86,9 @@ impl TableXApp {
         let mut toggle_theme = false;
         let mut toggle_read_only = false;
         let mut quick_look = false;
+        let mut open_anything = false;
+        let mut metrics = false;
+        let mut overflow = OverflowAction::None;
         let mut sidebar = self.show_sidebar;
         let mut inspector = self.show_inspector;
         let read_only = self.read_only;
@@ -92,122 +104,136 @@ impl TableXApp {
             .unwrap_or_default();
         let mut schema_pick: Option<Option<String>> = None;
 
-        let row = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if widgets::icon_button(ui, Icon::Plug, "Open a connection", false, 30.0).clicked()
-                {
-                    open_connections = true;
+        let pill = self.focused_config().map(|config| {
+            let live = self.live.get(&config.id);
+            let object = self.tabs.get(self.active_tab).map(|tab| {
+                if tab.kind == TabKind::Table && !tab.table.is_empty() {
+                    tab.table.clone()
+                } else {
+                    tab.title.clone()
                 }
-                if widgets::icon_button(ui, Icon::CircleX, "Disconnect", false, 30.0).clicked() {
-                    disconnect = true;
-                }
-                if widgets::icon_button(ui, Icon::Eye, "Quick Look", false, 30.0).clicked() {
-                    quick_look = true;
-                }
-                if widgets::icon_button(ui, Icon::ListArrow, "Import data", false, 30.0).clicked() {
-                    open_import = true;
-                }
-                let lock_icon = if read_only { Icon::Lock } else { Icon::Unlock };
-                if widgets::icon_button(ui, lock_icon, "Read-only", read_only, 30.0).clicked() {
-                    toggle_read_only = true;
-                }
-                let db_button = widgets::icon_button(
-                    ui,
-                    Icon::Database,
-                    "Schemas",
-                    self.schema_focus.is_some(),
-                    30.0,
-                );
-                egui::Popup::menu(&db_button).show(|ui| {
-                    ui.set_min_width(180.0);
-                    if ui
-                        .selectable_label(self.schema_focus.is_none(), "All schemas")
-                        .clicked()
-                    {
-                        schema_pick = Some(None);
-                    }
-                    if schemas.is_empty() {
-                        ui.label(widgets::faint("Connect to list schemas.", pal));
-                    }
-                    for name in &schemas {
-                        let on = self.schema_focus.as_deref() == Some(name.as_str());
-                        if ui.selectable_label(on, name).clicked() {
-                            schema_pick = Some(Some(name.clone()));
-                        }
-                    }
-                });
-                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if widgets::icon_button(
-                        ui,
-                        Icon::SidebarRight,
-                        "Toggle inspector",
-                        inspector,
-                        30.0,
-                    )
+            });
+            let text = pill_text(
+                &config,
+                live.and_then(|live| live.server_version.clone()),
+                live.and_then(|live| live.tls_version.clone()),
+                object.as_deref(),
+            );
+            (text, config.environment == Environment::Production)
+        });
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            // Traffic lights sit in this row on macOS (full-size content view).
+            #[cfg(target_os = "macos")]
+            ui.add_space(72.0);
+            if widgets::icon_button(ui, Icon::Plug, "Open a connection", false, 30.0).clicked() {
+                open_connections = true;
+            }
+            if widgets::icon_button(ui, Icon::CircleX, "Disconnect", false, 30.0).clicked() {
+                disconnect = true;
+            }
+            if widgets::icon_button(ui, Icon::Eye, "Quick Look", false, 30.0).clicked() {
+                quick_look = true;
+            }
+            if widgets::icon_button(ui, Icon::ListArrow, "Import data", false, 30.0).clicked() {
+                open_import = true;
+            }
+            let lock_icon = if read_only { Icon::Lock } else { Icon::Unlock };
+            if widgets::icon_button(ui, lock_icon, "Read-only", read_only, 30.0).clicked() {
+                toggle_read_only = true;
+            }
+            let db_button = widgets::icon_button(
+                ui,
+                Icon::Database,
+                "Schemas",
+                self.schema_focus.is_some(),
+                30.0,
+            );
+            egui::Popup::menu(&db_button).show(|ui| {
+                ui.set_min_width(180.0);
+                if ui
+                    .selectable_label(self.schema_focus.is_none(), "All schemas")
                     .clicked()
-                    {
-                        inspector = !inspector;
+                {
+                    schema_pick = Some(None);
+                }
+                if schemas.is_empty() {
+                    ui.label(widgets::faint("Connect to list schemas.", pal));
+                }
+                for name in &schemas {
+                    let on = self.schema_focus.as_deref() == Some(name.as_str());
+                    if ui.selectable_label(on, name).clicked() {
+                        schema_pick = Some(Some(name.clone()));
                     }
-                    if widgets::icon_button(ui, Icon::SidebarLeft, "Toggle sidebar", sidebar, 30.0)
-                        .clicked()
-                    {
-                        sidebar = !sidebar;
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("SQL").color(pal.text_faint).size(12.0));
+            // Pill fills everything between SQL and the right-hand icon cluster.
+            let right_w = 7.0 * 30.0 + 6.0 * 4.0;
+            let pill_w = (ui.available_width() - right_w).max(120.0);
+            let (pill_rect, _) = ui.allocate_exact_size(egui::vec2(pill_w, 26.0), Sense::hover());
+            if let Some((text, production)) = &pill {
+                paint_status_pill(ui.painter(), pill_rect, text, *production, pal);
+            }
+            if widgets::icon_button(ui, Icon::BarChart, "Metrics", false, 30.0).clicked() {
+                metrics = true;
+            }
+            if widgets::icon_button(ui, Icon::Refresh, "Refresh schemas", false, 30.0).clicked() {
+                refresh = true;
+            }
+            if widgets::icon_button(ui, Icon::Search, "Open Anything", false, 30.0).clicked() {
+                open_anything = true;
+            }
+            let more = widgets::icon_button(ui, Icon::More, "More", false, 30.0);
+            egui::Popup::menu(&more)
+                .align(egui::RectAlign::BOTTOM_END)
+                .gap(6.0)
+                .width(268.0)
+                .show(|ui| {
+                    ui.set_min_width(252.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    if overflow_row(ui, "Backup database…").clicked() {
+                        overflow = OverflowAction::Backup;
                     }
-                    let theme_icon = if theme_now == tablex_core::ThemePreference::Dark {
-                        Icon::Sun
-                    } else {
-                        Icon::Moon
-                    };
-                    if widgets::icon_button(ui, theme_icon, "Switch theme", false, 30.0).clicked() {
+                    if overflow_row(ui, "Restore database…").clicked() {
+                        overflow = OverflowAction::Restore;
+                    }
+                    overflow_separator(ui);
+                    if overflow_row(ui, "Cancel running queries…").clicked() {
+                        overflow = OverflowAction::Cancel;
+                    }
+                    if overflow_row(ui, "Database user management…").clicked() {
+                        overflow = OverflowAction::Users;
+                    }
+                    overflow_separator(ui);
+                    if overflow_row(ui, "Workspace overview").clicked() {
+                        overflow = OverflowAction::Overview;
+                    }
+                    if overflow_row(ui, "Customize Toolbar…").clicked() {
+                        overflow = OverflowAction::Customize;
+                    }
+                    overflow_separator(ui);
+                    let theme_label = format!("Theme: {}", theme_now.label());
+                    if overflow_row(ui, &theme_label).clicked() {
                         toggle_theme = true;
                     }
-                    if widgets::icon_button(ui, Icon::Refresh, "Refresh schemas", false, 30.0)
-                        .clicked()
-                    {
-                        refresh = true;
-                    }
                 });
-            })
-            .response
-            .rect;
-        let bounds = ui.max_rect();
-        let band = Rect::from_x_y_ranges(bounds.x_range(), row.y_range());
-
-        if let Some(config) = self.focused_config() {
-            let state = self.live.get(&config.id).map(|live| &live.state);
-            let object = self.tabs.get(self.active_tab).map(|tab| tab.title.clone());
-            let text = pill_text(&config, state, object.as_deref());
-            let pill_w = (text.chars().count() as f32 * 6.7 + 28.0)
-                .clamp(220.0, (band.width() - 460.0).max(220.0));
-            let sql_w = 36.0;
-            let group_w = sql_w + 8.0 + pill_w;
-            let group = Rect::from_center_size(band.center(), egui::vec2(group_w, 26.0));
-            let mut label = ui.painter().clone();
-            label.set_clip_rect(Rect::from_min_max(
-                group.min,
-                egui::pos2(group.min.x + sql_w, group.max.y),
-            ));
-            label.text(
-                egui::pos2(group.min.x, group.center().y),
-                Align2::LEFT_CENTER,
-                "SQL",
-                theme::semi(12.0),
-                pal.text_faint,
-            );
-            let rect = Rect::from_min_max(
-                egui::pos2(group.min.x + sql_w + 8.0, group.min.y),
-                group.max,
-            );
-            let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
-            status_pill(
-                &mut child,
-                &text,
-                config.environment == Environment::Production,
-                pal,
-            );
-        }
+            if widgets::panel_toggle(ui, Icon::SidebarLeft, "Toggle sidebar", sidebar).clicked() {
+                sidebar = !sidebar;
+            }
+            if widgets::panel_toggle(ui, Icon::PanelBottom, "Toggle statement log", self.show_log)
+                .clicked()
+            {
+                self.show_log = !self.show_log;
+            }
+            if widgets::panel_toggle(ui, Icon::SidebarRight, "Toggle inspector", inspector)
+                .clicked()
+            {
+                inspector = !inspector;
+            }
+        });
 
         let line = ui.max_rect();
         ui.painter().hline(
@@ -233,6 +259,37 @@ impl TableXApp {
         if quick_look {
             self.push_toast("Quick Look is not in this version yet.");
         }
+        if metrics {
+            self.push_toast("Metrics is not in this version yet.");
+        }
+        if open_anything {
+            self.apply_menu(super::menu::MenuAction::OpenAnything);
+        }
+        match overflow {
+            OverflowAction::None => {}
+            OverflowAction::Backup => {
+                self.backup_selected();
+                let message = self.status.clone();
+                self.push_toast(message);
+            }
+            OverflowAction::Restore => {
+                self.restore_selected();
+                let message = self.status.clone();
+                self.push_toast(message);
+            }
+            OverflowAction::Cancel => {
+                self.push_toast("Canceling running queries isn't in this version yet.");
+            }
+            OverflowAction::Users => {
+                self.push_toast("Database user management isn't in this version yet.");
+            }
+            OverflowAction::Overview => {
+                self.push_toast("Workspace overview isn't in this version yet.");
+            }
+            OverflowAction::Customize => {
+                self.push_toast("Customize Toolbar isn't in this version yet.");
+            }
+        }
         if toggle_read_only {
             self.read_only = !self.read_only;
             let message = if self.read_only {
@@ -252,6 +309,7 @@ impl TableXApp {
                             node.error = None;
                         }
                     }
+                    self.log_schema_list(id);
                     self.engine.refresh_schemas(id);
                     self.request_tick();
                 }
@@ -360,178 +418,451 @@ impl TableXApp {
         self.kind_functions = kind_functions;
         ui.add_space(6.0);
 
-        let Some(connection_id) = self.focus_id() else {
-            ui.label(widgets::faint("Connect to browse tables.", pal));
-            return;
-        };
-        let needs_reconnect = match self.live.get(&connection_id).map(|live| &live.state) {
-            None => {
-                ui.label(widgets::faint("Connect to browse tables.", pal));
-                true
-            }
-            Some(LiveState::Connecting) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Connecting…");
-                });
-                return;
-            }
-            Some(LiveState::Failed(message)) => {
-                widgets::error_banner(ui, message);
-                true
-            }
-            Some(LiveState::Connected) => false,
-        };
-        if needs_reconnect && ui.button("Reconnect").clicked() {
-            self.connect_id(connection_id);
-            return;
-        }
-        if needs_reconnect {
-            return;
-        }
+        let naming = self.naming_group;
+        let bottom_h = if naming { 72.0 } else { 36.0 };
+        let available = ui.available_rect_before_wrap();
+        let tree_bottom = (available.max.y - bottom_h).max(available.min.y);
+        let tree = Rect::from_min_max(available.min, egui::pos2(available.max.x, tree_bottom));
+        let bottom = Rect::from_min_max(egui::pos2(available.min.x, tree_bottom), available.max);
+        let _ = ui.allocate_rect(tree, Sense::hover());
+        let _ = ui.allocate_rect(bottom, Sense::hover());
 
-        let snapshot = self
-            .live
-            .get(&connection_id)
-            .map(|live| live.schemas.clone())
-            .unwrap_or_default();
-        let filter = self.item_filter.trim().to_ascii_lowercase();
-        let prefix_schema = snapshot.len() > 1;
-        let mut load = Vec::new();
-        let mut tables = Vec::new();
-        let mut views = Vec::new();
-        for schema in &snapshot {
-            match &schema.relations {
-                None => {
-                    if !schema.loading {
-                        load.push(schema.name.clone());
-                    }
-                }
-                Some(relations) => {
-                    for relation in relations {
-                        if self
-                            .schema_focus
-                            .as_ref()
-                            .is_some_and(|focus| focus != &schema.name)
-                        {
-                            continue;
-                        }
-                        if !filter.is_empty()
-                            && !relation.name.to_ascii_lowercase().contains(&filter)
-                            && !schema.name.to_ascii_lowercase().contains(&filter)
-                        {
-                            continue;
-                        }
-                        let label = if prefix_schema && !schema.name.eq_ignore_ascii_case("main") {
-                            format!("{}.{}", schema.name, relation.name)
-                        } else {
-                            relation.name.clone()
-                        };
-                        let row = (schema.name.clone(), relation.name.clone(), label);
-                        if relation.kind == RelationKind::View {
-                            views.push(row);
-                        } else {
-                            tables.push(row);
-                        }
-                    }
-                }
-            }
-        }
-        let active = self.tabs.get(self.active_tab).and_then(|tab| {
-            if tab.kind == TabKind::Table && tab.connection_id == Some(connection_id) {
-                Some((tab.schema.clone(), tab.table.clone()))
-            } else {
-                None
-            }
+        let connection_id = self.focus_id();
+        let engine = connection_id.and_then(|id| self.store.get(id).map(|config| config.engine));
+        let live = connection_id.and_then(|id| {
+            self.live.get(&id).map(|conn| match &conn.state {
+                LiveState::Connecting => ItemLive::Connecting,
+                LiveState::Failed(message) => ItemLive::Failed(message.clone()),
+                LiveState::Connected => ItemLive::Connected,
+            })
         });
+
+        let mut load = Vec::new();
+        let mut open_relation = None;
+        let mut reconnect = false;
         let mut tables_open = self.show_tables;
         let mut views_open = self.show_views;
         let mut functions_open = self.show_functions;
-        let mut open_relation = None;
+        let mut collapsed = self.collapsed_item_groups.clone();
+        let read_only = self.read_only;
+        let mut menu_action = ItemAction::None;
+        let mut selection = if self.sidebar_connection == connection_id {
+            self.sidebar_selected.clone()
+        } else {
+            Vec::new()
+        };
+        let mut anchor = if self.sidebar_connection == connection_id {
+            self.sidebar_anchor.clone()
+        } else {
+            None
+        };
 
-        egui::ScrollArea::vertical()
-            .id_salt(("items", connection_id))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                if self.kind_functions {
-                    functions_open = widgets::section_header(
-                        ui,
-                        ui.scope_id().with("functions"),
-                        "Functions",
-                        Icon::Function,
-                        functions_open,
-                    );
-                    if functions_open {
-                        ui.add_space(2.0);
+        {
+            let mut tree_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(tree)
+                    .layout(Layout::top_down(egui::Align::Min)),
+            );
+            tree_ui.shrink_clip_rect(tree);
+            match (&connection_id, &live) {
+                (None, _) | (Some(_), None) => {
+                    tree_ui.label(widgets::faint("Connect to browse tables.", pal));
+                }
+                (_, Some(ItemLive::Connecting)) => {
+                    tree_ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Connecting…");
+                    });
+                }
+                (_, Some(ItemLive::Failed(message))) => {
+                    widgets::error_banner(&mut tree_ui, message);
+                    if tree_ui.button("Reconnect").clicked() {
+                        reconnect = true;
                     }
                 }
-                if self.kind_tables {
-                    tables_open = widgets::section_header(
-                        ui,
-                        ui.scope_id().with("tables"),
-                        "Tables",
-                        Icon::Table,
-                        tables_open,
-                    );
-                    if tables_open {
-                        if tables.is_empty() && load.is_empty() {
-                            ui.label(widgets::faint("No tables", pal));
-                        }
-                        for (schema, name, label) in &tables {
-                            let on = active
-                                .as_ref()
-                                .is_some_and(|(s, t)| s == schema && t == name);
-                            if relation_row(ui, Icon::Table, label, on).clicked() {
-                                open_relation = Some((schema.clone(), name.clone()));
+                (Some(connection_id), Some(ItemLive::Connected)) => {
+                    let snapshot = self
+                        .live
+                        .get(connection_id)
+                        .map(|conn| conn.schemas.clone())
+                        .unwrap_or_default();
+                    let filter = self.item_filter.trim().to_ascii_lowercase();
+                    let prefix_schema = snapshot.len() > 1;
+                    let mut tables = Vec::new();
+                    let mut views = Vec::new();
+                    for schema in &snapshot {
+                        match &schema.relations {
+                            None => {
+                                if !schema.loading {
+                                    load.push(schema.name.clone());
+                                }
+                            }
+                            Some(relations) => {
+                                for relation in relations {
+                                    if self
+                                        .schema_focus
+                                        .as_ref()
+                                        .is_some_and(|focus| focus != &schema.name)
+                                    {
+                                        continue;
+                                    }
+                                    if !filter.is_empty()
+                                        && !relation.name.to_ascii_lowercase().contains(&filter)
+                                        && !schema.name.to_ascii_lowercase().contains(&filter)
+                                    {
+                                        continue;
+                                    }
+                                    let label = if prefix_schema
+                                        && !schema.name.eq_ignore_ascii_case("main")
+                                    {
+                                        format!("{}.{}", schema.name, relation.name)
+                                    } else {
+                                        relation.name.clone()
+                                    };
+                                    let row = (schema.name.clone(), relation.name.clone(), label);
+                                    if relation.kind == RelationKind::View {
+                                        views.push(row);
+                                    } else {
+                                        tables.push(row);
+                                    }
+                                }
                             }
                         }
-                        if !load.is_empty() {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(widgets::faint("Loading…", pal));
-                            });
-                        }
                     }
-                }
-                if self.kind_views {
-                    views_open = widgets::section_header(
-                        ui,
-                        ui.scope_id().with("views"),
-                        "Views",
-                        Icon::View,
-                        views_open,
-                    );
-                    if views_open {
-                        if views.is_empty() {
-                            ui.label(widgets::faint("No views", pal));
+                    let active = self.tabs.get(self.active_tab).and_then(|tab| {
+                        if tab.kind == TabKind::Table && tab.connection_id == Some(*connection_id)
+                        {
+                            Some((tab.schema.clone(), tab.table.clone()))
+                        } else {
+                            None
                         }
-                        for (schema, name, label) in &views {
-                            let on = active
-                                .as_ref()
-                                .is_some_and(|(s, t)| s == schema && t == name);
-                            if relation_row(ui, Icon::View, label, on).clicked() {
-                                open_relation = Some((schema.clone(), name.clone()));
+                    });
+                    let pins = self
+                        .pinned_items
+                        .get(connection_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    tables.sort_by_key(|(schema, name, _)| {
+                        super::scripts::pin_order(schema, name, &pins)
+                    });
+                    views.sort_by_key(|(schema, name, _)| {
+                        super::scripts::pin_order(schema, name, &pins)
+                    });
+                    let mut order = Vec::new();
+                    for (schema, name, _) in &tables {
+                        order.push(super::SidebarItem {
+                            schema: schema.clone(),
+                            name: name.clone(),
+                            kind: RelationKind::Table,
+                        });
+                    }
+                    for (schema, name, _) in &views {
+                        order.push(super::SidebarItem {
+                            schema: schema.clone(),
+                            name: name.clone(),
+                            kind: RelationKind::View,
+                        });
+                    }
+                    let groups = self
+                        .item_groups
+                        .get(connection_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let show_functions = self.kind_functions;
+                    let show_tables = self.kind_tables;
+                    let show_views = self.kind_views;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("items", *connection_id))
+                        .auto_shrink([false, false])
+                        .show(&mut tree_ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for name in &groups {
+                                let key = format!("{connection_id}:{name}");
+                                let open = !collapsed.contains(&key);
+                                let now = group_header(ui, name, open);
+                                if now != open {
+                                    if now {
+                                        collapsed.remove(&key);
+                                    } else {
+                                        collapsed.insert(key);
+                                    }
+                                }
+                                if now {
+                                    ui.label(widgets::faint("Empty", pal));
+                                }
                             }
-                        }
-                    }
+                            if show_functions {
+                                functions_open = widgets::section_header(
+                                    ui,
+                                    ui.scope_id().with("functions"),
+                                    "Functions",
+                                    Icon::Function,
+                                    functions_open,
+                                );
+                                if functions_open {
+                                    ui.add_space(2.0);
+                                }
+                            }
+                            if show_tables {
+                                tables_open = widgets::section_header(
+                                    ui,
+                                    ui.scope_id().with("tables"),
+                                    "Tables",
+                                    Icon::Table,
+                                    tables_open,
+                                );
+                                if tables_open {
+                                    if tables.is_empty() && load.is_empty() {
+                                        ui.label(widgets::faint("No tables", pal));
+                                    }
+                                    for (schema, name, label) in &tables {
+                                        paint_relation(
+                                            ui,
+                                            schema,
+                                            name,
+                                            label,
+                                            RelationKind::Table,
+                                            Icon::Table,
+                                            &active,
+                                            &pins,
+                                            &order,
+                                            engine,
+                                            read_only,
+                                            &mut selection,
+                                            &mut anchor,
+                                            &mut open_relation,
+                                            &mut menu_action,
+                                        );
+                                    }
+                                    if !load.is_empty() {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(widgets::faint("Loading…", pal));
+                                        });
+                                    }
+                                }
+                            }
+                            if show_views {
+                                views_open = widgets::section_header(
+                                    ui,
+                                    ui.scope_id().with("views"),
+                                    "Views",
+                                    Icon::View,
+                                    views_open,
+                                );
+                                if views_open {
+                                    if views.is_empty() {
+                                        ui.label(widgets::faint("No views", pal));
+                                    }
+                                    for (schema, name, label) in &views {
+                                        paint_relation(
+                                            ui,
+                                            schema,
+                                            name,
+                                            label,
+                                            RelationKind::View,
+                                            Icon::View,
+                                            &active,
+                                            &pins,
+                                            &order,
+                                            engine,
+                                            read_only,
+                                            &mut selection,
+                                            &mut anchor,
+                                            &mut open_relation,
+                                            &mut menu_action,
+                                        );
+                                    }
+                                }
+                            }
+                            for schema in &snapshot {
+                                if let Some(error) = &schema.error {
+                                    widgets::error_banner(ui, error);
+                                }
+                            }
+                        });
                 }
-                for schema in &snapshot {
-                    if let Some(error) = &schema.error {
-                        widgets::error_banner(ui, error);
+            }
+        }
+
+        let mut commit_group = false;
+        let mut cancel_group = false;
+        let mut new_item = NewItem::None;
+        let grab_group = self.focus_group_name;
+        self.focus_group_name = false;
+        {
+            let mut bar = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(bottom)
+                    .layout(Layout::top_down(egui::Align::Min)),
+            );
+            if naming {
+                bar.horizontal(|ui| {
+                    let width = (ui.available_width() - 64.0).max(40.0);
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.group_draft)
+                            .id(ui.make_persistent_id("new-group-name"))
+                            .hint_text("Group name")
+                            .desired_width(width),
+                    );
+                    if grab_group {
+                        response.request_focus();
                     }
-                }
-            });
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Add").size(12.5)))
+                        .clicked()
+                    {
+                        commit_group = true;
+                    }
+                    if response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        commit_group = true;
+                    }
+                    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                        cancel_group = true;
+                    }
+                });
+            }
+            let functions_on = engine.is_some_and(function_create_enabled);
+            let plus = widgets::icon_button(&mut bar, Icon::Plus, "New", false, 28.0);
+            egui::Popup::menu(&plus)
+                .align(egui::RectAlign::TOP_START)
+                .align_alternatives(&[egui::RectAlign::TOP_START])
+                .gap(6.0)
+                .width(240.0)
+                .show(|ui| {
+                    ui.set_min_width(220.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    if menu_row(ui, "New Table", true) {
+                        new_item = NewItem::Table;
+                    }
+                    if menu_row(ui, "New View", true) {
+                        new_item = NewItem::View;
+                    }
+                    if menu_row(ui, "New Function/Procedure", functions_on) {
+                        new_item = NewItem::Function;
+                    }
+                    overflow_separator(ui);
+                    if menu_row(ui, "New Group…", true) {
+                        new_item = NewItem::Group;
+                    }
+                });
+        }
 
         self.show_tables = tables_open;
         self.show_views = views_open;
         self.show_functions = functions_open;
-        for schema in load {
-            self.load_schema(connection_id, &schema);
+        self.collapsed_item_groups = collapsed;
+        if matches!(live, Some(ItemLive::Connected)) {
+            self.sidebar_selected = selection;
+            self.sidebar_anchor = anchor;
+            self.sidebar_connection = connection_id;
         }
-        if let Some((schema, table)) = open_relation {
-            self.open_table(connection_id, &schema, &table);
+        if let Some(id) = connection_id {
+            if reconnect {
+                self.connect_id(id);
+            }
+            for schema in load {
+                self.load_schema(id, &schema);
+            }
+            if let Some((schema, table)) = open_relation {
+                self.open_table(id, &schema, &table);
+            }
+            self.apply_item_action(id, menu_action);
         }
+        if cancel_group {
+            self.naming_group = false;
+            self.group_draft.clear();
+        } else if commit_group {
+            self.add_item_group();
+        }
+        match new_item {
+            NewItem::None => {}
+            NewItem::Group => {
+                if self.focus_id().is_some() {
+                    self.naming_group = true;
+                    self.group_draft.clear();
+                    self.focus_group_name = true;
+                } else {
+                    self.push_toast("Connect to a database first.");
+                }
+            }
+            NewItem::Table => self.open_create(CreateKind::Table),
+            NewItem::View => self.open_create(CreateKind::View),
+            NewItem::Function => self.open_create(CreateKind::Function),
+        }
+    }
+
+    fn open_create(&mut self, kind: CreateKind) {
+        let Some(id) = self.focus_id().filter(|id| self.is_connected(*id)) else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        let Some(engine) = self.store.get(id).map(|config| config.engine) else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        if kind == CreateKind::Function && !function_create_enabled(engine) {
+            return;
+        }
+        let schema = self.template_schema(id);
+        let sql = create_template(engine, kind, &schema);
+        let title = match kind {
+            CreateKind::Table => "New Table",
+            CreateKind::View => "New View",
+            CreateKind::Function => "New Function",
+        };
+        self.open_query(id, title, &sql);
+    }
+
+    fn template_schema(&self, connection_id: Uuid) -> String {
+        if let Some(focus) = &self.schema_focus {
+            if !focus.is_empty() {
+                return focus.clone();
+            }
+        }
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.connection_id == Some(connection_id) && !tab.schema.is_empty() {
+                return tab.schema.clone();
+            }
+        }
+        if let Some(name) = self
+            .live
+            .get(&connection_id)
+            .and_then(|conn| conn.schemas.first())
+            .map(|schema| schema.name.clone())
+            .filter(|name| !name.is_empty())
+        {
+            return name;
+        }
+        match self.store.get(connection_id).map(|config| config.engine) {
+            Some(EngineKind::Postgres) => "public".into(),
+            Some(EngineKind::Mysql) => self
+                .store
+                .get(connection_id)
+                .map(|config| config.database.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "database".into()),
+            _ => "main".into(),
+        }
+    }
+
+    fn add_item_group(&mut self) {
+        let name = self.group_draft.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let Some(id) = self.focus_id() else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        let groups = self.item_groups.entry(id).or_default();
+        if !groups.iter().any(|existing| existing == &name) {
+            groups.push(name);
+        }
+        self.group_draft.clear();
+        self.naming_group = false;
     }
 
     fn queries_tab(&mut self, ui: &mut egui::Ui) {
@@ -644,16 +975,21 @@ impl TableXApp {
             Stroke::new(1.0, pal.separator),
         );
 
-        let entries: Vec<(String, String, bool)> = self
-            .tabs
-            .get(index)
-            .map(|tab| {
-                tab.log
-                    .iter()
-                    .map(|entry| (entry.at.clone(), entry.sql.clone(), entry.failed))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let connection_id = self.tabs.get(index).and_then(|tab| tab.connection_id);
+        let mut blocks = Vec::new();
+        if let Some(id) = connection_id {
+            if let Some(live) = self.live.get(&id) {
+                for entry in &live.startup {
+                    blocks.push(format_log_block(&entry.at, &entry.sql));
+                }
+            }
+        }
+        if let Some(tab) = self.tabs.get(index) {
+            for entry in &tab.log {
+                blocks.push(format_log_block(&entry.at, &entry.sql));
+            }
+        }
+        let text = blocks.join("\n\n");
         let highlight = self.highlight_sql;
         let dark = ui.visuals().dark_mode;
         let tab_id = self.tabs.get(index).map(|tab| tab.id).unwrap_or(0);
@@ -667,31 +1003,25 @@ impl TableXApp {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(&mut body_ui, |ui| {
-                if entries.is_empty() {
+                if text.is_empty() {
                     let hint = match self.tabs.get(index).map(|tab| tab.kind) {
                         Some(TabKind::Table) => "SQL that loaded this table shows up here.",
                         _ => "Statements from this query show up here.",
                     };
                     ui.label(widgets::faint(hint, pal));
-                }
-                for (at, sql, failed) in &entries {
-                    ui.label(
-                        egui::RichText::new(format!("-- {at}"))
-                            .font(theme::mono(11.0))
-                            .color(if *failed { pal.danger } else { pal.text_faint }),
-                    );
-                    if highlight {
-                        let mut job = highlight::job(sql, dark);
-                        job.wrap.max_width = ui.available_width();
-                        ui.label(job);
-                    } else {
-                        ui.label(
-                            egui::RichText::new(sql)
-                                .font(theme::mono(12.0))
+                } else if highlight {
+                    let mut job = highlight::job(&text, dark);
+                    job.wrap.max_width = ui.available_width();
+                    ui.add(egui::Label::new(job).selectable(true));
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(text)
+                                .font(theme::mono(13.0))
                                 .color(pal.text),
-                        );
-                    }
-                    ui.add_space(8.0);
+                        )
+                        .selectable(true),
+                    );
                 }
             });
 
@@ -709,13 +1039,38 @@ impl TableXApp {
             if let Some(tab) = self.tabs.get_mut(index) {
                 tab.log.clear();
             }
+            if let Some(id) = connection_id {
+                if let Some(live) = self.live.get_mut(&id) {
+                    live.startup.clear();
+                }
+            }
         }
         self.highlight_sql = highlight_sql;
     }
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
-        widgets::search_field(ui, &mut self.field_filter, "Search for field…", false);
+        let mut hide_null = self.hide_null_fields;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let search_w = (ui.available_width() - 32.0).max(40.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(search_w, 32.0),
+                Layout::top_down(egui::Align::Min),
+                |ui| {
+                    widgets::search_field(ui, &mut self.field_filter, "Search for field...", false);
+                },
+            );
+            let filter_button =
+                widgets::icon_button(ui, Icon::Sliders, "Field options", false, 30.0);
+            egui::Popup::menu(&filter_button)
+                .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+                .show(|ui| {
+                    ui.set_min_width(180.0);
+                    ui.checkbox(&mut hide_null, "Hide NULL fields");
+                });
+        });
+        self.hide_null_fields = hide_null;
         ui.add_space(8.0);
         let rect = ui.available_rect_before_wrap();
         ui.painter()
@@ -730,8 +1085,16 @@ impl TableXApp {
                 None
             }
         });
-        let fields = self.active_row();
-        let Some(fields) = fields else {
+        let editable = self.tabs.get(self.active_tab).is_some_and(|tab| {
+            tab.kind == TabKind::Table && tab.mode == TableMode::Data
+        }) && !self.read_only;
+        let rows = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| self.selected_rows.get(&tab.id).cloned())
+            .unwrap_or_default();
+        let fields = self.field_rows(&rows);
+        let Some(mut fields) = fields else {
             if let Some((meta, row_total)) = table_meta {
                 paint_table_meta(ui, &meta, row_total, pal);
             } else {
@@ -749,33 +1112,112 @@ impl TableXApp {
                 .vline(edge.left(), edge.y_range(), Stroke::new(1.0, pal.separator));
             return;
         };
+        let tab_id = self.tabs.get(self.active_tab).map(|tab| tab.id).unwrap_or(0);
+        let mut actions = Vec::new();
         egui::ScrollArea::vertical()
-            .id_salt("inspector-fields")
+            .id_salt(("inspector-fields", tab_id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut shown = 0;
-                for (name, value) in &fields {
-                    if !filter.is_empty() && !name.to_ascii_lowercase().contains(&filter) {
+                for field in &mut fields {
+                    if hide_null && field.hidden_null {
+                        continue;
+                    }
+                    if !filter.is_empty() && !field.name.to_ascii_lowercase().contains(&filter) {
                         continue;
                     }
                     shown += 1;
-                    ui.label(egui::RichText::new(name).color(pal.text_faint).size(11.0));
-                    match value {
-                        CellValue::Null => {
-                            ui.label(
-                                egui::RichText::new("NULL")
-                                    .font(theme::mono(13.0))
-                                    .italics()
-                                    .color(pal.text_faint),
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&field.name).color(pal.text).size(12.0));
+                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                            let ty = if field.type_name.is_empty() {
+                                "—"
+                            } else {
+                                field.type_name.as_str()
+                            };
+                            ui.label(egui::RichText::new(ty).color(pal.text_faint).size(11.0));
+                        });
+                    });
+                    let before = field.draft.clone();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let chevron_w = 22.0;
+                        let width = (ui.available_width() - chevron_w - 4.0).max(40.0);
+                        let edit = if field.multiline {
+                            egui::TextEdit::multiline(&mut field.draft)
+                                .desired_rows(3)
+                                .desired_width(width)
+                        } else {
+                            egui::TextEdit::singleline(&mut field.draft).desired_width(width)
+                        };
+                        let response = ui.add(
+                            edit.font(theme::mono(13.0))
+                                .hint_text(
+                                    egui::RichText::new(&field.hint)
+                                        .color(pal.text_faint)
+                                        .italics()
+                                        .size(13.0),
+                                )
+                                .interactive(editable)
+                                .id(ui.make_persistent_id(("row-field", tab_id, &field.name))),
+                        );
+                        if field.dirty {
+                            ui.painter().rect_stroke(
+                                response.rect.expand(1.0),
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, pal.accent),
+                                StrokeKind::Inside,
                             );
                         }
-                        CellValue::Text(text) => {
-                            ui.label(
-                                egui::RichText::new(text)
-                                    .font(theme::mono(13.0))
-                                    .color(pal.text),
-                            );
-                        }
+                        let menu = widgets::icon_button(ui, Icon::ChevronDown, "Value actions", false, 22.0);
+                        egui::Popup::menu(&menu)
+                            .align(egui::RectAlign::BOTTOM_END)
+                            .gap(4.0)
+                            .width(180.0)
+                            .show(|ui| {
+                                ui.set_min_width(168.0);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                if menu_row(ui, "Set NULL", editable) {
+                                    actions.push(FieldAction::Set(
+                                        field.name.clone(),
+                                        table_sql::PendingValue::Null,
+                                    ));
+                                }
+                                if menu_row(ui, "Set Empty", editable) {
+                                    actions.push(FieldAction::Set(
+                                        field.name.clone(),
+                                        table_sql::PendingValue::Text(String::new()),
+                                    ));
+                                }
+                                if menu_row(ui, "Set Default", editable) {
+                                    actions.push(FieldAction::Set(
+                                        field.name.clone(),
+                                        table_sql::PendingValue::Default,
+                                    ));
+                                }
+                                if field.temporal && menu_row(ui, "Now()", editable) {
+                                    actions.push(FieldAction::Set(
+                                        field.name.clone(),
+                                        table_sql::PendingValue::Now,
+                                    ));
+                                }
+                                overflow_separator(ui);
+                                if menu_row(ui, "Copy", true) {
+                                    actions.push(FieldAction::Copy(field.copy.clone()));
+                                }
+                                if menu_row(ui, "Open in Editor", true) {
+                                    actions.push(FieldAction::Open(
+                                        field.name.clone(),
+                                        field.draft.clone(),
+                                    ));
+                                }
+                            });
+                    });
+                    if field.draft != before {
+                        actions.push(FieldAction::Set(
+                            field.name.clone(),
+                            table_sql::PendingValue::Text(field.draft.clone()),
+                        ));
                     }
                     ui.add_space(8.0);
                 }
@@ -786,6 +1228,168 @@ impl TableXApp {
         let edge = ui.max_rect();
         ui.painter()
             .vline(edge.left(), edge.y_range(), Stroke::new(1.0, pal.separator));
+        let index = self.active_tab;
+        let rows = rows.clone();
+        for action in actions {
+            match action {
+                FieldAction::Set(column, value) => {
+                    if !self.read_only {
+                        self.note_pane_edit(tab_id, &rows, &column, &value);
+                    }
+                    self.write_rows(index, &rows, &column, value);
+                }
+                FieldAction::Copy(text) => {
+                    ui.ctx().copy_text(text);
+                    self.push_toast("Copied.");
+                }
+                FieldAction::Open(column, text) => {
+                    self.field_editor = Some(super::FieldEditor {
+                        tab_id,
+                        column,
+                        text,
+                    });
+                }
+            }
+        }
+    }
+
+    fn field_rows(&self, rows: &[usize]) -> Option<Vec<FieldRow>> {
+        if rows.is_empty() {
+            return None;
+        }
+        let tab = self.tabs.get(self.active_tab)?;
+        let result = tab.result.as_ref()?;
+        let mut fields = Vec::new();
+        for (col, column) in result.columns.iter().enumerate() {
+            let mut values = Vec::new();
+            let mut any_null = true;
+            for row in rows {
+                let cell = result
+                    .rows
+                    .get(*row)
+                    .and_then(|cells| cells.get(col))
+                    .cloned()
+                    .unwrap_or(CellValue::Null);
+                let pending = tab
+                    .pending
+                    .get(row)
+                    .and_then(|cells| cells.get(&column.name))
+                    .cloned();
+                let value = pending.unwrap_or_else(|| table_sql::cell_pending(&cell));
+                any_null &= matches!(value, table_sql::PendingValue::Null);
+                values.push(value);
+            }
+            let agreed = table_sql::consensus(&values);
+            let live = self.grid_edit.as_ref().filter(|edit| {
+                edit.tab_id == tab.id && edit.column == col && rows.contains(&edit.row)
+            });
+            let (draft, hint, copy, mut dirty) = match agreed {
+                Some(table_sql::Consensus::Same(value)) => {
+                    let dirty = rows.iter().any(|row| {
+                        tab.pending
+                            .get(row)
+                            .is_some_and(|cells| cells.contains_key(&column.name))
+                    });
+                    let copy = match &value {
+                        table_sql::PendingValue::Null => "NULL".into(),
+                        other => table_sql::pending_display(other),
+                    };
+                    let hint = match &value {
+                        table_sql::PendingValue::Null => "NULL".to_string(),
+                        _ => String::new(),
+                    };
+                    (table_sql::pending_display(&value), hint, copy, dirty)
+                }
+                Some(table_sql::Consensus::Multiple) | None => (
+                    String::new(),
+                    "(multiple values)".into(),
+                    "(multiple values)".into(),
+                    rows.iter().any(|row| {
+                        tab.pending
+                            .get(row)
+                            .is_some_and(|cells| cells.contains_key(&column.name))
+                    }),
+                ),
+            };
+            let draft = if let Some(edit) = live {
+                dirty = true;
+                edit.text.clone()
+            } else {
+                draft
+            };
+            let multiline = draft.chars().count() > 48
+                || draft.contains('\n')
+                || draft.contains("://");
+            fields.push(FieldRow {
+                name: column.name.clone(),
+                type_name: column.type_name.clone(),
+                draft,
+                hint,
+                copy,
+                dirty,
+                multiline,
+                temporal: table_sql::is_temporal(&column.type_name),
+                hidden_null: any_null,
+            });
+        }
+        Some(fields)
+    }
+
+    fn show_field_editor(&mut self, ctx: &egui::Context) {
+        let Some(editor) = self.field_editor.clone() else {
+            return;
+        };
+        let mut text = editor.text.clone();
+        let mut apply = false;
+        let mut close = false;
+        let editable = !self.read_only;
+        egui::Window::new(format!("Edit {}", editor.column))
+            .id(egui::Id::unique("field-editor"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .desired_rows(12)
+                        .desired_width(420.0)
+                        .font(theme::mono(13.0))
+                        .interactive(editable),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                    if ui
+                        .add_enabled(editable, egui::Button::new("Apply"))
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                });
+            });
+        if let Some(slot) = &mut self.field_editor {
+            slot.text = text.clone();
+        }
+        if apply {
+            let rows = self
+                .selected_rows
+                .get(&editor.tab_id)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(index) = self.tabs.iter().position(|tab| tab.id == editor.tab_id) {
+                self.write_rows(
+                    index,
+                    &rows,
+                    &editor.column,
+                    table_sql::PendingValue::Text(text),
+                );
+            }
+            self.field_editor = None;
+        } else if close {
+            self.field_editor = None;
+        }
     }
 
     fn main_area(&mut self, ui: &mut egui::Ui) {
@@ -808,39 +1412,98 @@ impl TableXApp {
             return;
         }
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 34.0), Sense::hover());
+        let height = 34.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
         ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, pal.chrome);
+            .rect_filled(rect, CornerRadius::ZERO, pal.sidebar);
         ui.painter().hline(
             rect.x_range(),
             rect.bottom(),
             Stroke::new(1.0, pal.separator),
         );
-        let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(egui::vec2(6.0, 3.0))));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(egui::vec2(4.0, 3.0))));
         let mut close = None;
-        ScrollArea::horizontal()
-            .id_salt("tab-strip")
-            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-            .show(&mut child, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for index in 0..self.tabs.len() {
-                        let selected = index == self.active_tab;
-                        let title = if self.tabs[index].loading {
-                            format!("{} …", self.tabs[index].title)
-                        } else {
-                            self.tabs[index].title.clone()
-                        };
-                        if tab_chip(ui, &title, selected).clicked() {
-                            self.active_tab = index;
-                        }
-                        if widgets::icon_button(ui, Icon::Close, "Close tab", false, 18.0).clicked()
-                        {
-                            close = Some(index);
-                        }
+        let mut back = false;
+        let mut forward = false;
+        let mut split = false;
+        child.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if widgets::icon_button(ui, Icon::ChevronLeft, "Back", false, 26.0).clicked() {
+                back = true;
+            }
+            if widgets::icon_button(ui, Icon::ChevronRight, "Forward", false, 26.0).clicked() {
+                forward = true;
+            }
+            let split_w = 28.0;
+            let tabs_w = (ui.available_width() - split_w).max(40.0);
+            let count = self.tabs.len().max(1) as f32;
+            let tab_w = tabs_w / count;
+            for index in 0..self.tabs.len() {
+                let selected = index == self.active_tab;
+                let title = if self.tabs[index].loading {
+                    format!("{} …", self.tabs[index].title)
+                } else {
+                    self.tabs[index].title.clone()
+                };
+                let (tab_rect, response) =
+                    ui.allocate_exact_size(egui::vec2(tab_w, 28.0), Sense::click());
+                let fill = if selected { pal.canvas } else { pal.chrome };
+                ui.painter()
+                    .rect_filled(tab_rect, CornerRadius::same(4), fill);
+                if selected {
+                    ui.painter().hline(
+                        tab_rect.x_range().shrink(8.0),
+                        tab_rect.bottom(),
+                        Stroke::new(2.0, pal.accent),
+                    );
+                }
+                let show_close = response.hovered();
+                let text_rect = if show_close {
+                    tab_rect.shrink2(egui::vec2(22.0, 2.0))
+                } else {
+                    tab_rect.shrink2(egui::vec2(8.0, 2.0))
+                };
+                let mut text = ui.painter().clone();
+                text.shrink_clip_rect(text_rect);
+                text.text(
+                    text_rect.center(),
+                    Align2::CENTER_CENTER,
+                    title,
+                    theme::ui(12.5),
+                    if selected { pal.text } else { pal.text_muted },
+                );
+                if response.clicked() {
+                    self.active_tab = index;
+                }
+                if show_close {
+                    let close_rect = Rect::from_min_size(
+                        egui::pos2(tab_rect.right() - 22.0, tab_rect.top() + 5.0),
+                        egui::vec2(16.0, 16.0),
+                    );
+                    let close_hit = ui.interact(
+                        close_rect,
+                        ui.scope_id().with(("tab-close", index)),
+                        Sense::click(),
+                    );
+                    icons::paint(ui.painter(), close_rect, Icon::Close, pal.text_muted);
+                    if close_hit.clicked() {
+                        close = Some(index);
                     }
-                });
-            });
+                }
+            }
+            if widgets::icon_button(ui, Icon::Split, "Split pane right", false, 26.0).clicked() {
+                split = true;
+            }
+        });
+        if back {
+            self.apply_menu(super::menu::MenuAction::Back);
+        }
+        if forward {
+            self.apply_menu(super::menu::MenuAction::Forward);
+        }
+        if split {
+            self.apply_menu(super::menu::MenuAction::SplitRight);
+        }
         if let Some(index) = close {
             self.close_tab(index);
         }
@@ -916,7 +1579,12 @@ impl TableXApp {
             .is_some_and(|set| !set.columns.is_empty());
         let error = self.tabs[index].error.clone();
         let loading = self.tabs[index].loading;
-        let selected = self.selected_rows.get(&tab_id).copied();
+        let selected = self
+            .selected_rows
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+        let anchor = self.selection_anchor.get(&tab_id).copied().unwrap_or(0);
 
         let show_results = self.show_results && has_rows;
         let show_log = self.show_log;
@@ -941,19 +1609,37 @@ impl TableXApp {
                 egui::pos2(grid_rect.min.x, grid_rect.min.y + banner_h),
                 grid_rect.max,
             );
-            let mut new_sel = selected;
+            let mut new_sel = selected.clone();
+            let mut new_anchor = anchor;
             if let Some(result) = self.tabs[index].result.as_ref() {
                 let mut child = ui.new_child(
                     UiBuilder::new()
                         .max_rect(grid_body)
                         .layout(Layout::top_down(egui::Align::Min)),
                 );
-                child.set_clip_rect(grid_body);
-                new_sel = grid::data_grid(&mut child, tab_id, result, selected, None).selected;
+                child.shrink_clip_rect(grid_body);
+                let output = grid::data_grid(
+                    &mut child,
+                    tab_id,
+                    result,
+                    &selected,
+                    anchor,
+                    None,
+                    &std::collections::HashSet::new(),
+                    &std::collections::HashMap::new(),
+                    None,
+                    false,
+                );
+                new_sel = output.selected;
+                new_anchor = output.anchor;
             }
             if new_sel != selected {
-                if let Some(row) = new_sel {
-                    self.selected_rows.insert(tab_id, row);
+                if new_sel.is_empty() {
+                    self.selected_rows.remove(&tab_id);
+                    self.selection_anchor.remove(&tab_id);
+                } else {
+                    self.selected_rows.insert(tab_id, new_sel);
+                    self.selection_anchor.insert(tab_id, new_anchor);
                 }
             }
             if show_log {
@@ -1154,7 +1840,14 @@ impl TableXApp {
             .unwrap_or(0);
         let error = self.tabs[index].error.clone();
         let loading = self.tabs[index].loading;
-        let selected = self.selected_rows.get(&tab_id).copied();
+        let selected = self
+            .selected_rows
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+        let anchor = self.selection_anchor.get(&tab_id).copied().unwrap_or(0);
+        let pending = self.tabs[index].pending.clone();
+        let dirty_count = pending.values().map(|cells| cells.len()).sum::<usize>();
         let mode = self.tabs[index].mode;
         let mut filters_open = self.tabs[index].filters_open;
         let mut columns_open = self.tabs[index].columns_open;
@@ -1173,8 +1866,8 @@ impl TableXApp {
             filters.push(RowFilter::new(column));
         }
 
-        let footer_h = 40.0;
-        let mode_h = 40.0;
+        let footer_h = 36.0;
+        let mode_h = 0.0;
         let filters_h = if filters_open {
             (58.0 + filters.len().max(1) as f32 * 34.0).clamp(100.0, 210.0)
         } else {
@@ -1197,8 +1890,7 @@ impl TableXApp {
         }
 
         let log_top = avail.max.y - log_h;
-        let mode_top = log_top - mode_h;
-        let footer_top = mode_top - footer_h;
+        let footer_top = log_top - footer_h;
         let filters_top = footer_top - filters_h;
         let columns_top = filters_top - columns_h;
         let grid_rect = Rect::from_min_max(
@@ -1215,10 +1907,6 @@ impl TableXApp {
         );
         let footer = Rect::from_min_max(
             egui::pos2(avail.min.x, footer_top),
-            egui::pos2(avail.max.x, mode_top),
-        );
-        let mode_rect = Rect::from_min_max(
-            egui::pos2(avail.min.x, mode_top),
             egui::pos2(avail.max.x, log_top),
         );
         let log_rect = Rect::from_min_max(egui::pos2(avail.min.x, log_top), avail.max);
@@ -1236,18 +1924,42 @@ impl TableXApp {
         } else {
             None
         };
-        let mut new_sel = selected;
+        let mut new_sel = selected.clone();
+        let mut new_anchor = anchor;
         let mut header_clicked = None;
+        let mut started_edit = None;
+        let mut edit_commit = false;
+        let mut edit_cancel = false;
+        let (dirty, overlay) = cell_overlay(result.as_ref(), &pending);
+        let mut grid_edit = self.grid_edit.take();
+        let edit_for_tab = grid_edit
+            .as_mut()
+            .filter(|edit| edit.tab_id == tab_id && mode == TableMode::Data);
         if let Some(result) = result.as_ref() {
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .max_rect(grid_rect)
                     .layout(Layout::top_down(egui::Align::Min)),
             );
-            child.set_clip_rect(grid_rect);
-            let output = grid::data_grid(&mut child, tab_id, result, selected, sort);
+            child.shrink_clip_rect(grid_rect);
+            let output = grid::data_grid(
+                &mut child,
+                tab_id,
+                result,
+                &selected,
+                anchor,
+                sort,
+                &dirty,
+                &overlay,
+                edit_for_tab,
+                mode == TableMode::Data && !self.read_only,
+            );
             new_sel = output.selected;
+            new_anchor = output.anchor;
             header_clicked = output.header_clicked;
+            started_edit = output.started_edit;
+            edit_commit = output.edit_commit;
+            edit_cancel = output.edit_cancel;
         } else if loading {
             let mut child = ui.new_child(UiBuilder::new().max_rect(grid_rect));
             child.horizontal(|ui| {
@@ -1385,6 +2097,11 @@ impl TableXApp {
         let mut page_delta = 0i64;
         let mut filters_clicked = false;
         let mut columns_clicked = false;
+        let mut mode_pick = None;
+        let mut add_clicked = false;
+        let mut commit_clicked = false;
+        let mut discard_clicked = false;
+        let count = footer_status(new_sel.len(), offset, row_count, row_total);
         {
             ui.painter()
                 .rect_filled(footer, CornerRadius::ZERO, pal.chrome);
@@ -1394,24 +2111,32 @@ impl TableXApp {
                 Stroke::new(1.0, pal.separator),
             );
             let mut footer_ui =
-                ui.new_child(UiBuilder::new().max_rect(footer.shrink2(egui::vec2(8.0, 6.0))));
+                ui.new_child(UiBuilder::new().max_rect(footer.shrink2(egui::vec2(8.0, 4.0))));
             footer_ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if footer_button(ui, "Filters", filters_open).clicked() {
-                    filters_clicked = true;
+                let shown = if mode == TableMode::Index {
+                    TableMode::Structure
+                } else {
+                    mode
+                };
+                mode_pick = mode_control(ui, shown);
+                let add_label = match shown {
+                    TableMode::Data => "Row",
+                    TableMode::Structure | TableMode::Index => "Column",
+                };
+                if plus_button(ui, add_label).clicked() {
+                    add_clicked = true;
                 }
-                if footer_button(ui, "Columns", columns_open).clicked() {
-                    columns_clicked = true;
+                if dirty_count > 0 && mode == TableMode::Data {
+                    if footer_button(ui, "Commit", true).clicked() {
+                        commit_clicked = true;
+                    }
+                    if footer_button(ui, "Discard", false).clicked() {
+                        discard_clicked = true;
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let start = if row_count == 0 { 0 } else { offset + 1 };
-                    let end = offset + row_count as u64;
-                    let count = match row_total {
-                        Some(total) => format!("{start}–{end} of {total} rows"),
-                        None => format!("{start}–{end} rows"),
-                    };
-                    ui.label(egui::RichText::new(count).color(pal.text_muted).size(12.0));
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let hits = pager_control(ui, can_prev, can_next, limit_open);
                     if hits.prev.clicked() && can_prev {
                         page_delta = -1;
@@ -1476,33 +2201,28 @@ impl TableXApp {
                                 }
                             });
                     }
+                    if footer_button(ui, "Columns", columns_open).clicked() {
+                        columns_clicked = true;
+                    }
+                    if footer_button(ui, "Filters", filters_open).clicked() {
+                        filters_clicked = true;
+                    }
+                    // Whatever is left sits between the row actions and Filters.
+                    // Centering here keeps the count off Commit and Discard.
+                    let gap = ui.available_size();
+                    if gap.x > 8.0 {
+                        let (rect, _) = ui.allocate_exact_size(gap, Sense::hover());
+                        let mut label = ui.painter().clone();
+                        label.shrink_clip_rect(rect);
+                        label.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            &count,
+                            theme::ui(12.5),
+                            pal.text_muted,
+                        );
+                    }
                 });
-            });
-        }
-
-        let mut mode_pick = None;
-        let mut add_clicked = false;
-        {
-            ui.painter()
-                .rect_filled(mode_rect, CornerRadius::ZERO, pal.chrome);
-            ui.painter().hline(
-                mode_rect.x_range(),
-                mode_rect.top(),
-                Stroke::new(1.0, pal.separator),
-            );
-            let mut mode_ui =
-                ui.new_child(UiBuilder::new().max_rect(mode_rect.shrink2(egui::vec2(8.0, 6.0))));
-            mode_ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                mode_pick = mode_control(ui, mode);
-                let add_label = match mode {
-                    TableMode::Data => "Row",
-                    TableMode::Structure => "Column",
-                    TableMode::Index => "Index",
-                };
-                if plus_button(ui, add_label).clicked() {
-                    add_clicked = true;
-                }
             });
         }
 
@@ -1583,10 +2303,42 @@ impl TableXApp {
                 reload = true;
             }
         }
-        if new_sel != selected {
-            if let Some(row) = new_sel {
-                self.selected_rows.insert(tab_id, row);
+        if edit_cancel {
+            grid_edit = None;
+        } else if edit_commit {
+            if let Some(edit) = grid_edit.take() {
+                self.write_cell(
+                    edit.tab_id,
+                    edit.row,
+                    edit.column,
+                    table_sql::PendingValue::Text(edit.text),
+                );
             }
+        }
+        if let Some((row, column, text)) = started_edit {
+            grid_edit = Some(grid::GridEdit {
+                tab_id,
+                row,
+                column,
+                text,
+                focus: true,
+            });
+        }
+        self.grid_edit = grid_edit;
+        if new_sel != selected {
+            if new_sel.is_empty() {
+                self.selected_rows.remove(&tab_id);
+                self.selection_anchor.remove(&tab_id);
+            } else {
+                self.selected_rows.insert(tab_id, new_sel);
+                self.selection_anchor.insert(tab_id, new_anchor);
+            }
+        }
+        if commit_clicked {
+            self.commit_table_edits();
+        }
+        if discard_clicked {
+            self.discard_table_edits();
         }
         if mode == TableMode::Data {
             if let Some(column) = header_clicked {
@@ -1637,6 +2389,763 @@ impl TableXApp {
             self.reload_table(index);
         }
     }
+
+    fn apply_item_action(&mut self, connection_id: Uuid, action: ItemAction) {
+        match action {
+            ItemAction::None => {}
+            ItemAction::OpenNew(schema, name) => {
+                self.open_table_mode(connection_id, &schema, &name, TableMode::Data, true);
+            }
+            ItemAction::OpenStructure(schema, name) => {
+                self.open_table_mode(connection_id, &schema, &name, TableMode::Structure, false);
+            }
+            ItemAction::Overview(schema, name, kind) => {
+                self.open_overview(connection_id, &schema, &name, kind);
+            }
+            ItemAction::CopyNames => self.copy_sidebar_names(connection_id),
+            ItemAction::Pin(schema, name) => self.toggle_pin(connection_id, &schema, &name),
+            ItemAction::ExportTables(schema, name) => {
+                self.open_export_dialog(Some((schema, name)), false);
+            }
+            ItemAction::ExportColumns(schema, name) => {
+                self.open_export_dialog(Some((schema, name)), true);
+            }
+            ItemAction::ImportCsv(schema, name) => {
+                self.import
+                    .prepare_csv_target(Some(connection_id), &schema, &name);
+                self.open_import();
+            }
+            ItemAction::ImportDump => self.open_sql_dump(),
+            ItemAction::New(kind) => self.open_create(kind),
+            ItemAction::NewGroup => {
+                self.naming_group = true;
+                self.group_draft.clear();
+                self.focus_group_name = true;
+            }
+            ItemAction::CopyCreation(schema, name, kind) => {
+                self.copy_creation(connection_id, &schema, &name, kind);
+            }
+            ItemAction::CopyDrop(schema, name, kind) => {
+                let engine = self.engine_of(connection_id);
+                self.copy_generated(engine.and_then(|engine| {
+                    scripts::drop_script(engine, &schema, &name, kind, false).ok()
+                }));
+            }
+            ItemAction::CopyTruncate(schema, name) => {
+                let engine = self.engine_of(connection_id);
+                self.copy_generated(engine.and_then(|engine| {
+                    scripts::truncate_script(engine, &schema, &name, false).ok()
+                }));
+            }
+            ItemAction::CopyLaravel(schema, name) => {
+                self.fetch_catalog(connection_id, &schema, &name, CatalogUse::Laravel);
+            }
+            ItemAction::Clone(schema, name) => self.open_clone(connection_id, &schema, &name),
+            ItemAction::Truncate => self.open_truncate_confirm(),
+            ItemAction::Delete => self.open_delete_confirm(),
+            ItemAction::Diagram => {
+                self.push_toast("Generate diagram is not in this version yet.");
+            }
+        }
+    }
+
+    pub(super) fn engine_of(&self, connection_id: Uuid) -> Option<EngineKind> {
+        self.store.get(connection_id).map(|config| config.engine)
+    }
+
+    fn copy_generated(&mut self, sql: Option<String>) {
+        match sql {
+            Some(sql) => self.copy_text_toast(&sql),
+            None => self.push_toast("Could not build that script."),
+        }
+    }
+
+    fn copy_creation(
+        &mut self,
+        connection_id: Uuid,
+        schema: &str,
+        name: &str,
+        kind: RelationKind,
+    ) {
+        let Some(engine) = self.engine_of(connection_id) else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        match scripts::ddl_source(engine, schema, name, kind) {
+            DdlSource::Query(sql) => self.run_side(
+                connection_id,
+                sql,
+                SideKind::CopyDdl,
+                8,
+            ),
+            DdlSource::Reconstruct => {
+                self.fetch_catalog(connection_id, schema, name, CatalogUse::Create);
+            }
+        }
+    }
+
+    fn fetch_catalog(
+        &mut self,
+        connection_id: Uuid,
+        schema: &str,
+        name: &str,
+        purpose: CatalogUse,
+    ) {
+        let Some(engine) = self.engine_of(connection_id) else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        match scripts::column_catalog_sql(engine, schema, name) {
+            Ok(sql) => self.run_side(
+                connection_id,
+                sql,
+                SideKind::Catalog {
+                    schema: schema.to_string(),
+                    name: name.to_string(),
+                    purpose,
+                },
+                500,
+            ),
+            Err(_) => self.push_toast("Could not read the column catalog."),
+        }
+    }
+
+    fn open_overview(
+        &mut self,
+        connection_id: Uuid,
+        schema: &str,
+        name: &str,
+        kind: RelationKind,
+    ) {
+        let Some(engine) = self.engine_of(connection_id) else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        self.overview = Some(super::ItemOverview {
+            schema: schema.to_string(),
+            name: name.to_string(),
+            kind,
+            engine,
+            rows: None,
+            meta: super::TableMeta::default(),
+            ddl: String::new(),
+        });
+        if let Ok(sql) = scripts::count_sql(engine, schema, name) {
+            self.run_side(
+                connection_id,
+                sql,
+                SideKind::OverviewCount {
+                    schema: schema.to_string(),
+                    name: name.to_string(),
+                },
+                1,
+            );
+        }
+        if let Some(sql) = super::table_meta_sql(engine, schema, name) {
+            self.run_side(
+                connection_id,
+                sql,
+                SideKind::OverviewMeta {
+                    schema: schema.to_string(),
+                    name: name.to_string(),
+                },
+                1,
+            );
+        } else if engine == EngineKind::Sqlite {
+            let path = self
+                .store
+                .get(connection_id)
+                .map(|config| config.file_path.clone());
+            if let Some(overview) = self.overview.as_mut() {
+                super::fill_sqlite_file_size(path.as_deref(), &mut overview.meta);
+            }
+        }
+        match scripts::ddl_source(engine, schema, name, kind) {
+            DdlSource::Query(sql) => self.run_side(
+                connection_id,
+                sql,
+                SideKind::OverviewDdl {
+                    schema: schema.to_string(),
+                    name: name.to_string(),
+                },
+                8,
+            ),
+            DdlSource::Reconstruct => {
+                self.fetch_catalog(connection_id, schema, name, CatalogUse::Overview);
+            }
+        }
+    }
+
+    fn copy_sidebar_names(&mut self, connection_id: Uuid) {
+        let Some(engine) = self.engine_of(connection_id) else {
+            return;
+        };
+        let text = self
+            .sidebar_selected
+            .iter()
+            .map(|item| scripts::display_name(engine, &item.schema, &item.name))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.is_empty() {
+            self.push_toast("Select a table first.");
+            return;
+        }
+        self.copy_text_toast(&text);
+    }
+
+    fn toggle_pin(&mut self, connection_id: Uuid, schema: &str, name: &str) {
+        let pins = self.pinned_items.entry(connection_id).or_default();
+        if let Some(index) = pins
+            .iter()
+            .position(|(pinned_schema, pinned_name)| pinned_schema == schema && pinned_name == name)
+        {
+            pins.remove(index);
+        } else {
+            pins.insert(0, (schema.to_string(), name.to_string()));
+        }
+    }
+
+    pub(super) fn open_truncate_confirm(&mut self) {
+        self.open_destructive(DestructiveAction::Truncate);
+    }
+
+    pub(super) fn open_delete_confirm(&mut self) {
+        self.open_destructive(DestructiveAction::Delete);
+    }
+
+    fn open_destructive(&mut self, action: DestructiveAction) {
+        let prompt = match action {
+            DestructiveAction::Truncate => "Select a table to truncate.",
+            DestructiveAction::Delete => "Select a table to delete.",
+        };
+        if self.screen != super::Screen::Workspace {
+            self.push_toast(prompt);
+            return;
+        }
+        let Some(connection_id) = self.focus_id() else {
+            self.push_toast(prompt);
+            return;
+        };
+        if self.sidebar_connection != Some(connection_id) || self.sidebar_selected.is_empty() {
+            self.push_toast(prompt);
+            return;
+        }
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        let Some(engine) = self.engine_of(connection_id) else {
+            return;
+        };
+        let items: Vec<SidebarItem> = if action == DestructiveAction::Truncate {
+            self.sidebar_selected
+                .iter()
+                .filter(|item| item.kind != RelationKind::View)
+                .cloned()
+                .collect()
+        } else {
+            self.sidebar_selected.clone()
+        };
+        if items.is_empty() {
+            self.push_toast("Views can't be truncated.");
+            return;
+        }
+        self.destructive = Some(super::DestructiveDialog {
+            connection_id,
+            engine,
+            action,
+            items,
+            cascade: false,
+        });
+    }
+
+    fn open_clone(&mut self, connection_id: Uuid, schema: &str, table: &str) {
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        let Some(engine) = self.engine_of(connection_id) else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        self.clone_dialog = Some(super::CloneDialog {
+            connection_id,
+            engine,
+            schema: schema.to_string(),
+            table: table.to_string(),
+            name: format!("{table}_copy"),
+            include_data: false,
+        });
+    }
+
+    fn run_destructive(&mut self) {
+        let Some(dialog) = self.destructive.clone() else {
+            return;
+        };
+        self.destructive = None;
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        let mut statements = Vec::new();
+        for item in &dialog.items {
+            let sql = match dialog.action {
+                DestructiveAction::Truncate => {
+                    scripts::truncate_script(dialog.engine, &item.schema, &item.name, dialog.cascade)
+                }
+                DestructiveAction::Delete => scripts::drop_script(
+                    dialog.engine,
+                    &item.schema,
+                    &item.name,
+                    item.kind,
+                    dialog.cascade,
+                ),
+            };
+            match sql {
+                Ok(sql) => statements.push(sql),
+                Err(_) => {
+                    self.push_toast("Could not build that statement.");
+                    return;
+                }
+            }
+        }
+        let mut schemas = Vec::new();
+        for item in &dialog.items {
+            if !schemas.iter().any(|schema| schema == &item.schema) {
+                schemas.push(item.schema.clone());
+            }
+        }
+        let names: Vec<(String, String)> = dialog
+            .items
+            .iter()
+            .map(|item| (item.schema.clone(), item.name.clone()))
+            .collect();
+        let (toast, deleted, refresh) = match dialog.action {
+            DestructiveAction::Truncate => ("Truncated.".to_string(), Vec::new(), names),
+            DestructiveAction::Delete => ("Deleted.".to_string(), names, Vec::new()),
+        };
+        self.start_script(
+            ScriptBatch {
+                connection_id: dialog.connection_id,
+                left: 0,
+                failed: false,
+                message: String::new(),
+                schemas,
+                toast,
+                deleted,
+                refresh,
+            },
+            statements,
+        );
+    }
+
+    fn run_clone(&mut self) {
+        let Some(dialog) = self.clone_dialog.clone() else {
+            return;
+        };
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        let name = dialog.name.trim().to_string();
+        if name.is_empty() || name == dialog.table {
+            self.push_toast("Choose a new name.");
+            return;
+        }
+        match scripts::clone_script(
+            dialog.engine,
+            &dialog.schema,
+            &dialog.table,
+            &name,
+            dialog.include_data,
+        ) {
+            Ok(sql) => {
+                self.clone_dialog = None;
+                self.start_script(
+                    ScriptBatch {
+                        connection_id: dialog.connection_id,
+                        left: 0,
+                        failed: false,
+                        message: String::new(),
+                        schemas: vec![dialog.schema],
+                        toast: format!("Cloned {name}."),
+                        deleted: Vec::new(),
+                        refresh: Vec::new(),
+                    },
+                    scripts::split_sql(&sql),
+                );
+            }
+            Err(_) => self.push_toast("That name can't be used."),
+        }
+    }
+
+    fn show_item_dialogs(&mut self, ctx: &egui::Context) {
+        self.show_overview(ctx);
+        self.show_clone_dialog(ctx);
+        self.show_destructive_dialog(ctx);
+        self.show_export_dialog(ctx);
+        self.show_dump_import(ctx);
+    }
+
+    fn show_overview(&mut self, ctx: &egui::Context) {
+        if self.overview.is_none() {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Item overview")
+            .id(egui::Id::unique("item-overview"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                let Some(overview) = self.overview.as_ref() else {
+                    return;
+                };
+                let pal = theme::palette(ui.visuals().dark_mode);
+                ui.label(
+                    egui::RichText::new(overview.name.clone())
+                        .strong()
+                        .size(16.0)
+                        .color(pal.text),
+                );
+                ui.label(
+                    egui::RichText::new(overview.kind.label())
+                        .color(pal.text_muted)
+                        .size(12.0),
+                );
+                ui.add_space(8.0);
+                let rows = overview
+                    .rows
+                    .map(|count| count.to_string())
+                    .unwrap_or_else(|| "…".into());
+                let size = overview
+                    .meta
+                    .total_size
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "…".into());
+                let comment = if overview.meta.comment.is_empty() {
+                    "—".to_string()
+                } else {
+                    overview.meta.comment.clone()
+                };
+                let engine = overview.engine.label().to_string();
+                overview_line(ui, "Rows", &rows);
+                overview_line(ui, "Size", &size);
+                overview_line(ui, "Engine", &engine);
+                overview_line(ui, "Comment", &comment);
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("DDL")
+                        .color(pal.text_muted)
+                        .size(12.0),
+                );
+                let ddl = if overview.ddl.is_empty() {
+                    "Loading…".to_string()
+                } else {
+                    overview.ddl.clone()
+                };
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(ddl)
+                            .font(theme::mono(12.0))
+                            .color(pal.text),
+                    );
+                });
+            });
+        if !open {
+            self.overview = None;
+        }
+    }
+
+    fn show_clone_dialog(&mut self, ctx: &egui::Context) {
+        if self.clone_dialog.is_none() {
+            return;
+        }
+        let mut open = true;
+        let mut go = false;
+        let mut cancel = false;
+        egui::Window::new("Clone")
+            .id(egui::Id::unique("clone-table"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                let Some(dialog) = self.clone_dialog.as_mut() else {
+                    return;
+                };
+                ui.label(format!("New name for {}", dialog.table));
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut dialog.name)
+                        .desired_width(320.0)
+                        .font(theme::mono(13.0)),
+                );
+                ui.add_space(6.0);
+                ui.checkbox(&mut dialog.include_data, "Include data");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if ui
+                        .add_enabled(!self.read_only, egui::Button::new("Clone"))
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                });
+            });
+        if cancel || !open {
+            self.clone_dialog = None;
+        } else if go {
+            self.run_clone();
+        }
+    }
+
+    fn show_destructive_dialog(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.destructive.as_ref().map(|dialog| dialog.action) else {
+            return;
+        };
+        let title = match action {
+            DestructiveAction::Truncate => "Truncate",
+            DestructiveAction::Delete => "Delete",
+        };
+        let mut open = true;
+        let mut go = false;
+        let mut cancel = false;
+        egui::Window::new(title)
+            .id(egui::Id::unique(("destructive", title)))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                let Some(dialog) = self.destructive.as_mut() else {
+                    return;
+                };
+                let pal = theme::palette(ui.visuals().dark_mode);
+                ui.label("This runs the statement below.");
+                if dialog.engine == EngineKind::Postgres {
+                    ui.checkbox(&mut dialog.cascade, "CASCADE");
+                }
+                let sql = destructive_sql(dialog);
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(pal.input)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(sql)
+                                    .font(theme::mono(12.5))
+                                    .color(pal.text),
+                            );
+                        });
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if ui
+                        .add_enabled(!self.read_only, egui::Button::new(title))
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                });
+            });
+        if cancel || !open {
+            self.destructive = None;
+        } else if go {
+            self.run_destructive();
+        }
+    }
+}
+
+enum ItemLive {
+    Connecting,
+    Connected,
+    Failed(String),
+}
+
+enum NewItem {
+    None,
+    Table,
+    View,
+    Function,
+    Group,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateKind {
+    Table,
+    View,
+    Function,
+}
+
+fn function_create_enabled(engine: EngineKind) -> bool {
+    engine != EngineKind::Sqlite
+}
+
+fn create_template(engine: EngineKind, kind: CreateKind, schema: &str) -> String {
+    let object = match kind {
+        CreateKind::Table => "new_table",
+        CreateKind::View => "new_view",
+        CreateKind::Function => "new_function",
+    };
+    let qualify = |ident: &str| {
+        qualified_name(engine, schema, ident).unwrap_or_else(|_| ident.to_string())
+    };
+    let qualified = qualify(object);
+    match kind {
+        CreateKind::Table => {
+            let (id_ty, name_ty) = match engine {
+                EngineKind::Mysql => ("BIGINT NOT NULL PRIMARY KEY", "VARCHAR(255)"),
+                EngineKind::Postgres => ("integer PRIMARY KEY", "text"),
+                EngineKind::Sqlite => ("INTEGER PRIMARY KEY", "TEXT"),
+            };
+            format!("CREATE TABLE {qualified} (\n    id {id_ty},\n    name {name_ty}\n);")
+        }
+        CreateKind::View => {
+            let source = qualify("new_table");
+            format!("CREATE VIEW {qualified} AS\nSELECT\n    *\nFROM\n    {source};")
+        }
+        CreateKind::Function => match engine {
+            EngineKind::Postgres => format!(
+                "CREATE OR REPLACE FUNCTION {qualified}()\nRETURNS text\nLANGUAGE sql\nAS $$\nSELECT 'ok';\n$$;"
+            ),
+            EngineKind::Mysql => format!(
+                "CREATE FUNCTION {qualified}()\nRETURNS VARCHAR(255)\nDETERMINISTIC\nBEGIN\n    RETURN 'ok';\nEND;"
+            ),
+            EngineKind::Sqlite => String::new(),
+        },
+    }
+}
+
+fn format_log_block(at: &str, sql: &str) -> String {
+    let body = if sql.trim_start().starts_with("--") {
+        sql.trim().to_string()
+    } else {
+        super::beautify_sql(sql)
+    };
+    format!("-- {at}\n{body}")
+}
+
+fn menu_row(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    if !enabled {
+        let pal = theme::palette(ui.visuals().dark_mode);
+        let width = ui.available_width().max(220.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::hover());
+        ui.painter().text(
+            rect.left_center() + egui::vec2(10.0, 0.0),
+            Align2::LEFT_CENTER,
+            label,
+            theme::ui(13.0),
+            pal.text_faint,
+        );
+        return false;
+    }
+    overflow_row(ui, label).clicked()
+}
+
+fn group_header(ui: &mut egui::Ui, title: &str, open: bool) -> bool {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), pal.hover);
+    }
+    let chevron = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    icons::paint(
+        ui.painter(),
+        Rect::from_min_size(rect.min + egui::vec2(2.0, 4.0), egui::vec2(16.0, 16.0)),
+        chevron,
+        pal.text_faint,
+    );
+    ui.painter().text(
+        rect.left_center() + egui::vec2(22.0, 0.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::semi(12.0),
+        pal.text,
+    );
+    if response.clicked() {
+        !open
+    } else {
+        open
+    }
+}
+
+enum FieldAction {
+    Set(String, table_sql::PendingValue),
+    Copy(String),
+    Open(String, String),
+}
+
+struct FieldRow {
+    name: String,
+    type_name: String,
+    draft: String,
+    hint: String,
+    copy: String,
+    dirty: bool,
+    multiline: bool,
+    temporal: bool,
+    hidden_null: bool,
+}
+
+enum OverflowAction {
+    None,
+    Backup,
+    Restore,
+    Cancel,
+    Users,
+    Overview,
+    Customize,
+}
+
+fn overflow_row(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let width = ui.available_width().max(240.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), pal.accent);
+    }
+    ui.painter().text(
+        rect.left_center() + egui::vec2(10.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        theme::ui(13.0),
+        if response.hovered() {
+            Color32::WHITE
+        } else {
+            pal.text
+        },
+    );
+    response
+}
+
+fn overflow_separator(ui: &mut egui::Ui) {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    ui.add_space(4.0);
+    let rect = ui.available_rect_before_wrap();
+    let (line, _) = ui.allocate_exact_size(egui::vec2(rect.width(), 1.0), Sense::hover());
+    ui.painter().hline(
+        line.x_range().shrink(8.0),
+        line.center().y,
+        Stroke::new(1.0, pal.separator),
+    );
+    ui.add_space(4.0);
 }
 
 fn paint_table_meta(
@@ -1819,11 +3328,12 @@ fn pager_control(ui: &mut egui::Ui, can_prev: bool, can_next: bool, gear_open: b
 
 fn mode_control(ui: &mut egui::Ui, current: TableMode) -> Option<TableMode> {
     let pal = theme::palette(ui.visuals().dark_mode);
-    let modes = [TableMode::Data, TableMode::Structure, TableMode::Index];
-    let labels = ["Data", "Structure", "Index"];
+    let modes = [TableMode::Data, TableMode::Structure];
+    let labels = ["Data", "Structure"];
     let height = 28.0;
-    let seg = 88.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(seg * 3.0, height), Sense::hover());
+    let seg = 96.0;
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(seg * modes.len() as f32, height), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(8), pal.input);
     let mut picked = None;
@@ -1965,82 +3475,123 @@ fn strip_button(ui: &mut egui::Ui, label: &str, primary: bool) -> egui::Response
     response
 }
 
-fn status_pill(ui: &mut egui::Ui, text: &str, production: bool, pal: Palette) {
-    let (fill, fg, stroke) = if production {
-        (pal.production_bg, pal.production_text, pal.production)
+fn paint_status_pill(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    production: bool,
+    pal: Palette,
+) {
+    let (fill, fg) = if production {
+        (pal.production_bg, pal.production_text)
     } else {
-        (pal.input, pal.text_muted, pal.separator)
+        (pal.elevated, pal.text)
     };
-    let rect = ui.max_rect();
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::RADIUS_PILL), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(theme::RADIUS_PILL),
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
-    );
-    let mut painter = ui.painter().clone();
-    painter.set_clip_rect(rect.shrink2(egui::vec2(10.0, 2.0)));
+    let mut painter = painter.clone();
+    painter.shrink_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), fill);
+    painter.shrink_clip_rect(rect.shrink2(egui::vec2(10.0, 2.0)));
     painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+        rect.left_center() + egui::vec2(10.0, 0.0),
+        Align2::LEFT_CENTER,
         text,
-        theme::ui(11.5),
+        theme::mono(12.0),
         fg,
     );
 }
 
-fn pill_text(config: &ConnectionConfig, state: Option<&LiveState>, object: Option<&str>) -> String {
+/// `PRODUCTION | MySQL 8.0.42 : TLSv1.3 : user : database : table`
+fn pill_text(
+    config: &ConnectionConfig,
+    version: Option<String>,
+    tls: Option<String>,
+    object: Option<&str>,
+) -> String {
     let env = config.environment.label().to_ascii_uppercase();
     let engine = match config.engine {
         EngineKind::Postgres => "PostgreSQL",
         EngineKind::Mysql => "MySQL",
         EngineKind::Sqlite => "SQLite",
     };
-    let place = match config.engine {
-        EngineKind::Sqlite => file_name(&config.file_path),
-        EngineKind::Postgres | EngineKind::Mysql => {
-            let host = if config.port == 0 {
-                config.host.clone()
-            } else {
-                format!("{}:{}", config.host, config.port)
-            };
-            if config.database.is_empty() {
-                host
-            } else {
-                format!("{host} : {}", config.database)
-            }
-        }
+    let engine = match version.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some(version) => format!("{engine} {version}"),
+        None => engine.to_string(),
     };
-    let tls = match (config.engine, config.ssl_mode) {
-        (EngineKind::Sqlite, _) => None,
-        (_, SslMode::Require) => Some("TLS"),
-        (_, SslMode::Prefer) => Some("TLS prefer"),
-        (_, SslMode::Disable) => Some("no TLS"),
-    };
-    let mut text = format!("{env} | {engine} : {place}");
-    if let Some(tls) = tls {
-        text.push_str(" : ");
-        text.push_str(tls);
+    let mut parts = vec![engine];
+    if let Some(tls) = tls.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        parts.push(tls.to_string());
     }
-    match state {
-        Some(LiveState::Connecting) => text.push_str(" : connecting"),
-        Some(LiveState::Failed(_)) => text.push_str(" : failed"),
-        Some(LiveState::Connected) | None => {}
+    if config.engine != EngineKind::Sqlite {
+        let user = config.username.trim();
+        if !user.is_empty() {
+            parts.push(user.to_string());
+        }
+    }
+    let database = match config.engine {
+        EngineKind::Sqlite => file_name(&config.file_path),
+        EngineKind::Postgres | EngineKind::Mysql => config.database.trim().to_string(),
+    };
+    if !database.is_empty() && database != "sqlite" {
+        parts.push(database);
     }
     if let Some(object) = object.map(str::trim).filter(|name| !name.is_empty()) {
-        text.push_str(" : ");
-        text.push_str(object);
+        parts.push(object.to_string());
     }
-    text
+    format!("{env} | {}", parts.join(" : "))
+}
+
+fn footer_status(
+    selected_count: usize,
+    offset: u64,
+    row_count: usize,
+    row_total: Option<u64>,
+) -> String {
+    let total = row_total.unwrap_or(offset + row_count as u64);
+    if selected_count > 0 {
+        format!("{selected_count} of {total} rows selected")
+    } else if row_count == 0 {
+        format!("0 of {total} rows")
+    } else {
+        let start = offset + 1;
+        let end = offset + row_count as u64;
+        format!("{start}-{end} of {total} rows")
+    }
+}
+
+fn cell_overlay(
+    result: Option<&tablex_core::ResultSet>,
+    pending: &std::collections::HashMap<usize, std::collections::HashMap<String, table_sql::PendingValue>>,
+) -> (
+    std::collections::HashSet<(usize, usize)>,
+    std::collections::HashMap<(usize, usize), CellValue>,
+) {
+    let mut dirty = std::collections::HashSet::new();
+    let mut overlay = std::collections::HashMap::new();
+    let Some(result) = result else {
+        return (dirty, overlay);
+    };
+    for (row, cells) in pending {
+        for (name, value) in cells {
+            let Some(column) = result.columns.iter().position(|column| &column.name == name) else {
+                continue;
+            };
+            dirty.insert((*row, column));
+            let shown = match value {
+                table_sql::PendingValue::Null => CellValue::Null,
+                table_sql::PendingValue::Text(text) => CellValue::Text(text.clone()),
+                table_sql::PendingValue::Default => CellValue::Text("DEFAULT".into()),
+                table_sql::PendingValue::Now => CellValue::Text("NOW()".into()),
+            };
+            overlay.insert((*row, column), shown);
+        }
+    }
+    (dirty, overlay)
 }
 
 fn segmented(ui: &mut egui::Ui, current: SidebarTab) -> Option<SidebarTab> {
     let pal = theme::palette(ui.visuals().dark_mode);
     let tabs = [SidebarTab::Items, SidebarTab::Queries, SidebarTab::History];
     let labels = ["Items", "Queries", "History"];
-    let icons = [Icon::Table, Icon::Query, Icon::History];
     let width = ui.available_width();
     let height = 28.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
@@ -2071,20 +3622,13 @@ fn segmented(ui: &mut egui::Ui, current: SidebarTab) -> Option<SidebarTab> {
         } else {
             pal.text_muted
         };
-        icons::paint(
-            ui.painter(),
-            Rect::from_min_size(
-                seg.min + egui::vec2(6.0, (seg.height() - 14.0) * 0.5),
-                egui::vec2(14.0, 14.0),
-            ),
-            icons[index],
-            color,
-        );
-        ui.painter().text(
-            seg.left_center() + egui::vec2(22.0, 0.0),
-            Align2::LEFT_CENTER,
+        let mut painter = ui.painter().clone();
+        painter.shrink_clip_rect(seg);
+        painter.text(
+            seg.center(),
+            Align2::CENTER_CENTER,
             labels[index],
-            theme::semi(11.5),
+            theme::ui(12.0),
             color,
         );
         if response.clicked() {
@@ -2094,29 +3638,368 @@ fn segmented(ui: &mut egui::Ui, current: SidebarTab) -> Option<SidebarTab> {
     clicked
 }
 
-fn tab_chip(ui: &mut egui::Ui, title: &str, selected: bool) -> egui::Response {
-    let pal = theme::palette(ui.visuals().dark_mode);
-    let font = theme::ui(12.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(title.to_owned(), font.clone(), pal.text);
-    let width = galley.size().x + 18.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), Sense::click());
-    if selected {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), pal.canvas);
-        ui.painter()
-            .hline(rect.x_range(), rect.bottom(), Stroke::new(2.0, pal.accent));
-    } else if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), pal.hover);
+#[derive(Clone, PartialEq)]
+enum ItemAction {
+    None,
+    OpenNew(String, String),
+    OpenStructure(String, String),
+    Overview(String, String, RelationKind),
+    CopyNames,
+    Pin(String, String),
+    ExportTables(String, String),
+    ExportColumns(String, String),
+    ImportCsv(String, String),
+    ImportDump,
+    New(CreateKind),
+    NewGroup,
+    CopyCreation(String, String, RelationKind),
+    CopyDrop(String, String, RelationKind),
+    CopyTruncate(String, String),
+    CopyLaravel(String, String),
+    Clone(String, String),
+    Truncate,
+    Delete,
+    Diagram,
+}
+
+fn paint_relation(
+    ui: &mut egui::Ui,
+    schema: &str,
+    name: &str,
+    label: &str,
+    kind: RelationKind,
+    icon: Icon,
+    active: &Option<(String, String)>,
+    pins: &[(String, String)],
+    order: &[SidebarItem],
+    engine: Option<EngineKind>,
+    read_only: bool,
+    selection: &mut Vec<SidebarItem>,
+    anchor: &mut Option<(String, String)>,
+    open_relation: &mut Option<(String, String)>,
+    menu_action: &mut ItemAction,
+) {
+    let selected = selection.iter().any(|item| item.same(schema, name));
+    let on = if selection.is_empty() {
+        active
+            .as_ref()
+            .is_some_and(|(active_schema, active_name)| active_schema == schema && active_name == name)
+    } else {
+        selected
+    };
+    let response = relation_row(ui, icon, label, on);
+    let item = SidebarItem {
+        schema: schema.to_string(),
+        name: name.to_string(),
+        kind,
+    };
+    if response.clicked() {
+        let mods = ui.input(|input| input.modifiers);
+        if mods.command {
+            if let Some(index) = selection.iter().position(|row| row.same(schema, name)) {
+                selection.remove(index);
+            } else {
+                selection.push(item.clone());
+            }
+            *anchor = Some((schema.to_string(), name.to_string()));
+        } else if mods.shift {
+            if let Some((anchor_schema, anchor_name)) = anchor.clone() {
+                let from = order
+                    .iter()
+                    .position(|row| row.same(&anchor_schema, &anchor_name));
+                let to = order.iter().position(|row| row.same(schema, name));
+                if let (Some(from), Some(to)) = (from, to) {
+                    let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
+                    *selection = order[lo..=hi].to_vec();
+                }
+            } else {
+                *selection = vec![item.clone()];
+                *anchor = Some((schema.to_string(), name.to_string()));
+            }
+        } else {
+            *selection = vec![item.clone()];
+            *anchor = Some((schema.to_string(), name.to_string()));
+            *open_relation = Some((schema.to_string(), name.to_string()));
+        }
     }
-    ui.painter().galley(
-        rect.left_center() + egui::vec2(8.0, -galley.size().y * 0.5),
-        galley,
-        pal.text,
+    if response.secondary_clicked() && !selection.iter().any(|row| row.same(schema, name)) {
+        *selection = vec![item.clone()];
+        *anchor = Some((schema.to_string(), name.to_string()));
+    }
+    let pinned = pins
+        .iter()
+        .any(|(pinned_schema, pinned_name)| pinned_schema == schema && pinned_name == name);
+    let chosen = selection.clone();
+    let functions_on = engine.is_some_and(function_create_enabled);
+    egui::Popup::context_menu(&response).width(280.0).show(|ui| {
+        ui.set_min_width(260.0);
+        ui.spacing_mut().item_spacing.y = 1.0;
+        let action = item_menu(ui, &item, &chosen, pinned, read_only, functions_on);
+        if action != ItemAction::None {
+            *menu_action = action;
+        }
+    });
+}
+
+fn item_menu(
+    ui: &mut egui::Ui,
+    target: &SidebarItem,
+    selection: &[SidebarItem],
+    pinned: bool,
+    read_only: bool,
+    functions_on: bool,
+) -> ItemAction {
+    let mut action = ItemAction::None;
+    if menu_row(ui, "Open in new tab", true) {
+        ui.close();
+        action = ItemAction::OpenNew(target.schema.clone(), target.name.clone());
+    }
+    if menu_row(ui, "Open structure", true) {
+        ui.close();
+        action = ItemAction::OpenStructure(target.schema.clone(), target.name.clone());
+    }
+    overflow_separator(ui);
+    if menu_row(ui, "Item overview", true) {
+        ui.close();
+        action = ItemAction::Overview(target.schema.clone(), target.name.clone(), target.kind);
+    }
+    overflow_separator(ui);
+    if menu_row(ui, "Copy name", true) {
+        ui.close();
+        action = ItemAction::CopyNames;
+    }
+    overflow_separator(ui);
+    let pin_label = if pinned { "Unpin" } else { "Pin to top" };
+    if menu_row(ui, pin_label, true) {
+        ui.close();
+        action = ItemAction::Pin(target.schema.clone(), target.name.clone());
+    }
+    overflow_separator(ui);
+    action = submenu(ui, "Export", 460.0, action, |ui, action| {
+        if menu_row_hint(ui, "Export Tables…", export_shortcut(), true) {
+            ui.close();
+            *action = ItemAction::ExportTables(target.schema.clone(), target.name.clone());
+        }
+        if menu_row(ui, "Export this Table with Column Selection…", true) {
+            ui.close();
+            *action = ItemAction::ExportColumns(target.schema.clone(), target.name.clone());
+        }
+    });
+    action = submenu(ui, "Import", 220.0, action, |ui, action| {
+        if menu_row(ui, "From CSV…", true) {
+            ui.close();
+            *action = ItemAction::ImportCsv(target.schema.clone(), target.name.clone());
+        }
+        if menu_row(ui, "From SQL Dump…", true) {
+            ui.close();
+            *action = ItemAction::ImportDump;
+        }
+    });
+    overflow_separator(ui);
+    action = submenu(ui, "New", 220.0, action, |ui, action| {
+        if menu_row(ui, "Table", true) {
+            ui.close();
+            *action = ItemAction::New(CreateKind::Table);
+        }
+        if menu_row(ui, "View", true) {
+            ui.close();
+            *action = ItemAction::New(CreateKind::View);
+        }
+        if menu_row(ui, "Function/Procedure", functions_on) {
+            ui.close();
+            *action = ItemAction::New(CreateKind::Function);
+        }
+        overflow_separator(ui);
+        if menu_row(ui, "New Group", true) {
+            ui.close();
+            *action = ItemAction::NewGroup;
+        }
+    });
+    action = submenu(ui, "Copy Script As", 220.0, action, |ui, action| {
+        if menu_row(ui, "CREATION", true) {
+            ui.close();
+            *action = ItemAction::CopyCreation(
+                target.schema.clone(),
+                target.name.clone(),
+                target.kind,
+            );
+        }
+        if menu_row(ui, "DROP", true) {
+            ui.close();
+            *action = ItemAction::CopyDrop(target.schema.clone(), target.name.clone(), target.kind);
+        }
+        if menu_row(ui, "TRUNCATE", true) {
+            ui.close();
+            *action = ItemAction::CopyTruncate(target.schema.clone(), target.name.clone());
+        }
+        overflow_separator(ui);
+        if menu_row(ui, "Laravel Migration", true) {
+            ui.close();
+            *action = ItemAction::CopyLaravel(target.schema.clone(), target.name.clone());
+        }
+    });
+    overflow_separator(ui);
+    let can_clone = !read_only && target.kind != RelationKind::View;
+    if menu_row(ui, "Clone…", can_clone) {
+        ui.close();
+        action = ItemAction::Clone(target.schema.clone(), target.name.clone());
+    }
+    let can_truncate =
+        !read_only && selection.iter().any(|item| item.kind != RelationKind::View);
+    if menu_row_hint(ui, "Truncate…", truncate_shortcut(), can_truncate) {
+        ui.close();
+        action = ItemAction::Truncate;
+    }
+    if menu_row_hint(ui, "Delete…", delete_shortcut(), !read_only) {
+        ui.close();
+        action = ItemAction::Delete;
+    }
+    overflow_separator(ui);
+    submenu(ui, "Generate diagram", 220.0, action, |ui, action| {
+        if menu_row(ui, "ER diagram", true) {
+            ui.close();
+            *action = ItemAction::Diagram;
+        }
+    })
+}
+
+fn submenu(
+    ui: &mut egui::Ui,
+    label: &str,
+    min_width: f32,
+    action: ItemAction,
+    contents: impl FnOnce(&mut egui::Ui, &mut ItemAction),
+) -> ItemAction {
+    let mut action = action;
+    let response = submenu_row(ui, label);
+    egui::menu::SubMenu::new().show(ui, &response, |ui| {
+        ui.set_min_width(min_width);
+        ui.spacing_mut().item_spacing.y = 1.0;
+        contents(ui, &mut action);
+    });
+    action
+}
+
+fn export_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⇧⌘E"
+    } else {
+        "Shift+Ctrl+E"
+    }
+}
+
+fn submenu_row(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let width = ui.available_width().max(240.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), pal.accent);
+    }
+    let color = if response.hovered() {
+        Color32::WHITE
+    } else {
+        pal.text
+    };
+    ui.painter().text(
+        rect.left_center() + egui::vec2(10.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        theme::ui(13.0),
+        color,
+    );
+    ui.painter().text(
+        rect.right_center() - egui::vec2(12.0, 0.0),
+        Align2::RIGHT_CENTER,
+        "›",
+        theme::ui(14.0),
+        color,
     );
     response
+}
+
+fn menu_row_hint(ui: &mut egui::Ui, label: &str, hint: &str, enabled: bool) -> bool {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let width = ui.available_width().max(240.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), sense);
+    let hot = enabled && response.hovered();
+    if hot {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), pal.accent);
+    }
+    let color = if !enabled {
+        pal.text_faint
+    } else if hot {
+        Color32::WHITE
+    } else {
+        pal.text
+    };
+    ui.painter().text(
+        rect.left_center() + egui::vec2(10.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        theme::ui(13.0),
+        color,
+    );
+    let hint_color = if hot { Color32::WHITE } else { pal.text_muted };
+    ui.painter().text(
+        rect.right_center() - egui::vec2(12.0, 0.0),
+        Align2::RIGHT_CENTER,
+        hint,
+        theme::ui(12.0),
+        hint_color,
+    );
+    enabled && response.clicked()
+}
+
+fn truncate_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌥⌫"
+    } else {
+        "Alt+Del"
+    }
+}
+
+fn delete_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘⌫"
+    } else {
+        "Ctrl+Del"
+    }
+}
+
+fn destructive_sql(dialog: &super::DestructiveDialog) -> String {
+    dialog
+        .items
+        .iter()
+        .filter_map(|item| match dialog.action {
+            DestructiveAction::Truncate => {
+                scripts::truncate_script(dialog.engine, &item.schema, &item.name, dialog.cascade).ok()
+            }
+            DestructiveAction::Delete => scripts::drop_script(
+                dialog.engine,
+                &item.schema,
+                &item.name,
+                item.kind,
+                dialog.cascade,
+            )
+            .ok(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn overview_line(ui: &mut egui::Ui, label: &str, value: &str) {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(label)
+                .color(pal.text_muted)
+                .size(12.0),
+        );
+        ui.label(egui::RichText::new(value).color(pal.text).size(13.0));
+    });
 }
 
 fn relation_row(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
@@ -2134,14 +4017,19 @@ fn relation_row(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> e
         ui.painter()
             .rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
     }
-    icons::paint(
-        ui.painter(),
-        Rect::from_min_size(rect.min + egui::vec2(18.0, 3.0), egui::vec2(16.0, 16.0)),
-        icon,
-        if selected { pal.accent } else { pal.text_muted },
-    );
     let mut painter = ui.painter().clone();
-    painter.set_clip_rect(rect.shrink2(egui::vec2(38.0, 0.0)));
+    painter.shrink_clip_rect(rect);
+    let icon_rect = Rect::from_min_size(
+        rect.min + egui::vec2(18.0, (rect.height() - 16.0) * 0.5),
+        egui::vec2(16.0, 16.0),
+    );
+    let icon_color = if selected || matches!(icon, Icon::Table) {
+        pal.accent
+    } else {
+        pal.text_muted
+    };
+    icons::paint(&painter, icon_rect, icon, icon_color);
+    painter.shrink_clip_rect(rect.shrink2(egui::vec2(38.0, 0.0)));
     painter.text(
         rect.left_center() + egui::vec2(38.0, 0.0),
         Align2::LEFT_CENTER,
@@ -2150,4 +4038,116 @@ fn relation_row(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> e
         pal.text,
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tablex_core::Environment;
+
+    #[test]
+    fn pill_joins_engine_tls_user_database_and_table() {
+        let mut config = ConnectionConfig::new("prod", EngineKind::Mysql);
+        config.environment = Environment::Production;
+        config.username = "user".into();
+        config.database = "database".into();
+        let text = pill_text(
+            &config,
+            Some("8.0.42".into()),
+            Some("TLSv1.3".into()),
+            Some("table"),
+        );
+        assert_eq!(
+            text,
+            "PRODUCTION | MySQL 8.0.42 : TLSv1.3 : user : database : table"
+        );
+    }
+
+    #[test]
+    fn footer_count_follows_selection() {
+        assert_eq!(footer_status(1, 0, 62, Some(62)), "1 of 62 rows selected");
+        assert_eq!(footer_status(3, 0, 62, Some(62)), "3 of 62 rows selected");
+        assert_eq!(footer_status(0, 0, 300, Some(553)), "1-300 of 553 rows");
+        assert_eq!(footer_status(0, 0, 0, Some(10)), "0 of 10 rows");
+    }
+
+    #[test]
+    fn scrolled_relation_label_stays_under_the_chrome() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(480.0, 320.0),
+            )),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(raw, |ui| {
+            let area = ui.max_rect();
+            let chrome_bottom = area.top() + 48.0;
+            let body = Rect::from_min_max(egui::pos2(area.left(), chrome_bottom), area.max);
+            let mut host = ui.new_child(UiBuilder::new().max_rect(body));
+            host.shrink_clip_rect(body);
+            let escaped = Rect::from_min_max(
+                egui::pos2(body.left(), body.top() - 36.0),
+                egui::pos2(body.right(), body.top() + 8.0),
+            );
+            let mut row_ui = host.new_child(UiBuilder::new().max_rect(escaped));
+            let _ = relation_row(&mut row_ui, Icon::Table, "schema.customers", true);
+        });
+        let mut saw = false;
+        for clipped in &full.shapes {
+            if shape_has_label(&clipped.shape, "schema.customers") {
+                saw = true;
+                assert!(
+                    clipped.clip_rect.top() + 0.5 >= 48.0,
+                    "row text escaped the sidebar clip: {:?}",
+                    clipped.clip_rect
+                );
+            }
+        }
+        assert!(saw, "expected the relation label to be painted");
+        full.textures_delta.clear();
+    }
+
+    #[test]
+    fn create_templates_follow_the_engine() {
+        let sqlite = create_template(EngineKind::Sqlite, CreateKind::Table, "main");
+        assert!(sqlite.starts_with("CREATE TABLE \"new_table\""));
+        assert!(!sqlite.contains("main."));
+        assert!(sqlite.contains("INTEGER PRIMARY KEY"));
+
+        let view = create_template(EngineKind::Mysql, CreateKind::View, "shop");
+        assert!(view.contains("CREATE VIEW `shop`.`new_view`"));
+        assert!(view.contains("FROM\n    `shop`.`new_table`"));
+
+        let function = create_template(EngineKind::Postgres, CreateKind::Function, "public");
+        assert!(function.contains("CREATE OR REPLACE FUNCTION \"public\".\"new_function\"()"));
+        assert!(function.contains("LANGUAGE sql"));
+        assert!(create_template(EngineKind::Sqlite, CreateKind::Function, "main").is_empty());
+    }
+
+    #[test]
+    fn sqlite_function_item_is_disabled() {
+        assert!(!function_create_enabled(EngineKind::Sqlite));
+        assert!(function_create_enabled(EngineKind::Mysql));
+        assert!(function_create_enabled(EngineKind::Postgres));
+    }
+
+    #[test]
+    fn log_block_indents_under_a_timestamp() {
+        let block = format_log_block("2026-10-20 00:26:12.8130", "select a from t where id = 1");
+        assert!(block.starts_with("-- 2026-10-20 00:26:12.8130\n"));
+        assert!(block.contains("SELECT\n    a\nFROM"));
+        assert!(block.contains("WHERE\n    id = 1"));
+        let error = format_log_block("2026-10-20 00:26:12.8130", "-- no such table");
+        assert_eq!(error, "-- 2026-10-20 00:26:12.8130\n-- no such table");
+    }
+
+    fn shape_has_label(shape: &egui::Shape, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.text().contains(needle),
+            egui::Shape::Vec(list) => list.iter().any(|shape| shape_has_label(shape, needle)),
+            _ => false,
+        }
+    }
 }

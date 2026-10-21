@@ -19,8 +19,8 @@ pub use driver::DatabaseSession;
 pub use error::{redact_secret, Error, Result};
 pub use import::{
     detect_delimiter, parse_delimited, read_delimited_file, script_for, sheet_from_cells,
-    split_statements, ImportAction, ImportScript, ParsedSheet, SourceKind, TableMapping,
-    IMPORT_ROW_CAP,
+    split_sql_dump, split_statements, ImportAction, ImportScript, ParsedSheet, SourceKind, SqlPiece,
+    TableMapping, IMPORT_ROW_CAP,
 };
 pub use quote::{qualified_name, quote_ident, select_page_sql};
 pub use result::{

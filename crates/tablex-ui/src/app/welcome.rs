@@ -410,7 +410,7 @@ fn connection_row(ui: &mut egui::Ui, row: &ConnRow, selected: bool) -> egui::Res
         rect.min + egui::vec2(50.0, 28.0),
         rect.max + egui::vec2(-12.0, 0.0),
     );
-    sub.set_clip_rect(sub_rect);
+    sub.shrink_clip_rect(sub_rect);
     sub.text(
         sub_rect.left_top(),
         Align2::LEFT_TOP,

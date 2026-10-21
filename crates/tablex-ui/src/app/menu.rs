@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use super::{Screen, TabKind, TableMode, TableXApp};
 
-#[derive(Clone)]
-enum MenuAction {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum MenuAction {
     Open,
     OpenRecent(Uuid),
     SaveAs,
@@ -79,23 +79,188 @@ enum MenuAction {
     NextWorkspace,
     PrevWorkspace,
     SplitRight,
+    Settings,
+}
+
+impl MenuAction {
+    pub(super) fn id(&self) -> String {
+        match self {
+            Self::Open => "open",
+            Self::OpenRecent(id) => return format!("open-recent:{id}"),
+            Self::SaveAs => "save-as",
+            Self::NewWorkspace => "new-workspace",
+            Self::NewSql => "new-sql",
+            Self::Backup => "backup",
+            Self::Restore => "restore",
+            Self::ExportTables => "export-tables",
+            Self::ExportColumns => "export-columns",
+            Self::ImportCsv => "import-csv",
+            Self::ImportJson => "import-json",
+            Self::ImportSql => "import-sql",
+            Self::Close => "close",
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+            Self::Commit => "commit",
+            Self::Discard => "discard",
+            Self::Preview => "preview",
+            Self::AddRow => "add-row",
+            Self::Duplicate => "duplicate",
+            Self::Cut => "cut",
+            Self::Copy => "copy",
+            Self::CopyCells => "copy-cells",
+            Self::Paste => "paste",
+            Self::PasteCells => "paste-cells",
+            Self::Delete => "delete",
+            Self::SelectAll => "select-all",
+            Self::LineComment => "line-comment",
+            Self::BlockComment => "block-comment",
+            Self::FontUp => "font-up",
+            Self::FontDown => "font-down",
+            Self::Find => "find",
+            Self::FindReplace => "find-replace",
+            Self::FindNext => "find-next",
+            Self::FindPrev => "find-prev",
+            Self::FindItems => "find-items",
+            Self::ToggleLeft => "toggle-left",
+            Self::ToggleRight => "toggle-right",
+            Self::ToggleBottom => "toggle-bottom",
+            Self::ToggleResults => "toggle-results",
+            Self::FullScreen => "full-screen",
+            Self::NewConnection => "new-connection",
+            Self::EditConnection => "edit-connection",
+            Self::OpenDatabase => "open-database",
+            Self::OpenConnection => "open-connection",
+            Self::RunCurrent => "run-current",
+            Self::RunAll => "run-all",
+            Self::Encoding => "encoding",
+            Self::ReloadWorkspace => "reload-workspace",
+            Self::ReloadTab => "reload-tab",
+            Self::Reconnect => "reconnect",
+            Self::Disconnect => "disconnect",
+            Self::OpenAnything => "open-anything",
+            Self::NewTab => "new-tab",
+            Self::CloseTab => "close-tab",
+            Self::ShowData => "show-data",
+            Self::ShowStructure => "show-structure",
+            Self::NextPane => "next-pane",
+            Self::PrevPane => "prev-pane",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::NextTab => "next-tab",
+            Self::PrevTab => "prev-tab",
+            Self::SelectTab(index) => return format!("select-tab:{index}"),
+            Self::NextWorkspace => "next-workspace",
+            Self::PrevWorkspace => "prev-workspace",
+            Self::SplitRight => "split-right",
+            Self::Settings => "settings",
+        }
+        .to_string()
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        if let Some(rest) = id.strip_prefix("open-recent:") {
+            return uuid::Uuid::parse_str(rest).ok().map(Self::OpenRecent);
+        }
+        if let Some(rest) = id.strip_prefix("select-tab:") {
+            return rest.parse().ok().map(Self::SelectTab);
+        }
+        Some(match id {
+            "open" => Self::Open,
+            "save-as" => Self::SaveAs,
+            "new-workspace" => Self::NewWorkspace,
+            "new-sql" => Self::NewSql,
+            "backup" => Self::Backup,
+            "restore" => Self::Restore,
+            "export-tables" => Self::ExportTables,
+            "export-columns" => Self::ExportColumns,
+            "import-csv" => Self::ImportCsv,
+            "import-json" => Self::ImportJson,
+            "import-sql" => Self::ImportSql,
+            "close" => Self::Close,
+            "undo" => Self::Undo,
+            "redo" => Self::Redo,
+            "commit" => Self::Commit,
+            "discard" => Self::Discard,
+            "preview" => Self::Preview,
+            "add-row" => Self::AddRow,
+            "duplicate" => Self::Duplicate,
+            "cut" => Self::Cut,
+            "copy" => Self::Copy,
+            "copy-cells" => Self::CopyCells,
+            "paste" => Self::Paste,
+            "paste-cells" => Self::PasteCells,
+            "delete" => Self::Delete,
+            "select-all" => Self::SelectAll,
+            "line-comment" => Self::LineComment,
+            "block-comment" => Self::BlockComment,
+            "font-up" => Self::FontUp,
+            "font-down" => Self::FontDown,
+            "find" => Self::Find,
+            "find-replace" => Self::FindReplace,
+            "find-next" => Self::FindNext,
+            "find-prev" => Self::FindPrev,
+            "find-items" => Self::FindItems,
+            "toggle-left" => Self::ToggleLeft,
+            "toggle-right" => Self::ToggleRight,
+            "toggle-bottom" => Self::ToggleBottom,
+            "toggle-results" => Self::ToggleResults,
+            "full-screen" => Self::FullScreen,
+            "new-connection" => Self::NewConnection,
+            "edit-connection" => Self::EditConnection,
+            "open-database" => Self::OpenDatabase,
+            "open-connection" => Self::OpenConnection,
+            "run-current" => Self::RunCurrent,
+            "run-all" => Self::RunAll,
+            "encoding" => Self::Encoding,
+            "reload-workspace" => Self::ReloadWorkspace,
+            "reload-tab" => Self::ReloadTab,
+            "reconnect" => Self::Reconnect,
+            "disconnect" => Self::Disconnect,
+            "open-anything" => Self::OpenAnything,
+            "new-tab" => Self::NewTab,
+            "close-tab" => Self::CloseTab,
+            "show-data" => Self::ShowData,
+            "show-structure" => Self::ShowStructure,
+            "next-pane" => Self::NextPane,
+            "prev-pane" => Self::PrevPane,
+            "back" => Self::Back,
+            "forward" => Self::Forward,
+            "next-tab" => Self::NextTab,
+            "prev-tab" => Self::PrevTab,
+            "next-workspace" => Self::NextWorkspace,
+            "prev-workspace" => Self::PrevWorkspace,
+            "split-right" => Self::SplitRight,
+            "settings" => Self::Settings,
+            _ => return None,
+        })
+    }
 }
 
 impl TableXApp {
     pub(super) fn show_menu_bar(&mut self, ui: &mut egui::Ui) {
-        let pal = crate::theme::palette(ui.visuals().dark_mode);
         let recent: Vec<(Uuid, String)> = self
             .recent
             .iter()
             .filter_map(|id| self.store.get(*id).map(|config| (*id, config.name.clone())))
             .collect();
-        let tab_count = self.tabs.len();
-        let show_sidebar = self.show_sidebar;
-        let show_inspector = self.show_inspector;
-        let show_log = self.show_log;
-        let show_results = self.show_results;
+        let model = super::menu_model::workspace_menu(
+            &recent,
+            self.tabs.len(),
+            self.show_sidebar,
+            self.show_inspector,
+            self.show_log,
+            self.show_results,
+        );
+        super::native_menu::sync(&model);
+        if let Some(action) = super::native_menu::poll() {
+            self.apply_menu(action);
+        }
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let pal = crate::theme::palette(ui.visuals().dark_mode);
         let mut action = None;
-
         egui::Panel::top("menu-bar")
             .resizable(false)
             .frame(
@@ -110,488 +275,14 @@ impl TableXApp {
                 ui.visuals_mut().widgets.hovered.weak_bg_fill = pal.hover;
                 ui.visuals_mut().widgets.active.weak_bg_fill = pal.hover;
                 egui::MenuBar::new().ui(ui, |ui| {
-                    ui.menu_button("File", |ui| {
-                        ui.set_min_width(280.0);
-                        pick(
-                            &mut action,
-                            ui,
-                            "Open…",
-                            Some(cmd(Key::O)),
-                            MenuAction::Open,
-                        );
-                        ui.menu_button("Open Recent", |ui| {
-                            ui.set_min_width(220.0);
-                            if recent.is_empty() {
-                                ui.add_enabled(false, egui::Button::new("No recent connections"));
-                            }
-                            for (id, name) in &recent {
-                                if ui.button(name).clicked() {
-                                    action = Some(MenuAction::OpenRecent(*id));
-                                    ui.close();
-                                }
-                            }
-                        });
-                        pick(
-                            &mut action,
-                            ui,
-                            "Save As…",
-                            Some(cmd_shift(Key::S)),
-                            MenuAction::SaveAs,
-                        );
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "New Workspace",
-                            Some(cmd(Key::N)),
-                            MenuAction::NewWorkspace,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "New SQL Viewer",
-                            Some(cmd_shift(Key::O)),
-                            MenuAction::NewSql,
-                        );
-                        ui.separator();
-                        pick(&mut action, ui, "Backup…", None, MenuAction::Backup);
-                        pick(&mut action, ui, "Restore…", None, MenuAction::Restore);
-                        ui.separator();
-                        ui.menu_button("Export", |ui| {
-                            ui.set_min_width(320.0);
-                            pick(
-                                &mut action,
-                                ui,
-                                "Export Tables…",
-                                Some(cmd_shift(Key::E)),
-                                MenuAction::ExportTables,
-                            );
-                            pick(
-                                &mut action,
-                                ui,
-                                "Export this Table with Column Selection…",
-                                None,
-                                MenuAction::ExportColumns,
-                            );
-                        });
-                        ui.menu_button("Import", |ui| {
-                            ui.set_min_width(220.0);
-                            pick(&mut action, ui, "From CSV…", None, MenuAction::ImportCsv);
-                            pick(&mut action, ui, "From JSON…", None, MenuAction::ImportJson);
-                            pick(
-                                &mut action,
-                                ui,
-                                "From SQL Dump…",
-                                None,
-                                MenuAction::ImportSql,
-                            );
-                        });
-                        ui.separator();
-                        pick(&mut action, ui, "Close", None, MenuAction::Close);
-                    });
-
-                    ui.menu_button("Edit", |ui| {
-                        ui.set_min_width(280.0);
-                        pick(&mut action, ui, "Undo", Some(cmd(Key::Z)), MenuAction::Undo);
-                        pick(
-                            &mut action,
-                            ui,
-                            "Redo",
-                            Some(cmd_shift(Key::Z)),
-                            MenuAction::Redo,
-                        );
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "Commit",
-                            Some(cmd(Key::S)),
-                            MenuAction::Commit,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Discard",
-                            Some(cmd_shift(Key::Delete)),
-                            MenuAction::Discard,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Preview",
-                            Some(cmd_shift(Key::P)),
-                            MenuAction::Preview,
-                        );
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "Add Row",
-                            Some(cmd(Key::I)),
-                            MenuAction::AddRow,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Duplicate Rows",
-                            Some(cmd(Key::D)),
-                            MenuAction::Duplicate,
-                        );
-                        ui.separator();
-                        pick(&mut action, ui, "Cut", Some(cmd(Key::X)), MenuAction::Cut);
-                        pick(&mut action, ui, "Copy", Some(cmd(Key::C)), MenuAction::Copy);
-                        pick(
-                            &mut action,
-                            ui,
-                            "Copy Selected Cells",
-                            Some(cmd_shift(Key::C)),
-                            MenuAction::CopyCells,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Paste",
-                            Some(cmd(Key::V)),
-                            MenuAction::Paste,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Paste to Selected Cells",
-                            Some(cmd_shift(Key::V)),
-                            MenuAction::PasteCells,
-                        );
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "Delete",
-                            Some(cmd(Key::Delete)),
-                            MenuAction::Delete,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Select All",
-                            Some(cmd(Key::A)),
-                            MenuAction::SelectAll,
-                        );
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "Toggle Line Comment",
-                            Some(cmd(Key::Slash)),
-                            MenuAction::LineComment,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Toggle Block Comment",
-                            Some(cmd_alt(Key::Slash)),
-                            MenuAction::BlockComment,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Increase Font Size",
-                            Some(cmd(Key::Equals)),
-                            MenuAction::FontUp,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Decrease Font Size",
-                            Some(cmd(Key::Minus)),
-                            MenuAction::FontDown,
-                        );
-                        ui.menu_button("Find", |ui| {
+                    for bar in model.iter().filter(|bar| !bar.system) {
+                        ui.menu_button(&bar.title, |ui| {
                             ui.set_min_width(280.0);
-                            pick(
-                                &mut action,
-                                ui,
-                                "Find…",
-                                Some(cmd(Key::F)),
-                                MenuAction::Find,
-                            );
-                            pick(
-                                &mut action,
-                                ui,
-                                "Find and Replace…",
-                                Some(cmd_alt(Key::F)),
-                                MenuAction::FindReplace,
-                            );
-                            pick(
-                                &mut action,
-                                ui,
-                                "Find Next",
-                                Some(cmd(Key::G)),
-                                MenuAction::FindNext,
-                            );
-                            pick(
-                                &mut action,
-                                ui,
-                                "Find Previous",
-                                Some(cmd_shift(Key::G)),
-                                MenuAction::FindPrev,
-                            );
-                            pick(
-                                &mut action,
-                                ui,
-                                "Find Items in left sidebar…",
-                                Some(cmd_shift(Key::F)),
-                                MenuAction::FindItems,
-                            );
+                            render_nodes(ui, &bar.items, &mut action);
                         });
-                    });
-
-                    ui.menu_button("View", |ui| {
-                        ui.set_min_width(300.0);
-                        pick(
-                            &mut action,
-                            ui,
-                            check_label(show_sidebar, "Toggle Left Sidebar"),
-                            Some(cmd(Key::Num0)),
-                            MenuAction::ToggleLeft,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            check_label(show_inspector, "Toggle Right Sidebar"),
-                            Some(bare(Key::Space)),
-                            MenuAction::ToggleRight,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            check_label(show_log, "Toggle Bottom Sidebar"),
-                            Some(ctrl_cmd(Key::C)),
-                            MenuAction::ToggleBottom,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            check_label(show_results, "Toggle Query Results Pane"),
-                            Some(bare_ctrl(Key::Backtick)),
-                            MenuAction::ToggleResults,
-                        );
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "Enter Full Screen",
-                            Some(fullscreen_shortcut()),
-                            MenuAction::FullScreen,
-                        );
-                    });
-
-                    ui.menu_button("Connection", |ui| {
-                        ui.set_min_width(280.0);
-                        pick(&mut action, ui, "New…", None, MenuAction::NewConnection);
-                        pick(&mut action, ui, "Edit…", None, MenuAction::EditConnection);
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "Open a Database…",
-                            Some(cmd(Key::K)),
-                            MenuAction::OpenDatabase,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Open a Connection…",
-                            Some(cmd_shift(Key::K)),
-                            MenuAction::OpenConnection,
-                        );
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "Run Current Query",
-                            Some(cmd(Key::Enter)),
-                            MenuAction::RunCurrent,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Run All Queries",
-                            Some(cmd_shift(Key::Enter)),
-                            MenuAction::RunAll,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "View Using Encoding",
-                            None,
-                            MenuAction::Encoding,
-                        );
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "Reload Workspace",
-                            Some(cmd(Key::R)),
-                            MenuAction::ReloadWorkspace,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Reload Current Tab",
-                            Some(cmd_alt(Key::R)),
-                            MenuAction::ReloadTab,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Reconnect",
-                            Some(cmd_shift(Key::R)),
-                            MenuAction::Reconnect,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Disconnect",
-                            Some(cmd_alt(Key::Period)),
-                            MenuAction::Disconnect,
-                        );
-                    });
-
-                    ui.menu_button("Navigate", |ui| {
-                        ui.set_min_width(280.0);
-                        pick(
-                            &mut action,
-                            ui,
-                            "Open Anything",
-                            Some(cmd(Key::P)),
-                            MenuAction::OpenAnything,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "New Tab",
-                            Some(cmd(Key::T)),
-                            MenuAction::NewTab,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Close Tab",
-                            Some(cmd(Key::W)),
-                            MenuAction::CloseTab,
-                        );
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "Show Table Data",
-                            Some(ctrl_cmd(Key::OpenBracket)),
-                            MenuAction::ShowData,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Show Table Structure",
-                            Some(ctrl_cmd(Key::CloseBracket)),
-                            MenuAction::ShowStructure,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Select Next Pane",
-                            Some(cmd_alt(Key::CloseBracket)),
-                            MenuAction::NextPane,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Select Previous Pane",
-                            Some(cmd_alt(Key::OpenBracket)),
-                            MenuAction::PrevPane,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Go Back",
-                            Some(ctrl_cmd(Key::ArrowLeft)),
-                            MenuAction::Back,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Go Forward",
-                            Some(ctrl_cmd(Key::ArrowRight)),
-                            MenuAction::Forward,
-                        );
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "Select Next Tab",
-                            Some(cmd(Key::CloseBracket)),
-                            MenuAction::NextTab,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Select Previous Tab",
-                            Some(cmd(Key::OpenBracket)),
-                            MenuAction::PrevTab,
-                        );
-                        ui.menu_button("Select Tab at Index", |ui| {
-                            ui.set_min_width(160.0);
-                            for index in 0..9 {
-                                let key = match index {
-                                    0 => Key::Num1,
-                                    1 => Key::Num2,
-                                    2 => Key::Num3,
-                                    3 => Key::Num4,
-                                    4 => Key::Num5,
-                                    5 => Key::Num6,
-                                    6 => Key::Num7,
-                                    7 => Key::Num8,
-                                    _ => Key::Num9,
-                                };
-                                let label = format!("Tab {}", index + 1);
-                                if index < tab_count {
-                                    pick(
-                                        &mut action,
-                                        ui,
-                                        label,
-                                        Some(cmd(key)),
-                                        MenuAction::SelectTab(index),
-                                    );
-                                } else {
-                                    ui.add_enabled(false, egui::Button::new(label));
-                                }
-                            }
-                        });
-                        pick(
-                            &mut action,
-                            ui,
-                            "Select Next Workspace",
-                            Some(cmd_shift(Key::CloseBracket)),
-                            MenuAction::NextWorkspace,
-                        );
-                        pick(
-                            &mut action,
-                            ui,
-                            "Select Previous Workspace",
-                            Some(cmd_shift(Key::OpenBracket)),
-                            MenuAction::PrevWorkspace,
-                        );
-                        ui.separator();
-                        pick(
-                            &mut action,
-                            ui,
-                            "Split Pane Right",
-                            Some(cmd_shift(Key::D)),
-                            MenuAction::SplitRight,
-                        );
-                    });
+                    }
                 });
             });
-
         if let Some(action) = action {
             self.apply_menu(action);
         }
@@ -694,8 +385,10 @@ impl TableXApp {
         if !editing && self.take(cmd(Key::A)) {
             self.apply_menu(MenuAction::SelectAll);
         }
-        if !editing && self.take(cmd_shift(Key::Delete)) {
+        if self.take(cmd_shift(Key::Delete)) {
             self.apply_menu(MenuAction::Discard);
+        } else if !editing && self.alt_delete() {
+            self.open_truncate_confirm();
         } else if !editing && self.take(cmd(Key::Delete)) {
             self.apply_menu(MenuAction::Delete);
         }
@@ -807,7 +500,34 @@ impl TableXApp {
             .input_mut(|input| input.consume_shortcut(&shortcut))
     }
 
-    fn apply_menu(&mut self, action: MenuAction) {
+    /// Alt+Delete / ⌥⌫. Extra modifiers are not ignored, unlike [`Self::take`].
+    fn alt_delete(&mut self) -> bool {
+        let hit = self.ctx.input(|input| {
+            let modifiers = input.modifiers;
+            modifiers.alt
+                && !modifiers.command
+                && !modifiers.shift
+                && input.key_pressed(Key::Delete)
+        });
+        if hit {
+            self.ctx.input_mut(|input| {
+                input.consume_key(Modifiers::ALT, Key::Delete);
+            });
+        }
+        hit
+    }
+
+    pub(super) fn apply_menu(&mut self, action: MenuAction) {
+        let key = action.id();
+        let pass = self.ctx.cumulative_pass_nr();
+        if self
+            .menu_guard
+            .as_ref()
+            .is_some_and(|(seen, seen_pass)| seen == &key && *seen_pass == pass)
+        {
+            return;
+        }
+        self.menu_guard = Some((key, pass));
         match action {
             MenuAction::Open | MenuAction::OpenConnection => {
                 self.screen = Screen::Welcome;
@@ -829,16 +549,16 @@ impl TableXApp {
                 let message = self.status.clone();
                 self.push_toast(message);
             }
-            MenuAction::ExportTables => self.stub("Export Tables"),
-            MenuAction::ExportColumns => self.stub("Export this Table with Column Selection"),
+            MenuAction::ExportTables => self.open_export_from_menu(false),
+            MenuAction::ExportColumns => self.open_export_from_menu(true),
             MenuAction::ImportCsv => self.open_import_kind(SourceKind::Csv),
             MenuAction::ImportJson => self.open_import_kind(SourceKind::Json),
-            MenuAction::ImportSql => self.stub("Import from SQL Dump"),
+            MenuAction::ImportSql => self.open_sql_dump(),
             MenuAction::Close => self.close_file(),
             MenuAction::Undo => self.stub("Undo"),
             MenuAction::Redo => self.stub("Redo"),
-            MenuAction::Commit => self.stub("Commit"),
-            MenuAction::Discard => self.stub("Discard"),
+            MenuAction::Commit => self.commit_table_edits(),
+            MenuAction::Discard => self.discard_table_edits(),
             MenuAction::Preview => self.push_toast("Quick Look is not in this version yet."),
             MenuAction::AddRow => self.push_toast(
                 "Adding rows is not in this version yet. TODO: inline insert and commit.",
@@ -847,7 +567,7 @@ impl TableXApp {
             MenuAction::Cut => self.stub("Cut"),
             MenuAction::Copy | MenuAction::CopyCells => self.copy_selected_row(),
             MenuAction::Paste | MenuAction::PasteCells => self.stub("Paste"),
-            MenuAction::Delete => self.stub("Delete"),
+            MenuAction::Delete => self.open_delete_confirm(),
             MenuAction::SelectAll => self.stub("Select All"),
             MenuAction::LineComment => self.toggle_line_comment(),
             MenuAction::BlockComment => self.stub("Toggle Block Comment"),
@@ -966,6 +686,7 @@ impl TableXApp {
                 }
             }
             MenuAction::SplitRight => self.stub("Split Pane Right"),
+            MenuAction::Settings => self.push_toast("Settings is not in this version yet."),
         }
     }
 
@@ -1098,6 +819,7 @@ impl TableXApp {
                         node.error = None;
                     }
                 }
+                self.log_schema_list(id);
                 self.engine.refresh_schemas(id);
                 self.request_tick();
             }
@@ -1137,7 +859,7 @@ impl TableXApp {
         }
     }
 
-    fn active_table_index(&self) -> Option<usize> {
+    pub(super) fn active_table_index(&self) -> Option<usize> {
         let index = self.active_index()?;
         (self.tabs[index].kind == TabKind::Table).then_some(index)
     }
@@ -1148,53 +870,71 @@ impl TableXApp {
     }
 }
 
-fn pick(
-    action: &mut Option<MenuAction>,
+fn render_nodes(
     ui: &mut egui::Ui,
-    label: impl Into<egui::WidgetText>,
-    shortcut: Option<KeyboardShortcut>,
-    next: MenuAction,
+    nodes: &[super::menu_model::MenuNode],
+    action: &mut Option<MenuAction>,
 ) {
-    let mut button = egui::Button::new(label);
-    if let Some(shortcut) = shortcut {
-        button = button.shortcut_text(ui.ctx().format_shortcut(&shortcut));
-    }
-    if ui.add(button).clicked() {
-        *action = Some(next);
-        ui.close();
+    use super::menu_model::MenuNode;
+    for node in nodes {
+        match node {
+            MenuNode::Separator => {
+                ui.separator();
+            }
+            MenuNode::System(_) => {}
+            MenuNode::Submenu { label, items } => {
+                ui.menu_button(label, |ui| {
+                    ui.set_min_width(220.0);
+                    render_nodes(ui, items, action);
+                });
+            }
+            MenuNode::Item {
+                label,
+                shortcut,
+                action: next,
+                enabled,
+                checked,
+            } => {
+                let text = if *checked {
+                    format!("✓  {label}")
+                } else {
+                    label.clone()
+                };
+                let mut button = egui::Button::new(text);
+                if let Some(shortcut) = shortcut {
+                    button = button.shortcut_text(ui.ctx().format_shortcut(shortcut));
+                }
+                if ui.add_enabled(*enabled, button).clicked() {
+                    *action = Some(next.clone());
+                    ui.close();
+                }
+            }
+        }
     }
 }
 
-fn check_label(on: bool, label: &str) -> String {
-    if on {
-        format!("✓  {label}")
-    } else {
-        label.to_string()
-    }
-}
-
-fn cmd(key: Key) -> KeyboardShortcut {
+pub(super) fn cmd(key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::COMMAND, key)
 }
 
-fn cmd_shift(key: Key) -> KeyboardShortcut {
+pub(super) fn cmd_shift(key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, key)
 }
 
-fn cmd_alt(key: Key) -> KeyboardShortcut {
+pub(super) fn cmd_alt(key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, key)
 }
 
-fn bare(key: Key) -> KeyboardShortcut {
+pub(super) fn bare(key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::NONE, key)
 }
 
-fn bare_ctrl(key: Key) -> KeyboardShortcut {
+pub(super) fn bare_ctrl(key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::CTRL, key)
 }
 
 /// Control+Command on macOS. Ctrl+Alt+Shift elsewhere, so it does not match a plain Ctrl chord.
-fn ctrl_cmd(key: Key) -> KeyboardShortcut {
+pub(super) fn ctrl_cmd(key: Key) -> KeyboardShortcut {
     let mods = if cfg!(target_os = "macos") {
         Modifiers::CTRL | Modifiers::COMMAND
     } else {
@@ -1203,7 +943,7 @@ fn ctrl_cmd(key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(mods, key)
 }
 
-fn fullscreen_shortcut() -> KeyboardShortcut {
+pub(super) fn fullscreen_shortcut() -> KeyboardShortcut {
     if cfg!(target_os = "macos") {
         KeyboardShortcut::new(Modifiers::CTRL | Modifiers::COMMAND, Key::F)
     } else {

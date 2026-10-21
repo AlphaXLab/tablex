@@ -19,8 +19,8 @@ pub const RADIUS_MD: u8 = 8;
 pub const RADIUS_LG: u8 = 10;
 pub const RADIUS_PILL: u8 = 12;
 
-pub const ROW_H: f32 = 22.0;
-pub const HEADER_H: f32 = 26.0;
+pub const ROW_H: f32 = 28.0;
+pub const HEADER_H: f32 = 28.0;
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();

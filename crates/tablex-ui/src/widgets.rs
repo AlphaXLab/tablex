@@ -45,6 +45,30 @@ pub fn icon_button(
     response.on_hover_text(tip)
 }
 
+/// Sidebar toggle drawn as an outline in the accent color while it is on.
+pub fn panel_toggle(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> egui::Response {
+    let size = 30.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    let pal = colors(ui);
+    if active {
+        ui.painter()
+            .rect_filled(rect.shrink(3.0), CornerRadius::same(6), pal.accent);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), pal.hover);
+    }
+    let color = if active {
+        Color32::WHITE
+    } else if response.hovered() {
+        pal.text
+    } else {
+        pal.text_muted
+    };
+    let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0));
+    icons::paint(ui.painter(), icon_rect, icon, color);
+    response.on_hover_text(tip)
+}
+
 pub fn search_field(
     ui: &mut egui::Ui,
     text: &mut String,

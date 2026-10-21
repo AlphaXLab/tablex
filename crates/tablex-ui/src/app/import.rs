@@ -98,6 +98,8 @@ pub(super) struct ImportState {
     connecting: bool,
     awaiting_schemas: bool,
     request: u64,
+    /// When set, the first preview appends into this table.
+    preferred_table: Option<String>,
 }
 
 impl Default for ImportState {
@@ -121,7 +123,22 @@ impl Default for ImportState {
             connecting: false,
             awaiting_schemas: false,
             request: 0,
+            preferred_table: None,
         }
+    }
+}
+
+impl ImportState {
+    pub(super) fn prepare_csv_target(
+        &mut self,
+        connection: Option<Uuid>,
+        schema: &str,
+        table: &str,
+    ) {
+        self.source_kind = SourceKind::Csv;
+        self.target_connection = connection;
+        self.target_schema = schema.to_string();
+        self.preferred_table = Some(table.to_string());
     }
 }
 
@@ -168,6 +185,7 @@ impl ImportState {
 
 impl TableXApp {
     pub(super) fn open_import_kind(&mut self, kind: SourceKind) {
+        self.import.preferred_table = None;
         self.import.source_kind = kind;
         self.open_import();
     }
@@ -1005,23 +1023,36 @@ impl TableXApp {
     }
 
     fn apply_sheets(&mut self, sheets: Vec<ParsedSheet>) {
+        let preferred = self.import.preferred_table.clone();
         let mut next = Vec::new();
-        for sheet in sheets {
+        for (index, sheet) in sheets.into_iter().enumerate() {
             let previous = self
                 .import
                 .mappings
                 .iter()
                 .find(|row| row.source_label == sheet.source_label);
-            let target_table = previous
-                .map(|row| row.target_table.clone())
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| fallback_table_name(&sheet.source_label));
+            let forced = index == 0
+                && preferred
+                    .as_ref()
+                    .is_some_and(|name| !name.trim().is_empty());
+            let target_table = if forced {
+                preferred.clone().unwrap_or_default()
+            } else {
+                previous
+                    .map(|row| row.target_table.clone())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| fallback_table_name(&sheet.source_label))
+            };
             let preview = sheet.preview_text();
             next.push(UiMapping {
                 source_label: sheet.source_label,
-                action: previous
-                    .map(|row| row.action)
-                    .unwrap_or(ImportAction::Create),
+                action: if forced {
+                    ImportAction::Append
+                } else {
+                    previous
+                        .map(|row| row.action)
+                        .unwrap_or(ImportAction::Create)
+                },
                 target_table,
                 columns: sheet.columns,
                 rows: sheet.rows,
@@ -1164,7 +1195,7 @@ fn paint_map_header(ui: &mut egui::Ui, width: f32, pal: Palette) {
 fn labeled_clip(ui: &mut egui::Ui, text: &str, width: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width.max(40.0), 22.0), Sense::hover());
     let mut painter = ui.painter().clone();
-    painter.set_clip_rect(rect);
+    painter.shrink_clip_rect(rect);
     painter.text(
         rect.left_center(),
         Align2::LEFT_CENTER,
