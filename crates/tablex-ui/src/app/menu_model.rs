@@ -53,6 +53,8 @@ pub(super) fn workspace_menu(
     show_inspector: bool,
     show_log: bool,
     show_results: bool,
+    can_undo: bool,
+    can_redo: bool,
 ) -> Vec<MenuBar> {
     let mut recent_items = Vec::new();
     if recent.is_empty() {
@@ -160,8 +162,18 @@ pub(super) fn workspace_menu(
             title: "Edit".into(),
             system: false,
             items: vec![
-                item("Undo", Some(cmd(Key::Z)), MenuAction::Undo),
-                item("Redo", Some(cmd_shift(Key::Z)), MenuAction::Redo),
+                enabled_item("Undo", Some(cmd(Key::Z)), MenuAction::Undo, can_undo),
+                enabled_item(
+                    "Redo",
+                    Some(if cfg!(target_os = "macos") {
+                        cmd_shift(Key::Z)
+                    } else {
+                        // Windows / Linux: Ctrl+Y; Shift+Ctrl+Z still works via shortcuts.
+                        cmd(Key::Y)
+                    }),
+                    MenuAction::Redo,
+                    can_redo,
+                ),
                 MenuNode::Separator,
                 item("Commit", Some(cmd(Key::S)), MenuAction::Commit),
                 item("Discard", Some(cmd_shift(Key::Delete)), MenuAction::Discard),
@@ -396,11 +408,20 @@ pub(super) fn workspace_menu(
 }
 
 fn item(label: &str, shortcut: Option<KeyboardShortcut>, action: MenuAction) -> MenuNode {
+    enabled_item(label, shortcut, action, true)
+}
+
+fn enabled_item(
+    label: &str,
+    shortcut: Option<KeyboardShortcut>,
+    action: MenuAction,
+    enabled: bool,
+) -> MenuNode {
     MenuNode::Item {
         label: label.to_string(),
         shortcut,
         action,
-        enabled: true,
+        enabled,
         checked: false,
     }
 }
@@ -435,7 +456,7 @@ mod tests {
     use super::*;
 
     fn titles(show_sidebar: bool) -> Vec<String> {
-        workspace_menu(&[], 0, show_sidebar, false, true, true)
+        workspace_menu(&[], 0, show_sidebar, false, true, true, false, false)
             .into_iter()
             .map(|bar| bar.title)
             .collect()
@@ -459,7 +480,7 @@ mod tests {
 
     #[test]
     fn open_is_command_o_and_left_sidebar_follows_state() {
-        let open = workspace_menu(&[], 2, true, false, false, true);
+        let open = workspace_menu(&[], 2, true, false, false, true, false, false);
         let file = open.iter().find(|bar| bar.title == "File").unwrap();
         match &file.items[0] {
             MenuNode::Item {
@@ -481,7 +502,7 @@ mod tests {
             MenuNode::Item { checked, .. } => assert!(*checked),
             _ => panic!("Toggle Left should be a check item"),
         }
-        let hidden = workspace_menu(&[], 0, false, false, true, true);
+        let hidden = workspace_menu(&[], 0, false, false, true, true, false, false);
         let view = hidden.iter().find(|bar| bar.title == "View").unwrap();
         match &view.items[0] {
             MenuNode::Item { checked, .. } => assert!(!*checked),
@@ -491,10 +512,42 @@ mod tests {
 
     #[test]
     fn app_menu_starts_with_about() {
-        let menu = workspace_menu(&[], 0, true, true, true, true);
+        let menu = workspace_menu(&[], 0, true, true, true, true, false, false);
         match &menu[0].items[0] {
             MenuNode::System(SystemItem::About) => {}
             _ => panic!("the app menu should start with About"),
+        }
+    }
+
+    #[test]
+    fn undo_redo_follow_enabled_flags() {
+        let menu = workspace_menu(&[], 0, true, true, true, true, true, false);
+        let edit = menu.iter().find(|bar| bar.title == "Edit").unwrap();
+        match &edit.items[0] {
+            MenuNode::Item {
+                label,
+                enabled,
+                action,
+                ..
+            } => {
+                assert_eq!(label, "Undo");
+                assert!(*enabled);
+                assert_eq!(*action, MenuAction::Undo);
+            }
+            _ => panic!("Undo should be first Edit item"),
+        }
+        match &edit.items[1] {
+            MenuNode::Item {
+                label,
+                enabled,
+                action,
+                ..
+            } => {
+                assert_eq!(label, "Redo");
+                assert!(!*enabled);
+                assert_eq!(*action, MenuAction::Redo);
+            }
+            _ => panic!("Redo should be second Edit item"),
         }
     }
 }

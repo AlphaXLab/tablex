@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow, MySqlSslMode};
 use sqlx::{Column, Row, TypeInfo};
 
@@ -10,7 +9,9 @@ use tablex_core::{
     RelationInfo, RelationKind, Result, SchemaInfo, SslMode, StatementOutcome,
 };
 
-use crate::decode::{self, try_text};
+use crate::decode::{
+    self, try_naive_date, try_naive_datetime, try_naive_time, try_text, try_timestamptz_utc,
+};
 use crate::exec::{self, bind_i64};
 
 pub struct MysqlSession {
@@ -133,16 +134,16 @@ fn decode_cell(row: &MySqlRow, index: usize) -> CellValue {
     if let Some(cell) = try_text::<_, f64>(row, index) {
         return cell;
     }
-    if let Some(cell) = try_text::<_, NaiveDate>(row, index) {
+    if let Some(cell) = try_naive_date(row, index) {
         return cell;
     }
-    if let Some(cell) = try_text::<_, NaiveTime>(row, index) {
+    if let Some(cell) = try_naive_time(row, index) {
         return cell;
     }
-    if let Some(cell) = try_text::<_, NaiveDateTime>(row, index) {
+    if let Some(cell) = try_naive_datetime(row, index) {
         return cell;
     }
-    if let Some(cell) = try_text::<_, DateTime<Utc>>(row, index) {
+    if let Some(cell) = try_timestamptz_utc(row, index) {
         return cell;
     }
     if let Some(cell) = try_text::<_, serde_json::Value>(row, index) {

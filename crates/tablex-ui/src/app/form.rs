@@ -9,20 +9,45 @@ use crate::widgets;
 use super::files::{self, PickKind};
 use super::TableXApp;
 
+/// Compact TablePlus-sized connection sheet.
+///
+/// Width must be a fixed constant. Deriving `TextEdit::desired_width` from
+/// `ui.available_width()` inside an auto-sized `egui::Window` creates a
+/// per-frame feedback loop: each repaint (including mouse motion) grows the
+/// window a little until it fills the viewport.
+const CONNECTION_DIALOG_WIDTH: f32 = 580.0;
+const CONNECTION_LABEL_WIDTH: f32 = 108.0;
+/// Inner field column: dialog width minus typical window chrome/margins and the label column.
+const CONNECTION_FIELD_WIDTH: f32 = 440.0;
+const CONFIRM_DIALOG_WIDTH: f32 = 420.0;
+
 impl TableXApp {
     pub(super) fn overlays(&mut self) {
         if self.show_form {
             let mut open = true;
             let ctx = self.ctx.clone();
             let title = format!("{} Connection", self.form.engine.label());
-            egui::Window::new(title)
+            let response = egui::Window::new(title)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(560.0)
-                .min_width(520.0)
+                .default_width(CONNECTION_DIALOG_WIDTH)
+                .min_width(CONNECTION_DIALOG_WIDTH)
+                .max_width(CONNECTION_DIALOG_WIDTH)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(&ctx, |ui| self.form_contents(ui));
+                .show(&ctx, |ui| {
+                    // Hard cap so children cannot report a larger desired width.
+                    ui.set_width(CONNECTION_DIALOG_WIDTH - 16.0);
+                    ui.set_max_width(CONNECTION_DIALOG_WIDTH - 16.0);
+                    self.form_contents(ui);
+                });
+            if let Some(response) = response {
+                layout_trace(
+                    "connection-dialog",
+                    response.response.rect.width(),
+                    response.response.rect.height(),
+                );
+            }
             if !open && !self.form.busy {
                 self.show_form = false;
             }
@@ -41,11 +66,18 @@ impl TableXApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .default_width(CONFIRM_DIALOG_WIDTH)
+                .min_width(CONFIRM_DIALOG_WIDTH)
+                .max_width(CONFIRM_DIALOG_WIDTH)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 40.0))
                 .show(&ctx, |ui| {
-                    ui.label(format!(
-                        "Delete \"{name}\"? Saved settings for it will be removed."
-                    ));
+                    ui.set_max_width(CONFIRM_DIALOG_WIDTH - 24.0);
+                    ui.add(
+                        egui::Label::new(format!(
+                            "Delete \"{name}\"? Saved settings for it will be removed."
+                        ))
+                        .wrap(),
+                    );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Delete").clicked() {
@@ -66,8 +98,9 @@ impl TableXApp {
 
     fn form_contents(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
-        let label_w = 108.0;
-        let field_w = ui.available_width() - label_w - 8.0;
+        let label_w = CONNECTION_LABEL_WIDTH;
+        // Fixed width — never `available_width()`, which feeds the growth loop.
+        let field_w = CONNECTION_FIELD_WIDTH;
 
         // Import URL stays available but compact — not part of the TablePlus chrome.
         form_row(ui, label_w, "Import URL", |ui| {
@@ -553,6 +586,28 @@ fn form_row(ui: &mut egui::Ui, label_w: f32, label: &str, add: impl FnOnce(&mut 
         add(ui);
     });
     ui.add_space(4.0);
+}
+
+/// When `TABLEX_LAYOUT_LOG` is set, append panel/dialog sizes for growth tests.
+pub(super) fn layout_trace(name: &str, width: f32, height: f32) {
+    let Ok(path) = std::env::var("TABLEX_LAYOUT_LOG") else {
+        return;
+    };
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(
+            file,
+            "{:.3}\t{name}\t{width:.2}\t{height:.2}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0)
+        );
+    }
 }
 
 fn ssl_pick_button(ui: &mut egui::Ui, label: &str, path: &mut String) {

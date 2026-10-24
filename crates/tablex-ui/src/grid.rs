@@ -1,16 +1,32 @@
 //! Compact result grid: sticky header, resizable columns, zebra rows, and
 //! row selection for the inspector.
+//!
+//! Layout follows TablePlus: capped auto column widths with ellipsis, numeric
+//! right-align, dim right-aligned NULL, and a chevron affordance on temporal
+//! cells.
 
 use std::collections::{HashMap, HashSet};
 
 use eframe::egui::scroll_area::ScrollBarVisibility;
+use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Rangef, Rect, ScrollArea,
-    Sense, Stroke, StrokeKind, TextFormat, UiBuilder,
+    Sense, Stroke, StrokeKind, UiBuilder,
 };
-use tablex_core::{CellValue, ResultSet};
+use tablex_core::{CellValue, ColumnInfo, ResultSet};
 
 use crate::theme::{self, Palette};
+
+/// Minimum column width when dragging or auto-sizing.
+const COL_MIN: f32 = 64.0;
+/// Cap for first-open auto widths so long UUIDs / URLs / Unicode truncate.
+const COL_AUTO_MAX: f32 = 200.0;
+/// Cap while the user is dragging a resize handle.
+const COL_DRAG_MAX: f32 = 640.0;
+/// Cap for double-click "fit to content".
+const COL_FIT_MAX: f32 = 420.0;
+const CELL_PAD_X: f32 = 8.0;
+const TEMPORAL_CHEVRON: f32 = 14.0;
 
 pub struct GridEdit {
     pub tab_id: u64,
@@ -79,6 +95,7 @@ pub fn data_grid(
     ui.painter()
         .rect_filled(body_rect, CornerRadius::ZERO, pal.canvas);
 
+    // Session-scoped widths per result tab — survive navigations within the run.
     let width_id = ui.scope_id().with(("grid-widths", tab_id));
     let mut widths = ui
         .data(|data| data.get_temp::<Vec<f32>>(width_id))
@@ -186,18 +203,19 @@ fn paint_header(
             _ => "",
         };
         let mut text_painter = painter.clone();
-        text_painter.shrink_clip_rect(rect.shrink2(egui::vec2(8.0, 0.0)));
-        text_painter.text(
-            rect.left_center() + egui::vec2(8.0, 0.0),
-            Align2::LEFT_CENTER,
-            format!("{}{mark}", column.name),
-            theme::ui(12.0),
+        text_painter.shrink_clip_rect(rect.shrink2(egui::vec2(CELL_PAD_X, 0.0)));
+        let title = format!("{}{mark}", column.name);
+        let galley = text_painter.layout_job(truncate_job(
+            &title,
+            theme::semi(12.0),
             pal.text,
-        );
-        painter.vline(
-            rect.right(),
-            rect.y_range().intersection(header_rect.y_range()),
-            Stroke::new(1.0, pal.grid_line),
+            (width - CELL_PAD_X * 2.0).max(8.0),
+            false,
+        ));
+        text_painter.galley(
+            rect.left_center() + egui::vec2(CELL_PAD_X, -galley.size().y * 0.5),
+            galley,
+            pal.text,
         );
 
         let handle = Rect::from_min_max(
@@ -208,14 +226,18 @@ fn paint_header(
         let response = ui.interact(
             handle,
             ui.scope_id().with(("resize", tab_id, index)),
-            Sense::drag(),
+            Sense::click_and_drag(),
         );
         if response.hovered() || response.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeColumn);
         }
-        if response.dragged() {
+        if response.double_clicked() {
             if let Some(slot) = widths.get_mut(index) {
-                *slot = (*slot + response.drag_delta().x).clamp(64.0, 640.0);
+                *slot = fit_width(ui, result, index);
+            }
+        } else if response.dragged() {
+            if let Some(slot) = widths.get_mut(index) {
+                *slot = (*slot + response.drag_delta().x).clamp(COL_MIN, COL_DRAG_MAX);
             }
         }
         let click_rect = Rect::from_min_max(
@@ -236,7 +258,31 @@ fn paint_header(
         }
         x += width;
     }
+    // Draw separators last so row/header fills never cover them, aligned with
+    // the resize handles at each column's right edge.
+    paint_column_separators(
+        &painter,
+        columns_clip.min.x - scroll_x,
+        header_rect.y_range(),
+        widths,
+        Stroke::new(1.0, pal.grid_line),
+    );
     header_clicked
+}
+
+/// Thin vertical rules at each column boundary (same x as the resize handles).
+fn paint_column_separators(
+    painter: &egui::Painter,
+    origin_x: f32,
+    y_range: Rangef,
+    widths: &[f32],
+    stroke: Stroke,
+) {
+    let mut x = origin_x;
+    for width in widths {
+        x += *width;
+        painter.vline(x, y_range, stroke);
+    }
 }
 
 fn extend_sheet(
@@ -256,45 +302,77 @@ fn extend_sheet(
         egui::vec2(total.max(ui.available_width()), extra),
         Sense::hover(),
     );
-    let stroke = Stroke::new(1.0, pal.grid_line);
-    let mut x = rect.min.x;
-    for width in widths {
-        x += *width;
-        ui.painter().vline(x, rect.y_range(), stroke);
-    }
+    paint_column_separators(
+        ui.painter(),
+        rect.min.x,
+        rect.y_range(),
+        widths,
+        Stroke::new(1.0, pal.grid_line),
+    );
 }
 
 fn default_widths(ui: &egui::Ui, result: &ResultSet) -> Vec<f32> {
-    let font = FontId::monospace(12.0);
     result
         .columns
         .iter()
         .enumerate()
-        .map(|(index, column)| {
-            let header = ui
-                .painter()
-                .layout_no_wrap(column.name.clone(), theme::semi(12.0), Color32::WHITE)
-                .size()
-                .x;
-            let sample = result
-                .rows
-                .iter()
-                .take(8)
-                .filter_map(|row| row.get(index))
-                .map(|cell| match cell {
-                    CellValue::Null => 36.0,
-                    CellValue::Text(text) => {
-                        let shown: String = text.chars().take(48).collect();
-                        ui.painter()
-                            .layout_no_wrap(shown, font.clone(), Color32::WHITE)
-                            .size()
-                            .x
-                    }
-                })
-                .fold(0.0, f32::max);
-            (header.max(sample) + 28.0).clamp(88.0, 280.0)
-        })
+        .map(|(index, column)| measure_column(ui, result, column, index, COL_AUTO_MAX, true))
         .collect()
+}
+
+fn fit_width(ui: &egui::Ui, result: &ResultSet, index: usize) -> f32 {
+    let Some(column) = result.columns.get(index) else {
+        return 120.0;
+    };
+    measure_column(ui, result, column, index, COL_FIT_MAX, false)
+}
+
+fn measure_column(
+    ui: &egui::Ui,
+    result: &ResultSet,
+    column: &ColumnInfo,
+    index: usize,
+    max: f32,
+    short_sample: bool,
+) -> f32 {
+    let header = ui
+        .painter()
+        .layout_no_wrap(column.name.clone(), theme::semi(12.0), Color32::WHITE)
+        .size()
+        .x;
+    let font = FontId::monospace(12.0);
+    let sample = result
+        .rows
+        .iter()
+        .take(if short_sample { 12 } else { 64 })
+        .filter_map(|row| row.get(index))
+        .map(|cell| match cell {
+            CellValue::Null => {
+                ui.painter()
+                    .layout_no_wrap("NULL".into(), FontId::monospace(11.0), Color32::WHITE)
+                    .size()
+                    .x
+            }
+            CellValue::Text(text) => {
+                let shown: String = if short_sample {
+                    text.chars().take(28).collect()
+                } else {
+                    text.chars().take(80).collect()
+                };
+                let w = ui
+                    .painter()
+                    .layout_no_wrap(shown, font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                if is_temporal(&column.type_name) {
+                    w + TEMPORAL_CHEVRON
+                } else {
+                    w
+                }
+            }
+        })
+        .fold(0.0, f32::max);
+    (header.max(sample) + CELL_PAD_X * 2.0).clamp(COL_MIN, max)
 }
 
 struct RowPick {
@@ -358,6 +436,14 @@ fn body_rows(
             rect.bottom() - 0.5,
             Stroke::new(1.0, pal.grid_line),
         );
+        // Column separators through every data row (selected / zebra / hover).
+        paint_column_separators(
+            ui.painter(),
+            rect.min.x,
+            rect.y_range(),
+            widths,
+            Stroke::new(1.0, pal.grid_line),
+        );
 
         let mut x = rect.min.x;
         for (col_index, width) in widths.iter().copied().enumerate() {
@@ -366,6 +452,10 @@ fn body_rows(
             let key = (row_index, col_index);
             let shown = overlay.get(&key).or_else(|| row.get(col_index));
             let cell = shown.unwrap_or(&CellValue::Null);
+            let column = result.columns.get(col_index);
+            let type_name = column.map(|c| c.type_name.as_str()).unwrap_or("");
+            let temporal = is_temporal(type_name);
+            let numeric = is_numeric(type_name);
             let editing = edit
                 .as_ref()
                 .is_some_and(|edit| edit.row == row_index && edit.column == col_index);
@@ -404,13 +494,28 @@ fn body_rows(
                     }
                 }
             } else {
-                paint_cell(ui, cell_rect, cell, pal);
+                let chevron = if temporal {
+                    Some(paint_temporal_chevron(
+                        ui,
+                        cell_rect,
+                        tab_id,
+                        row_index,
+                        col_index,
+                        pal,
+                    ))
+                } else {
+                    None
+                };
+                paint_cell(ui, cell_rect, cell, numeric, temporal, pal);
                 let hit = ui.interact(
                     cell_rect,
                     ui.scope_id().with(("cell", tab_id, row_index, col_index)),
                     Sense::click(),
                 );
-                if hit.double_clicked() && editable {
+                let open_editor = (hit.double_clicked()
+                    || chevron.is_some_and(|response| response.clicked()))
+                    && editable;
+                if open_editor {
                     let text = match cell {
                         CellValue::Null => String::new(),
                         CellValue::Text(text) => text.clone(),
@@ -455,39 +560,182 @@ fn click_selection(
     }
 }
 
-fn paint_cell(ui: &egui::Ui, rect: Rect, cell: &CellValue, pal: Palette) {
-    let text_rect = rect.shrink2(egui::vec2(8.0, 0.0));
+fn paint_cell(
+    ui: &egui::Ui,
+    rect: Rect,
+    cell: &CellValue,
+    numeric: bool,
+    temporal: bool,
+    pal: Palette,
+) {
+    let chevron_reserve = if temporal { TEMPORAL_CHEVRON } else { 0.0 };
+    let text_rect = Rect::from_min_max(
+        egui::pos2(rect.min.x + CELL_PAD_X, rect.min.y),
+        egui::pos2((rect.max.x - CELL_PAD_X - chevron_reserve).max(rect.min.x + CELL_PAD_X), rect.max.y),
+    );
+    let max_w = text_rect.width().max(4.0);
     let mut painter = ui.painter().clone();
     // Intersect with the scroll viewport. Replacing the clip lets a scrolled
     // row paint over the header and the toolbar.
     painter.shrink_clip_rect(rect);
     painter.shrink_clip_rect(text_rect);
+
     match cell {
         CellValue::Null => {
-            let mut job = egui::text::LayoutJob::default();
-            job.append(
+            // Dim, smaller, right-aligned, never italic (TablePlus).
+            let galley = painter.layout_job(truncate_job(
                 "NULL",
-                0.0,
-                TextFormat {
-                    font_id: FontId::monospace(12.0),
-                    italics: true,
-                    color: pal.text_faint,
-                    ..Default::default()
-                },
-            );
-            let galley = painter.layout_job(job);
-            paint_galley_in_row(&painter, rect, text_rect.left(), galley, pal.text_faint);
+                FontId::monospace(11.0),
+                pal.text_faint,
+                max_w,
+                false,
+            ));
+            let left = text_rect.right() - galley.size().x;
+            paint_galley_in_row(&painter, rect, left, galley, pal.text_faint);
         }
         CellValue::Text(text) => {
-            let shown: String = if text.chars().count() > 240 {
-                text.chars().take(240).collect::<String>() + "…"
+            let galley = painter.layout_job(truncate_job(
+                text,
+                FontId::monospace(12.0),
+                pal.text,
+                max_w,
+                false,
+            ));
+            let left = if numeric {
+                text_rect.right() - galley.size().x
             } else {
-                text.clone()
+                text_rect.left()
             };
-            let galley = painter.layout_no_wrap(shown, FontId::monospace(12.0), pal.text);
-            paint_galley_in_row(&painter, rect, text_rect.left(), galley, pal.text);
+            paint_galley_in_row(&painter, rect, left, galley, pal.text);
         }
     }
+}
+
+fn truncate_job(
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    italics: bool,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap = TextWrapping {
+        max_width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    job.append(
+        text,
+        0.0,
+        TextFormat {
+            font_id: font,
+            color,
+            italics,
+            ..Default::default()
+        },
+    );
+    job
+}
+
+/// TablePlus-style up/down chevron on the right edge of temporal cells.
+fn paint_temporal_chevron(
+    ui: &mut egui::Ui,
+    cell: Rect,
+    tab_id: u64,
+    row: usize,
+    column: usize,
+    pal: Palette,
+) -> egui::Response {
+    let handle = Rect::from_min_max(
+        egui::pos2(cell.max.x - TEMPORAL_CHEVRON - 2.0, cell.min.y),
+        egui::pos2(cell.max.x - 2.0, cell.max.y),
+    );
+    let response = ui.interact(
+        handle,
+        ui.scope_id()
+            .with(("temporal-chevron", tab_id, row, column)),
+        Sense::click(),
+    );
+    let color = if response.hovered() {
+        pal.text
+    } else {
+        pal.text_faint
+    };
+    let cx = handle.center().x;
+    let cy = handle.center().y;
+    let painter = ui.painter();
+    // Up chevron
+    painter.line_segment(
+        [
+            egui::pos2(cx - 3.5, cy - 1.0),
+            egui::pos2(cx, cy - 4.5),
+        ],
+        Stroke::new(1.2, color),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(cx, cy - 4.5),
+            egui::pos2(cx + 3.5, cy - 1.0),
+        ],
+        Stroke::new(1.2, color),
+    );
+    // Down chevron
+    painter.line_segment(
+        [
+            egui::pos2(cx - 3.5, cy + 1.0),
+            egui::pos2(cx, cy + 4.5),
+        ],
+        Stroke::new(1.2, color),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(cx, cy + 4.5),
+            egui::pos2(cx + 3.5, cy + 1.0),
+        ],
+        Stroke::new(1.2, color),
+    );
+    response.on_hover_text("Edit date/time")
+}
+
+fn is_temporal(type_name: &str) -> bool {
+    let kind = type_name.to_ascii_lowercase();
+    kind.contains("date") || kind.contains("time")
+}
+
+fn is_numeric(type_name: &str) -> bool {
+    let kind = type_name.to_ascii_lowercase();
+    let trimmed = kind.split('(').next().unwrap_or(&kind).trim();
+    matches!(
+        trimmed,
+        "int"
+            | "integer"
+            | "smallint"
+            | "bigint"
+            | "tinyint"
+            | "mediumint"
+            | "serial"
+            | "bigserial"
+            | "smallserial"
+            | "float"
+            | "real"
+            | "double"
+            | "double precision"
+            | "numeric"
+            | "decimal"
+            | "number"
+            | "money"
+            | "smallmoney"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "float4"
+            | "float8"
+    ) || trimmed.starts_with("numeric")
+        || trimmed.starts_with("decimal")
+        || (trimmed.contains("int")
+            && !trimmed.contains("interval")
+            && !trimmed.contains("point"))
 }
 
 /// Center the glyph ink in the row, not the fallback font's line box.

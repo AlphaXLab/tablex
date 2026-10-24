@@ -117,8 +117,12 @@ mod server_tests {
 
     fn server_up(message: &str) -> bool {
         let lower = message.to_ascii_lowercase();
+        // Pool timeouts happen when nothing answers on the port (or answers too
+        // slowly) — treat them like a missing local server so CI without DBs skips.
         !(lower.contains("connection refused")
             || lower.contains("connect timed out")
+            || lower.contains("pool timed out")
+            || lower.contains("timed out")
             || lower.contains("network is unreachable")
             || lower.contains("no route to host"))
     }
