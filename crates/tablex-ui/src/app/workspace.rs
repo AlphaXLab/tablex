@@ -23,8 +23,9 @@ use super::{
 
 /// TablePlus-like side panel widths. Content must never expand these — only the
 /// user dragging the resize handle may change the persisted panel size.
-const SIDEBAR_DEFAULT: f32 = 240.0;
-const SIDEBAR_MIN: f32 = 180.0;
+/// Default ~200 pt matches TablePlus's fairly narrow left sidebar.
+const SIDEBAR_DEFAULT: f32 = 200.0;
+const SIDEBAR_MIN: f32 = 160.0;
 const SIDEBAR_MAX: f32 = 400.0;
 const INSPECTOR_DEFAULT: f32 = 280.0;
 const INSPECTOR_MIN: f32 = 200.0;
