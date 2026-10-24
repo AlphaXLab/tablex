@@ -22,6 +22,15 @@ pub const RADIUS_PILL: u8 = 12;
 pub const ROW_H: f32 = 28.0;
 pub const HEADER_H: f32 = 28.0;
 
+/// Compact TablePlus-like toolbar chrome (~37 pt tall with margins).
+pub const TOOLBAR_ICON: f32 = 22.0;
+pub const TOOLBAR_GLYPH: f32 = 14.0;
+/// Center-to-center pitch for the left/right icon clusters (~24–25 pt).
+pub const TOOLBAR_ICON_GAP: f32 = 3.0;
+pub const TOOLBAR_PILL_H: f32 = 28.0;
+/// macOS traffic-light cluster width when lights sit in the toolbar row.
+pub const TOOLBAR_TRAFFIC_LIGHTS: f32 = 68.0;
+
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
@@ -142,7 +151,8 @@ pub fn palette(dark: bool) -> Palette {
             production_text: hex(0xffb4b4),
             header: hex(0x25272d),
             zebra: hex(0x202228),
-            grid_line: hex(0x2e3138),
+            // Visible through header / zebra / selection, still a hairline.
+            grid_line: hex(0x3a3f4a),
             danger: hex(0xff8b8b),
             danger_bg: hex(0x481c1c),
             ok: hex(0x3dd68c),
@@ -168,7 +178,7 @@ pub fn palette(dark: bool) -> Palette {
             production_text: hex(0x9f1239),
             header: hex(0xe4e7ee),
             zebra: hex(0xf3f5f8),
-            grid_line: hex(0xd5d9e2),
+            grid_line: hex(0xc5cad4),
             danger: hex(0xb42318),
             danger_bg: hex(0xfde8e8),
             ok: hex(0x0e7a43),

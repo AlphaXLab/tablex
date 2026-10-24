@@ -201,12 +201,15 @@ impl TableXApp {
             .collapsible(false)
             .resizable(true)
             .default_width(480.0)
+            .min_width(440.0)
+            .max_width(640.0)
             .show(ctx, |ui| {
                 let Some(dialog) = self.export_dialog.as_mut() else {
                     return;
                 };
                 let busy = dialog.busy;
                 ui.set_min_width(440.0);
+                ui.set_max_width(620.0);
                 ui.label(if dialog.column_mode {
                     "Export this table"
                 } else {
@@ -313,7 +316,7 @@ impl TableXApp {
                 });
                 if !dialog.status.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(dialog.status.as_str());
+                    ui.add(egui::Label::new(dialog.status.as_str()).wrap());
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -699,11 +702,14 @@ impl TableXApp {
             .collapsible(false)
             .resizable(true)
             .default_width(460.0)
+            .min_width(420.0)
+            .max_width(640.0)
             .show(ctx, |ui| {
                 let Some(dump) = self.dump_import.as_ref() else {
                     return;
                 };
-                ui.label(title.as_str());
+                ui.set_max_width(620.0);
+                ui.add(egui::Label::new(title.as_str()).wrap());
                 let total = dump.pieces.len().max(1) as f32;
                 let done = match dump.phase {
                     DumpPhase::Commit | DumpPhase::Failed => dump.pieces.len(),
@@ -721,7 +727,13 @@ impl TableXApp {
                     egui::ScrollArea::vertical()
                         .max_height(180.0)
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(error).font(crate::theme::mono(12.0)));
+                            ui.set_max_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(error).font(crate::theme::mono(12.0)),
+                                )
+                                .wrap(),
+                            );
                         });
                 }
                 ui.add_space(8.0);

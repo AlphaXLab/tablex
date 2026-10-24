@@ -21,6 +21,45 @@ use super::{
     SidebarItem, SidebarTab, TabKind, TableMode, TableXApp, QUERY_ROW_CAP,
 };
 
+/// TablePlus-like side panel widths. Content must never expand these — only the
+/// user dragging the resize handle may change the persisted panel size.
+const SIDEBAR_DEFAULT: f32 = 240.0;
+const SIDEBAR_MIN: f32 = 180.0;
+const SIDEBAR_MAX: f32 = 400.0;
+const INSPECTOR_DEFAULT: f32 = 280.0;
+const INSPECTOR_MIN: f32 = 200.0;
+const INSPECTOR_MAX: f32 = 420.0;
+
+/// Pin panel content to the allocated width so widgets cannot grow [`PanelState`].
+fn lock_panel_width(ui: &mut egui::Ui) {
+    // Use max_rect (the panel's hard allocation), not available_width after
+    // spacing, so min/max stay aligned with what egui already reserved.
+    let width = ui.max_rect().width();
+    ui.set_max_width(width);
+    ui.set_min_width(width);
+}
+
+/// Left inset for macOS traffic lights that share the toolbar row.
+///
+/// Only reserve space when the lights are actually drawn over this bar
+/// (full-size content view, windowed). In fullscreen — or on other platforms —
+/// start the icon cluster at the normal left padding.
+fn toolbar_traffic_light_inset(ui: &egui::Ui) -> f32 {
+    // Keep the constant referenced on every target so Linux builds don't warn.
+    let lights = theme::TOOLBAR_TRAFFIC_LIGHTS;
+    if !cfg!(target_os = "macos") {
+        return 0.0;
+    }
+    let fullscreen = ui
+        .ctx()
+        .input(|input| input.viewport().fullscreen.unwrap_or(false));
+    if fullscreen {
+        0.0
+    } else {
+        lights
+    }
+}
+
 impl TableXApp {
     pub(super) fn show_workspace(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
@@ -36,38 +75,64 @@ impl TableXApp {
 
         egui::Panel::top("toolbar")
             .resizable(false)
+            .exact_size(theme::TOOLBAR_PILL_H + 8.0)
+            // TablePlus has no hairline under the toolbar — content meets the bar directly.
+            .show_separator_line(false)
             .frame(
                 Frame::new()
                     .fill(pal.chrome)
-                    .inner_margin(Margin::symmetric(8, 6)),
+                    // Compact vertical padding so the pill nearly fills the bar.
+                    .inner_margin(Margin::symmetric(8, 4)),
             )
             .show(ui, |ui| self.toolbar(ui));
 
         if self.show_sidebar {
             egui::Panel::left("sidebar")
                 .resizable(true)
-                .default_size(252.0)
-                .min_size(200.0)
-                .max_size(440.0)
+                .default_size(SIDEBAR_DEFAULT)
+                .min_size(SIDEBAR_MIN)
+                .max_size(SIDEBAR_MAX)
                 .frame(
                     Frame::new()
                         .fill(pal.sidebar)
                         .inner_margin(Margin::symmetric(8, 8)),
                 )
-                .show(ui, |ui| self.sidebar(ui));
+                .show(ui, |ui| {
+                    // egui persists the Frame response rect into PanelState every
+                    // frame. Content that reports a wider desired size (long
+                    // labels, TextEdit::desired_width(available)) therefore grows
+                    // the panel on every repaint / mouse move. Lock the content
+                    // width to the allocated panel so only the resize handle
+                    // can change it.
+                    lock_panel_width(ui);
+                    super::form::layout_trace(
+                        "sidebar",
+                        ui.max_rect().width(),
+                        ui.max_rect().height(),
+                    );
+                    self.sidebar(ui);
+                });
         }
         if self.show_inspector {
             egui::Panel::right("inspector")
                 .resizable(true)
-                .default_size(280.0)
-                .min_size(200.0)
-                .max_size(460.0)
+                .default_size(INSPECTOR_DEFAULT)
+                .min_size(INSPECTOR_MIN)
+                .max_size(INSPECTOR_MAX)
                 .frame(
                     Frame::new()
                         .fill(pal.sidebar)
                         .inner_margin(Margin::symmetric(10, 8)),
                 )
-                .show(ui, |ui| self.inspector(ui));
+                .show(ui, |ui| {
+                    lock_panel_width(ui);
+                    super::form::layout_trace(
+                        "inspector",
+                        ui.max_rect().width(),
+                        ui.max_rect().height(),
+                    );
+                    self.inspector(ui);
+                });
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(pal.canvas).inner_margin(Margin::same(0)))
@@ -122,33 +187,35 @@ impl TableXApp {
             (text, config.environment)
         });
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            // Traffic lights sit in this row on macOS (full-size content view).
-            #[cfg(target_os = "macos")]
-            ui.add_space(72.0);
-            if widgets::icon_button(ui, Icon::Plug, "Open a connection", false, 30.0).clicked() {
+        ui.horizontal_centered(|ui| {
+            // ~24–25 pt pitch between toolbar icons (TablePlus).
+            ui.spacing_mut().item_spacing.x = theme::TOOLBAR_ICON_GAP;
+            // Only inset for traffic lights when they actually sit in this row.
+            let lights = toolbar_traffic_light_inset(ui);
+            if lights > 0.0 {
+                ui.add_space(lights);
+            }
+            if widgets::toolbar_icon(ui, Icon::Plug, "Open a connection", false).clicked() {
                 open_connections = true;
             }
-            if widgets::icon_button(ui, Icon::CircleX, "Disconnect", false, 30.0).clicked() {
+            if widgets::toolbar_icon(ui, Icon::CircleX, "Disconnect", false).clicked() {
                 disconnect = true;
             }
-            if widgets::icon_button(ui, Icon::Eye, "Quick Look", false, 30.0).clicked() {
+            if widgets::toolbar_icon(ui, Icon::Eye, "Quick Look", false).clicked() {
                 quick_look = true;
             }
-            if widgets::icon_button(ui, Icon::ListArrow, "Import data", false, 30.0).clicked() {
+            if widgets::toolbar_icon(ui, Icon::ListArrow, "Import data", false).clicked() {
                 open_import = true;
             }
             let lock_icon = if read_only { Icon::Lock } else { Icon::Unlock };
-            if widgets::icon_button(ui, lock_icon, "Read-only", read_only, 30.0).clicked() {
+            if widgets::toolbar_icon(ui, lock_icon, "Read-only", read_only).clicked() {
                 toggle_read_only = true;
             }
-            let db_button = widgets::icon_button(
+            let db_button = widgets::toolbar_icon(
                 ui,
                 Icon::Database,
                 "Schemas",
                 self.schema_focus.is_some(),
-                30.0,
             );
             egui::Popup::menu(&db_button).show(|ui| {
                 ui.set_min_width(180.0);
@@ -168,12 +235,17 @@ impl TableXApp {
                     }
                 }
             });
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new("SQL").color(pal.text_faint).size(12.0));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("SQL").color(pal.text_faint).size(11.0));
+            // Clear gap between the dim SQL label and the connection pill.
+            ui.add_space(12.0);
             // Pill fills everything between SQL and the right-hand icon cluster.
-            let right_w = 7.0 * 30.0 + 6.0 * 4.0;
+            let icon = theme::TOOLBAR_ICON;
+            let gap = theme::TOOLBAR_ICON_GAP;
+            let right_w = 7.0 * icon + 6.0 * gap + 8.0;
             let pill_w = (ui.available_width() - right_w).max(120.0);
-            let (pill_rect, _) = ui.allocate_exact_size(egui::vec2(pill_w, 26.0), Sense::hover());
+            let (pill_rect, _) =
+                ui.allocate_exact_size(egui::vec2(pill_w, theme::TOOLBAR_PILL_H), Sense::hover());
             if let Some((text, environment)) = &pill {
                 paint_status_pill(
                     ui.painter(),
@@ -183,16 +255,16 @@ impl TableXApp {
                     ui.visuals().dark_mode,
                 );
             }
-            if widgets::icon_button(ui, Icon::BarChart, "Metrics", false, 30.0).clicked() {
+            if widgets::toolbar_icon(ui, Icon::BarChart, "Metrics", false).clicked() {
                 metrics = true;
             }
-            if widgets::icon_button(ui, Icon::Refresh, "Refresh schemas", false, 30.0).clicked() {
+            if widgets::toolbar_icon(ui, Icon::Refresh, "Refresh schemas", false).clicked() {
                 refresh = true;
             }
-            if widgets::icon_button(ui, Icon::Search, "Open Anything", false, 30.0).clicked() {
+            if widgets::toolbar_icon(ui, Icon::Search, "Open Anything", false).clicked() {
                 open_anything = true;
             }
-            let more = widgets::icon_button(ui, Icon::More, "More", false, 30.0);
+            let more = widgets::toolbar_icon(ui, Icon::More, "More", false);
             egui::Popup::menu(&more)
                 .align(egui::RectAlign::BOTTOM_END)
                 .gap(6.0)
@@ -226,6 +298,7 @@ impl TableXApp {
                         toggle_theme = true;
                     }
                 });
+            ui.add_space(4.0);
             if widgets::panel_toggle(ui, Icon::SidebarLeft, "Toggle sidebar", sidebar).clicked() {
                 sidebar = !sidebar;
             }
@@ -240,13 +313,6 @@ impl TableXApp {
                 inspector = !inspector;
             }
         });
-
-        let line = ui.max_rect();
-        ui.painter().hline(
-            line.x_range(),
-            line.bottom(),
-            Stroke::new(1.0, pal.separator),
-        );
 
         self.show_sidebar = sidebar;
         self.show_inspector = inspector;
@@ -398,9 +464,13 @@ impl TableXApp {
         let mut kind_functions = self.kind_functions;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let search_w = (ui.available_width() - 32.0).max(40.0);
+            // Keep search + filter button within available_width — overflowing
+            // by even 1–2 px per frame grows SidePanel via PanelState.
+            let filter_btn = 24.0;
+            let search_w =
+                (ui.available_width() - filter_btn - ui.spacing().item_spacing.x).max(40.0);
             ui.allocate_ui_with_layout(
-                egui::vec2(search_w, 32.0),
+                egui::vec2(search_w, 28.0),
                 Layout::top_down(egui::Align::Min),
                 |ui| {
                     let grab = self.focus_item_search;
@@ -409,7 +479,7 @@ impl TableXApp {
                 },
             );
             let filter_button =
-                widgets::icon_button(ui, Icon::Sliders, "Filter the list", false, 30.0);
+                widgets::icon_button(ui, Icon::Sliders, "Filter the list", false, filter_btn);
             egui::Popup::menu(&filter_button)
                 .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
                 .show(|ui| {
@@ -706,12 +776,20 @@ impl TableXApp {
             if naming {
                 bar.horizontal(|ui| {
                     let width = (ui.available_width() - 64.0).max(40.0);
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut self.group_draft)
-                            .id(ui.make_persistent_id("new-group-name"))
-                            .hint_text("Group name")
-                            .desired_width(width),
-                    );
+                    let response = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(width, 24.0),
+                            Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.group_draft)
+                                        .id(ui.make_persistent_id("new-group-name"))
+                                        .hint_text("Group name")
+                                        .desired_width(f32::INFINITY),
+                                )
+                            },
+                        )
+                        .inner;
                     if grab_group {
                         response.request_focus();
                     }
@@ -918,7 +996,26 @@ impl TableXApp {
                     };
                     let selected = index == self.active_tab;
                     ui.horizontal(|ui| {
-                        if ui.selectable_label(selected, label).clicked() {
+                        let text_w = (ui.available_width() - 22.0).max(40.0);
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(text_w, 22.0), Sense::click());
+                        if selected {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(4), pal.selection);
+                        } else if response.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(4), pal.hover);
+                        }
+                        let mut painter = ui.painter().clone();
+                        painter.shrink_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0)));
+                        painter.text(
+                            rect.left_center() + egui::vec2(4.0, 0.0),
+                            Align2::LEFT_CENTER,
+                            label,
+                            theme::ui(12.5),
+                            pal.text,
+                        );
+                        if response.clicked() {
                             focus = Some(index);
                         }
                         if widgets::icon_button(ui, Icon::Close, "Close query", false, 18.0)
@@ -961,10 +1058,27 @@ impl TableXApp {
                 }
                 for (at, sql) in &entries {
                     let first = sql.lines().next().unwrap_or(sql);
-                    let response = ui.selectable_label(false, format!("{at}  {first}"));
+                    let label = format!("{at}  {first}");
+                    let width = ui.available_width();
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::click());
+                    if response.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(4), pal.hover);
+                    }
+                    let mut painter = ui.painter().clone();
+                    painter.shrink_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0)));
+                    painter.text(
+                        rect.left_center() + egui::vec2(4.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        label,
+                        theme::ui(12.0),
+                        pal.text,
+                    );
                     if response.clicked() {
                         open_sql = Some(sql.clone());
                     }
+                    response.on_hover_text(first);
                 }
             });
         if let Some(sql) = open_sql {
@@ -1029,14 +1143,16 @@ impl TableXApp {
                 } else if highlight {
                     let mut job = highlight::job(&text, dark);
                     job.wrap.max_width = ui.available_width();
-                    ui.add(egui::Label::new(job).selectable(true));
+                    ui.add(egui::Label::new(job).wrap().selectable(true));
                 } else {
+                    ui.set_max_width(ui.available_width());
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(text)
                                 .font(theme::mono(13.0))
                                 .color(pal.text),
                         )
+                        .wrap()
                         .selectable(true),
                     );
                 }
@@ -1080,16 +1196,18 @@ impl TableXApp {
         let mut hide_null = self.hide_null_fields;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let search_w = (ui.available_width() - 32.0).max(40.0);
+            let filter_btn = 24.0;
+            let search_w =
+                (ui.available_width() - filter_btn - ui.spacing().item_spacing.x).max(40.0);
             ui.allocate_ui_with_layout(
-                egui::vec2(search_w, 32.0),
+                egui::vec2(search_w, 28.0),
                 Layout::top_down(egui::Align::Min),
                 |ui| {
                     widgets::search_field(ui, &mut self.field_filter, "Search for field...", false);
                 },
             );
             let filter_button =
-                widgets::icon_button(ui, Icon::Sliders, "Field options", false, 30.0);
+                widgets::icon_button(ui, Icon::Sliders, "Field options", false, filter_btn);
             egui::Popup::menu(&filter_button)
                 .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
                 .show(|ui| {
@@ -1155,39 +1273,68 @@ impl TableXApp {
                     }
                     shown += 1;
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&field.name).color(pal.text).size(12.0));
-                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            let ty = if field.type_name.is_empty() {
-                                "—"
-                            } else {
-                                field.type_name.as_str()
-                            };
-                            ui.label(egui::RichText::new(ty).color(pal.text_faint).size(11.0));
-                        });
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let ty = if field.type_name.is_empty() {
+                            "—"
+                        } else {
+                            field.type_name.as_str()
+                        };
+                        let ty_w = 72.0;
+                        let name_w = (ui.available_width() - ty_w).max(40.0);
+                        ui.add_sized(
+                            [name_w, 18.0],
+                            egui::Label::new(
+                                egui::RichText::new(&field.name).color(pal.text).size(12.0),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_sized(
+                            [ty_w, 18.0],
+                            egui::Label::new(
+                                egui::RichText::new(ty).color(pal.text_faint).size(11.0),
+                            )
+                            .truncate(),
+                        );
                     });
                     let before = field.draft.clone();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let chevron_w = 22.0;
-                        let width = (ui.available_width() - chevron_w - 4.0).max(40.0);
+                        let width =
+                            (ui.available_width() - chevron_w - ui.spacing().item_spacing.x).max(40.0);
+                        // INFINITY fills the allocated region without reporting a
+                        // larger desired width back into the panel (growth loop).
                         let edit = if field.multiline {
                             egui::TextEdit::multiline(&mut field.draft)
                                 .desired_rows(3)
-                                .desired_width(width)
+                                .desired_width(f32::INFINITY)
                         } else {
-                            egui::TextEdit::singleline(&mut field.draft).desired_width(width)
+                            egui::TextEdit::singleline(&mut field.draft)
+                                .desired_width(f32::INFINITY)
                         };
-                        let response = ui.add(
-                            edit.font(theme::mono(13.0))
-                                .hint_text(
-                                    egui::RichText::new(&field.hint)
-                                        .color(pal.text_faint)
-                                        .italics()
-                                        .size(13.0),
-                                )
-                                .interactive(editable)
-                                .id(ui.make_persistent_id(("row-field", tab_id, &field.name))),
-                        );
+                        let response = ui
+                            .allocate_ui_with_layout(
+                                egui::vec2(width, if field.multiline { 54.0 } else { 24.0 }),
+                                Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.add(
+                                        edit.font(theme::mono(13.0))
+                                            .hint_text(
+                                                egui::RichText::new(&field.hint)
+                                                    .color(pal.text_faint)
+                                                    .italics()
+                                                    .size(13.0),
+                                            )
+                                            .interactive(editable)
+                                            .id(ui.make_persistent_id((
+                                                "row-field",
+                                                tab_id,
+                                                &field.name,
+                                            ))),
+                                    )
+                                },
+                            )
+                            .inner;
                         if field.dirty {
                             ui.painter().rect_stroke(
                                 response.rect.expand(1.0),
@@ -1360,19 +1507,25 @@ impl TableXApp {
         if let Some(draft) = self.redis_draft.as_mut() {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Key").color(pal.text_muted).size(12.0));
-                ui.label(
-                    egui::RichText::new(&draft.key)
-                        .color(pal.text)
-                        .monospace()
-                        .size(12.5),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&draft.key)
+                            .color(pal.text)
+                            .monospace()
+                            .size(12.5),
+                    )
+                    .truncate(),
                 );
             });
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Type").color(pal.text_muted).size(12.0));
-                ui.label(
-                    egui::RichText::new(&draft.type_name)
-                        .color(pal.text)
-                        .size(12.5),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&draft.type_name)
+                            .color(pal.text)
+                            .size(12.5),
+                    )
+                    .truncate(),
                 );
                 ui.add_space(12.0);
                 ui.label(egui::RichText::new("TTL").color(pal.text_muted).size(12.0));
@@ -1387,15 +1540,27 @@ impl TableXApp {
                 "stream" => "Stream entries are read-only",
                 _ => "Value",
             };
-            ui.label(egui::RichText::new(hint).color(pal.text_faint).size(11.0));
-            let before = draft.body.clone();
-            let response = ui.add(
-                egui::TextEdit::multiline(&mut draft.body)
-                    .desired_rows(12)
-                    .desired_width(ui.available_width())
-                    .font(theme::mono(12.5))
-                    .interactive(editable && !draft.readonly),
+            ui.add(
+                egui::Label::new(egui::RichText::new(hint).color(pal.text_faint).size(11.0))
+                    .truncate(),
             );
+            let before = draft.body.clone();
+            let edit_w = ui.available_width();
+            let response = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(edit_w, 12.0 * 18.0),
+                    Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut draft.body)
+                                .desired_rows(12)
+                                .desired_width(f32::INFINITY)
+                                .font(theme::mono(12.5))
+                                .interactive(editable && !draft.readonly),
+                        )
+                    },
+                )
+                .inner;
             if draft.body != before {
                 draft.dirty = true;
             }
@@ -1555,6 +1720,8 @@ impl TableXApp {
             .collapsible(false)
             .resizable(true)
             .default_width(440.0)
+            .min_width(360.0)
+            .max_width(720.0)
             .show(ctx, |ui| {
                 ui.add(
                     egui::TextEdit::multiline(&mut text)
@@ -3019,16 +3186,22 @@ impl TableXApp {
             .collapsible(false)
             .resizable(true)
             .default_width(480.0)
+            .min_width(400.0)
+            .max_width(720.0)
             .show(ctx, |ui| {
                 let Some(overview) = self.overview.as_ref() else {
                     return;
                 };
                 let pal = theme::palette(ui.visuals().dark_mode);
-                ui.label(
-                    egui::RichText::new(overview.name.clone())
-                        .strong()
-                        .size(16.0)
-                        .color(pal.text),
+                ui.set_max_width(700.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(overview.name.clone())
+                            .strong()
+                            .size(16.0)
+                            .color(pal.text),
+                    )
+                    .wrap(),
                 );
                 ui.label(
                     egui::RichText::new(overview.kind.label())
@@ -3067,10 +3240,14 @@ impl TableXApp {
                     overview.ddl.clone()
                 };
                 egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(ddl)
-                            .font(theme::mono(12.0))
-                            .color(pal.text),
+                    ui.set_max_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(ddl)
+                                .font(theme::mono(12.0))
+                                .color(pal.text),
+                        )
+                        .wrap(),
                     );
                 });
             });
@@ -3092,6 +3269,8 @@ impl TableXApp {
             .collapsible(false)
             .resizable(false)
             .default_width(360.0)
+            .min_width(360.0)
+            .max_width(360.0)
             .show(ctx, |ui| {
                 let Some(dialog) = self.clone_dialog.as_mut() else {
                     return;
@@ -3142,11 +3321,14 @@ impl TableXApp {
             .collapsible(false)
             .resizable(true)
             .default_width(520.0)
+            .min_width(420.0)
+            .max_width(640.0)
             .show(ctx, |ui| {
                 let Some(dialog) = self.destructive.as_mut() else {
                     return;
                 };
                 let pal = theme::palette(ui.visuals().dark_mode);
+                ui.set_max_width(620.0);
                 ui.label("This runs the statement below.");
                 if dialog.engine == EngineKind::Postgres {
                     ui.checkbox(&mut dialog.cascade, "CASCADE");
@@ -3159,10 +3341,14 @@ impl TableXApp {
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(sql)
-                                    .font(theme::mono(12.5))
-                                    .color(pal.text),
+                            ui.set_max_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(sql)
+                                        .font(theme::mono(12.5))
+                                        .color(pal.text),
+                                )
+                                .wrap(),
                             );
                         });
                     });
@@ -3297,7 +3483,9 @@ fn group_header(ui: &mut egui::Ui, title: &str, open: bool) -> bool {
         chevron,
         pal.text_faint,
     );
-    ui.painter().text(
+    let mut painter = ui.painter().clone();
+    painter.shrink_clip_rect(rect.shrink2(egui::vec2(22.0, 0.0)));
+    painter.text(
         rect.left_center() + egui::vec2(22.0, 0.0),
         Align2::LEFT_CENTER,
         title,

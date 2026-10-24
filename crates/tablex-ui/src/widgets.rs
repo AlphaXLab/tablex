@@ -45,26 +45,42 @@ pub fn icon_button(
     response.on_hover_text(tip)
 }
 
-/// Sidebar toggle drawn as an outline in the accent color while it is on.
-pub fn panel_toggle(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> egui::Response {
-    let size = 30.0;
+/// Compact TablePlus-style toolbar glyph: small, muted, no filled chip.
+pub fn toolbar_icon(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tip: &str,
+    active: bool,
+) -> egui::Response {
+    let size = theme::TOOLBAR_ICON;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     let pal = colors(ui);
-    if active {
-        ui.painter()
-            .rect_filled(rect.shrink(3.0), CornerRadius::same(6), pal.accent);
-    } else if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), pal.hover);
-    }
     let color = if active {
-        Color32::WHITE
+        pal.accent
+    } else if response.hovered() || response.highlighted() {
+        pal.text
+    } else {
+        pal.text_faint
+    };
+    let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(theme::TOOLBAR_GLYPH, theme::TOOLBAR_GLYPH));
+    icons::paint(ui.painter(), icon_rect, icon, color);
+    response.on_hover_text(tip)
+}
+
+/// Panel toggles: outline glyphs only — accent when the panel is shown, muted when hidden.
+pub fn panel_toggle(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> egui::Response {
+    let size = theme::TOOLBAR_ICON;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    let pal = colors(ui);
+    let color = if active {
+        pal.accent
     } else if response.hovered() {
         pal.text
     } else {
-        pal.text_muted
+        pal.text_faint
     };
-    let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0));
+    let icon_rect =
+        Rect::from_center_size(rect.center(), egui::vec2(theme::TOOLBAR_GLYPH, theme::TOOLBAR_GLYPH));
     icons::paint(ui.painter(), icon_rect, icon, color);
     response.on_hover_text(tip)
 }
@@ -75,7 +91,8 @@ pub fn search_field(
     hint: &str,
     grab_focus: bool,
 ) -> egui::Response {
-    let height = 32.0;
+    let height = ui.available_height().clamp(26.0, 32.0);
+    // Never ask for more than the parent allocated — SidePanel persists any overflow.
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
     let pal = colors(ui);
@@ -99,7 +116,9 @@ pub fn search_field(
             .hint_text(hint)
             .frame(Frame::NONE)
             .font(egui::TextStyle::Body)
-            .desired_width(edit_rect.width()),
+            // Fill the allocated edit rect; never report available_width as a
+            // desired size (that feedback loop grows side panels / windows).
+            .desired_width(f32::INFINITY),
     );
     if grab_focus {
         edit.request_focus();
@@ -191,41 +210,56 @@ pub fn error_banner(ui: &mut egui::Ui, message: &str) {
 /// Inline connection error: short title + readable driver detail.
 pub fn connect_error_banner(ui: &mut egui::Ui, title: &str, detail: &str) {
     let pal = colors(ui);
+    let max_w = ui.available_width();
     Frame::new()
         .fill(pal.danger_bg)
         .inner_margin(Margin::symmetric(10, 8))
         .corner_radius(theme::RADIUS_MD)
         .show(ui, |ui| {
-            ui.set_max_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(title)
-                    .color(pal.danger)
-                    .strong()
-                    .size(13.0),
+            // Wrap inside the parent width so long driver messages cannot widen dialogs.
+            ui.set_max_width(max_w);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(title)
+                        .color(pal.danger)
+                        .strong()
+                        .size(13.0),
+                )
+                .wrap(),
             );
             if detail != title && !detail.is_empty() {
                 ui.add_space(2.0);
-                ui.label(egui::RichText::new(detail).color(pal.danger).size(12.0));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(detail).color(pal.danger).size(12.0))
+                        .wrap(),
+                );
             }
         });
 }
 
 pub fn success_banner(ui: &mut egui::Ui, title: &str, detail: &str) {
     let pal = colors(ui);
+    let max_w = ui.available_width();
     Frame::new()
         .fill(pal.ok_bg)
         .inner_margin(Margin::symmetric(10, 8))
         .corner_radius(theme::RADIUS_MD)
         .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(title)
-                    .color(pal.ok)
-                    .strong()
-                    .size(13.0),
+            ui.set_max_width(max_w);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(title)
+                        .color(pal.ok)
+                        .strong()
+                        .size(13.0),
+                )
+                .wrap(),
             );
             if !detail.is_empty() {
                 ui.add_space(2.0);
-                ui.label(egui::RichText::new(detail).color(pal.ok).size(12.0));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(detail).color(pal.ok).size(12.0)).wrap(),
+                );
             }
         });
 }
@@ -261,7 +295,9 @@ pub fn section_header(
         icon,
         pal.text_muted,
     );
-    ui.painter().text(
+    let mut painter = ui.painter().clone();
+    painter.shrink_clip_rect(rect.shrink2(egui::vec2(40.0, 0.0)));
+    painter.text(
         rect.left_center() + egui::vec2(40.0, 0.0),
         Align2::LEFT_CENTER,
         title,
