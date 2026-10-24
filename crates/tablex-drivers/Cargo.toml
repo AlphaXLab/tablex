@@ -4,12 +4,19 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "PostgreSQL, MySQL/MariaDB, and SQLite sessions for TableX"
+description = "Database sessions for TableX (Postgres, MySQL, SQLite, SQL Server, Redis)"
 
 [dependencies]
 async-trait = "0.1"
 chrono = "0.4"
 futures-util = "0.3"
+redis = { version = "0.27", default-features = false, features = [
+    "tokio-comp",
+    "tokio-rustls-comp",
+    "connection-manager",
+] }
+russh = "0.45"
+russh-keys = "0.45"
 serde_json = "1"
 sqlx = { version = "0.9", features = [
     "runtime-tokio",
@@ -24,6 +31,14 @@ sqlx = { version = "0.9", features = [
     "rust_decimal",
 ] }
 tablex-core = { path = "../tablex-core" }
+tiberius = { version = "0.12", default-features = false, features = [
+    "tds73",
+    "chrono",
+    "rustls",
+    "rust_decimal",
+] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 uuid = "1"
 
 [dev-dependencies]

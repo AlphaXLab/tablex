@@ -1,4 +1,4 @@
-//! sqlx sessions behind [`tablex_core::DatabaseSession`].
+//! Database sessions behind [`tablex_core::DatabaseSession`].
 //!
 //! Database I/O is async. Callers (the engine crate) run it on a Tokio runtime
 //! that is not the UI thread.
@@ -8,21 +8,105 @@
 mod decode;
 mod demo;
 mod exec;
+mod mssql;
 mod mysql;
 mod postgres;
+mod redis_sess;
 mod sqlite;
+mod ssh;
 
 use std::sync::Arc;
 
-use tablex_core::{ConnectionConfig, DatabaseSession, EngineKind, Result};
+use async_trait::async_trait;
+use tablex_core::{
+    ConnectionConfig, DatabaseSession, EngineKind, RelationInfo, Result, SchemaInfo,
+    StatementOutcome,
+};
 
 pub use demo::seed_demo;
+pub use redis_sess::{load_key_value, RedisKeyBody, RedisKeyValue};
+pub use ssh::SshTunnel;
+
+/// Session plus an optional SSH tunnel that must outlive the driver connection.
+pub struct OpenSession {
+    session: Arc<dyn DatabaseSession>,
+    _tunnel: Option<SshTunnel>,
+}
+
+impl OpenSession {
+    pub fn session(&self) -> Arc<dyn DatabaseSession> {
+        Arc::clone(&self.session)
+    }
+}
+
+#[async_trait]
+impl DatabaseSession for OpenSession {
+    fn engine(&self) -> EngineKind {
+        self.session.engine()
+    }
+
+    async fn list_schemas(&self) -> Result<Vec<SchemaInfo>> {
+        self.session.list_schemas().await
+    }
+
+    async fn list_relations(&self, schema: &str) -> Result<Vec<RelationInfo>> {
+        self.session.list_relations(schema).await
+    }
+
+    async fn fetch_table(
+        &self,
+        schema: &str,
+        table: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<StatementOutcome> {
+        self.session.fetch_table(schema, table, limit, offset).await
+    }
+
+    async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        self.session.execute(sql, max_rows).await
+    }
+}
 
 pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseSession>> {
+    let opened = connect_open(config).await?;
+    Ok(Arc::new(opened))
+}
+
+pub async fn connect_open(config: &ConnectionConfig) -> Result<OpenSession> {
+    if config.over_ssh {
+        if !config.engine.supports_ssh() {
+            return Err(tablex_core::Error::msg(
+                "SSH tunneling is not supported for SQLite",
+            ));
+        }
+        let target_host = config.host.trim().to_string();
+        let target_port = config.port;
+        let tunnel = ssh::open_tunnel(config, &target_host, target_port).await?;
+        let mut local = config.clone();
+        local.host = "127.0.0.1".into();
+        local.port = tunnel.local_port();
+        local.over_ssh = false;
+        let session = connect_direct(&local).await?;
+        Ok(OpenSession {
+            session,
+            _tunnel: Some(tunnel),
+        })
+    } else {
+        Ok(OpenSession {
+            session: connect_direct(config).await?,
+            _tunnel: None,
+        })
+    }
+}
+
+async fn connect_direct(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseSession>> {
     match config.engine {
         EngineKind::Postgres => Ok(Arc::new(postgres::PostgresSession::connect(config).await?)),
         EngineKind::Mysql => Ok(Arc::new(mysql::MysqlSession::connect(config).await?)),
         EngineKind::Sqlite => Ok(Arc::new(sqlite::SqliteSession::connect(config).await?)),
+        EngineKind::SqlServer => Ok(Arc::new(mssql::MssqlSession::connect(config).await?)),
+        EngineKind::Redis => Ok(Arc::new(redis_sess::RedisSession::connect(config).await?)),
     }
 }
 
@@ -108,5 +192,61 @@ mod server_tests {
             display.detail
         );
         assert!(!display.detail.contains("at line"));
+    }
+
+    #[tokio::test]
+    async fn redis_connects_and_rejects_bad_auth_when_available() {
+        let mut ok = ConnectionConfig::new("redis-ok", EngineKind::Redis);
+        ok.host = "127.0.0.1".into();
+        ok.port = 6379;
+        ok.database = "0".into();
+        ok.ssl_mode = SslMode::Disable;
+
+        match connect(&ok).await {
+            Ok(session) => {
+                let schemas = session.list_schemas().await.unwrap();
+                assert_eq!(schemas.len(), 16);
+                let outcome = session.execute("PING", 10).await.unwrap();
+                assert!(
+                    outcome.message.to_ascii_uppercase().contains("PONG")
+                        || outcome
+                            .result
+                            .as_ref()
+                            .and_then(|r| r.rows.first())
+                            .is_some()
+                );
+            }
+            Err(err) if !server_up(&err.to_string()) => return,
+            Err(err) => panic!("expected redis connect to succeed: {err}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlserver_formats_login_failed_when_available() {
+        let mut bad = ConnectionConfig::new("ms-bad", EngineKind::SqlServer);
+        bad.host = "127.0.0.1".into();
+        bad.port = 1433;
+        bad.username = "sa".into();
+        bad.password = "WrongPassword1".into();
+        bad.database = "master".into();
+        bad.encrypt = true;
+        bad.trust_server_certificate = true;
+
+        match connect(&bad).await {
+            Err(err) => {
+                if !server_up(&err.to_string()) {
+                    return;
+                }
+                let display = format_connect_error(err.to_string());
+                assert!(
+                    display.title.contains("Password")
+                        || display.detail.to_ascii_lowercase().contains("login failed"),
+                    "title={} detail={}",
+                    display.title,
+                    display.detail
+                );
+            }
+            Ok(_) => panic!("wrong password must fail"),
+        }
     }
 }

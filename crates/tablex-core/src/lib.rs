@@ -15,7 +15,8 @@ mod store;
 mod url;
 
 pub use config::{
-    ConnectionConfig, EngineKind, Environment, PasswordStorage, SslMode, StatusColor,
+    ConnectionConfig, EngineKind, Environment, PasswordStorage, SshAuthMethod, SslMode,
+    StatusColor,
 };
 pub use driver::DatabaseSession;
 pub use error::{format_connect_error, redact_secret, ConnectErrorDisplay, Error, Result};

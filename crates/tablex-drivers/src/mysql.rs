@@ -74,6 +74,8 @@ fn mysql_ssl(mode: SslMode) -> MySqlSslMode {
         SslMode::Disable => MySqlSslMode::Disabled,
         SslMode::Prefer => MySqlSslMode::Preferred,
         SslMode::Require => MySqlSslMode::Required,
+        SslMode::VerifyCa => MySqlSslMode::VerifyCa,
+        SslMode::VerifyFull => MySqlSslMode::VerifyIdentity,
     }
 }
 
