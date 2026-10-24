@@ -235,14 +235,20 @@ impl TableXApp {
                     }
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(theme::TOOLBAR_ICON_GAP);
             ui.label(egui::RichText::new("SQL").color(pal.text_faint).size(11.0));
             // Clear gap between the dim SQL label and the connection pill.
-            ui.add_space(12.0);
+            ui.add_space(theme::TOOLBAR_PILL_GAP);
             // Pill fills everything between SQL and the right-hand icon cluster.
+            // Right: pill gap + 4 action icons + small gap + 3 panel toggles.
             let icon = theme::TOOLBAR_ICON;
             let gap = theme::TOOLBAR_ICON_GAP;
-            let right_w = 7.0 * icon + 6.0 * gap + 8.0;
+            let right_w = theme::TOOLBAR_PILL_GAP
+                + 4.0 * icon
+                + 3.0 * gap
+                + theme::TOOLBAR_ICON_GAP
+                + 3.0 * icon
+                + 2.0 * gap;
             let pill_w = (ui.available_width() - right_w).max(120.0);
             let (pill_rect, _) =
                 ui.allocate_exact_size(egui::vec2(pill_w, theme::TOOLBAR_PILL_H), Sense::hover());
@@ -255,6 +261,7 @@ impl TableXApp {
                     ui.visuals().dark_mode,
                 );
             }
+            ui.add_space(theme::TOOLBAR_PILL_GAP);
             if widgets::toolbar_icon(ui, Icon::BarChart, "Metrics", false).clicked() {
                 metrics = true;
             }
@@ -298,7 +305,7 @@ impl TableXApp {
                         toggle_theme = true;
                     }
                 });
-            ui.add_space(4.0);
+            ui.add_space(theme::TOOLBAR_ICON_GAP);
             if widgets::panel_toggle(ui, Icon::SidebarLeft, "Toggle sidebar", sidebar).clicked() {
                 sidebar = !sidebar;
             }
@@ -1722,6 +1729,7 @@ impl TableXApp {
             .default_width(440.0)
             .min_width(360.0)
             .max_width(720.0)
+            .title_frame(theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 ui.add(
                     egui::TextEdit::multiline(&mut text)
@@ -3188,6 +3196,7 @@ impl TableXApp {
             .default_width(480.0)
             .min_width(400.0)
             .max_width(720.0)
+            .title_frame(theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(overview) = self.overview.as_ref() else {
                     return;
@@ -3271,6 +3280,7 @@ impl TableXApp {
             .default_width(360.0)
             .min_width(360.0)
             .max_width(360.0)
+            .title_frame(theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(dialog) = self.clone_dialog.as_mut() else {
                     return;
@@ -3323,6 +3333,7 @@ impl TableXApp {
             .default_width(520.0)
             .min_width(420.0)
             .max_width(640.0)
+            .title_frame(theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(dialog) = self.destructive.as_mut() else {
                     return;
