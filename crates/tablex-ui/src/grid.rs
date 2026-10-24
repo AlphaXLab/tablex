@@ -116,11 +116,26 @@ pub fn data_grid(
     );
     body_ui.shrink_clip_rect(body_rect);
     let row_count = result.rows.len();
+    // Column type flags once per frame (not per cell) — avoids to_ascii_lowercase allocs.
+    let col_kind: Vec<(bool, bool)> = result
+        .columns
+        .iter()
+        .map(|column| {
+            (
+                is_numeric(column.type_name.as_str()),
+                is_temporal(column.type_name.as_str()),
+            )
+        })
+        .collect();
     let output = ScrollArea::both()
         .id_salt(("grid-body", tab_id))
         .auto_shrink([false, false])
         .max_height(body_rect.height())
         .min_scrolled_height(body_rect.height())
+        // Apply wheel/trackpad deltas immediately. egui's scroll animation
+        // lerps the offset and reads as steppy on high-refresh displays when
+        // fresh deltas arrive every frame.
+        .animated(false)
         .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
         .show_viewport(&mut body_ui, |ui, viewport| {
             let rows = body_rows(
@@ -128,6 +143,8 @@ pub fn data_grid(
                 tab_id,
                 result,
                 &widths,
+                &col_kind,
+                viewport,
                 selected,
                 anchor,
                 dirty,
@@ -388,6 +405,8 @@ fn body_rows(
     tab_id: u64,
     result: &ResultSet,
     widths: &[f32],
+    col_kind: &[(bool, bool)],
+    viewport: Rect,
     selected: &[usize],
     anchor: usize,
     dirty: &HashSet<(usize, usize)>,
@@ -416,11 +435,49 @@ fn body_rows(
         return pick;
     }
 
+    // Visible row range in content coordinates (viewport is already scrolled).
+    let row_h = theme::ROW_H;
+    let n_rows = result.rows.len();
+    let mut first_row = ((viewport.min.y / row_h).floor() as isize).max(0) as usize;
+    let mut last_row = (((viewport.max.y / row_h).ceil() as isize) as usize)
+        .saturating_add(1)
+        .min(n_rows);
+    if let Some(edit) = edit.as_ref() {
+        first_row = first_row.min(edit.row);
+        last_row = last_row.max((edit.row + 1).min(n_rows));
+    }
+    // Visible column range — still allocate full row width for scroll extent.
+    let (mut first_col, mut last_col, mut x_before) =
+        visible_columns(widths, viewport.min.x, viewport.max.x);
+    // Keep an in-progress editor in the painted set even if it scrolled off-screen.
+    if let Some(edit) = edit.as_ref() {
+        if edit.column < first_col {
+            first_col = edit.column;
+            x_before = widths.iter().take(first_col).sum();
+        }
+        if edit.column >= last_col {
+            last_col = (edit.column + 1).min(widths.len());
+        }
+    }
+
+    if first_row > 0 {
+        ui.allocate_exact_size(
+            egui::vec2(total, first_row as f32 * row_h),
+            Sense::hover(),
+        );
+    }
+
     let mods = ui.input(|input| input.modifiers);
-    for (row_index, row) in result.rows.iter().enumerate() {
+    let selected_set: HashSet<usize> = selected.iter().copied().collect();
+    for row_index in first_row..last_row {
+        let row = &result.rows[row_index];
         let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(total, theme::ROW_H), Sense::hover());
-        let on = selected.contains(&row_index);
+            ui.allocate_exact_size(egui::vec2(total, row_h), Sense::hover());
+        // Skip paint when the allocated row misses the viewport (overscan edge).
+        if rect.max.y < viewport.min.y || rect.min.y > viewport.max.y {
+            continue;
+        }
+        let on = selected_set.contains(&row_index);
         let bg = if on {
             pal.selection
         } else if response.hovered() {
@@ -436,7 +493,6 @@ fn body_rows(
             rect.bottom() - 0.5,
             Stroke::new(1.0, pal.grid_line),
         );
-        // Column separators through every data row (selected / zebra / hover).
         paint_column_separators(
             ui.painter(),
             rect.min.x,
@@ -445,17 +501,15 @@ fn body_rows(
             Stroke::new(1.0, pal.grid_line),
         );
 
-        let mut x = rect.min.x;
-        for (col_index, width) in widths.iter().copied().enumerate() {
+        let mut x = rect.min.x + x_before;
+        for col_index in first_col..last_col {
+            let width = widths[col_index];
             let cell_rect =
-                Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(width, theme::ROW_H));
+                Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(width, row_h));
             let key = (row_index, col_index);
             let shown = overlay.get(&key).or_else(|| row.get(col_index));
             let cell = shown.unwrap_or(&CellValue::Null);
-            let column = result.columns.get(col_index);
-            let type_name = column.map(|c| c.type_name.as_str()).unwrap_or("");
-            let temporal = is_temporal(type_name);
-            let numeric = is_numeric(type_name);
+            let (numeric, temporal) = col_kind.get(col_index).copied().unwrap_or((false, false));
             let editing = edit
                 .as_ref()
                 .is_some_and(|edit| edit.row == row_index && edit.column == col_index);
@@ -530,7 +584,44 @@ fn body_rows(
             x += width;
         }
     }
+
+    let after = n_rows.saturating_sub(last_row);
+    if after > 0 {
+        ui.allocate_exact_size(egui::vec2(total, after as f32 * row_h), Sense::hover());
+    }
     pick
+}
+
+/// First/last visible column indices and the x-offset before `first_col`.
+fn visible_columns(widths: &[f32], view_min_x: f32, view_max_x: f32) -> (usize, usize, f32) {
+    if widths.is_empty() {
+        return (0, 0, 0.0);
+    }
+    let mut x = 0.0;
+    let mut first = 0;
+    let mut found_first = false;
+    let mut last = widths.len();
+    for (index, width) in widths.iter().copied().enumerate() {
+        let right = x + width;
+        if !found_first && right >= view_min_x {
+            first = index;
+            found_first = true;
+        }
+        if found_first && x > view_max_x {
+            last = index;
+            break;
+        }
+        x = right;
+    }
+    if !found_first {
+        // Viewport is past all columns — paint none, but keep scroll extent.
+        return (widths.len(), widths.len(), x);
+    }
+    // One column of overscan on each side for smoother scrubbing.
+    let first = first.saturating_sub(1);
+    let x_before = widths.iter().take(first).sum::<f32>();
+    let last = (last + 1).min(widths.len());
+    (first, last, x_before)
 }
 
 fn click_selection(
@@ -699,43 +790,89 @@ fn paint_temporal_chevron(
 }
 
 fn is_temporal(type_name: &str) -> bool {
-    let kind = type_name.to_ascii_lowercase();
-    kind.contains("date") || kind.contains("time")
+    // Case-insensitive without allocating a lowered String.
+    contains_ignore_ascii_case(type_name, "date") || contains_ignore_ascii_case(type_name, "time")
 }
 
 fn is_numeric(type_name: &str) -> bool {
-    let kind = type_name.to_ascii_lowercase();
-    let trimmed = kind.split('(').next().unwrap_or(&kind).trim();
+    let head = type_name.split('(').next().unwrap_or(type_name).trim();
     matches!(
-        trimmed,
+        head,
         "int"
             | "integer"
+            | "Integer"
+            | "INT"
+            | "INTEGER"
             | "smallint"
+            | "SMALLINT"
             | "bigint"
+            | "BIGINT"
             | "tinyint"
+            | "TINYINT"
             | "mediumint"
+            | "MEDIUMINT"
             | "serial"
+            | "SERIAL"
             | "bigserial"
+            | "BIGSERIAL"
             | "smallserial"
+            | "SMALLSERIAL"
             | "float"
+            | "FLOAT"
             | "real"
+            | "REAL"
             | "double"
+            | "DOUBLE"
             | "double precision"
+            | "DOUBLE PRECISION"
             | "numeric"
+            | "NUMERIC"
             | "decimal"
+            | "DECIMAL"
             | "number"
+            | "NUMBER"
             | "money"
+            | "MONEY"
             | "smallmoney"
+            | "SMALLMONEY"
             | "int2"
             | "int4"
             | "int8"
+            | "INT2"
+            | "INT4"
+            | "INT8"
             | "float4"
             | "float8"
-    ) || trimmed.starts_with("numeric")
-        || trimmed.starts_with("decimal")
-        || (trimmed.contains("int")
-            && !trimmed.contains("interval")
-            && !trimmed.contains("point"))
+            | "FLOAT4"
+            | "FLOAT8"
+    ) || starts_with_ignore_ascii_case(head, "numeric")
+        || starts_with_ignore_ascii_case(head, "decimal")
+        || (contains_ignore_ascii_case(head, "int")
+            && !contains_ignore_ascii_case(head, "interval")
+            && !contains_ignore_ascii_case(head, "point"))
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let n = needle.as_bytes();
+    haystack.as_bytes().windows(n.len()).any(|window| {
+        window
+            .iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let p = prefix.as_bytes();
+    h.len() >= p.len()
+        && h[..p.len()]
+            .iter()
+            .zip(p.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 /// Center the glyph ink in the row, not the fallback font's line box.
@@ -755,4 +892,112 @@ fn paint_galley_in_row(
         row.center().y - galley.size().y * 0.5
     };
     painter.galley(egui::pos2(left, pos_y), galley, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tablex_core::{CellValue, ColumnInfo, ResultSet};
+
+    fn sample_result(rows: usize, cols: usize) -> ResultSet {
+        let columns = (0..cols)
+            .map(|i| ColumnInfo {
+                name: format!("c{i}"),
+                type_name: if i % 5 == 0 {
+                    "integer".into()
+                } else if i % 5 == 1 {
+                    "timestamp".into()
+                } else {
+                    "text".into()
+                },
+            })
+            .collect();
+        let rows = (0..rows)
+            .map(|r| {
+                (0..cols)
+                    .map(|c| CellValue::Text(format!("r{r}_c{c}_abcdefghijklmnopqrstuvwxyz")))
+                    .collect()
+            })
+            .collect();
+        ResultSet {
+            columns,
+            rows,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn visible_columns_covers_the_viewport() {
+        let widths = vec![100.0; 20];
+        let (first, last, before) = visible_columns(&widths, 250.0, 450.0);
+        assert!(first <= 2, "first={first}");
+        assert!(last >= 5, "last={last}");
+        assert!((before - first as f32 * 100.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn numeric_and_temporal_detect_without_allocating_lowercased_strings() {
+        assert!(is_numeric("INTEGER"));
+        assert!(is_numeric("numeric(12,2)"));
+        assert!(!is_numeric("interval"));
+        assert!(is_temporal("timestamptz"));
+        assert!(is_temporal("DATE"));
+        assert!(!is_temporal("varchar"));
+    }
+
+    #[test]
+    fn cloning_a_large_result_set_is_expensive_relative_to_a_borrow() {
+        let result = sample_result(10_000, 32);
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            let _ = result.clone();
+        }
+        let clone_ms = start.elapsed().as_secs_f64() * 1_000.0;
+
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            let borrowed = &result;
+            let _ = borrowed.rows.len() + borrowed.columns.len();
+        }
+        let borrow_ms = start.elapsed().as_secs_f64() * 1_000.0;
+
+        // Clone should dominate; keep a soft floor so this stays meaningful on fast hosts.
+        assert!(
+            clone_ms > borrow_ms * 50.0 && clone_ms > 5.0,
+            "clone_ms={clone_ms:.2} borrow_ms={borrow_ms:.2}"
+        );
+    }
+
+    /// Prints per-frame clone cost for the sizes called out in the smoothness PR.
+    #[test]
+    fn report_per_frame_clone_cost_for_small_and_large_grids() {
+        for (rows, cols, label) in [(5usize, 12usize, "small"), (10_000, 32, "large")] {
+            let result = sample_result(rows, cols);
+            let iters = if rows > 100 { 10 } else { 2_000 };
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = result.clone();
+            }
+            let total_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let per_frame = total_ms / iters as f64;
+            println!("{label} {rows}x{cols}: {per_frame:.3} ms/clone ({iters} iters)");
+            if rows > 100 {
+                assert!(per_frame > 0.5, "expected large clone to be material");
+            }
+        }
+    }
+
+    #[test]
+    fn result_set_shape_helpers() {
+        let result = sample_result(5, 12);
+        assert_eq!(result.rows.len(), 5);
+        assert_eq!(result.columns.len(), 12);
+        let kinds: Vec<_> = result
+            .columns
+            .iter()
+            .map(|c| (is_numeric(&c.type_name), is_temporal(&c.type_name)))
+            .collect();
+        assert_eq!(kinds[0], (true, false));
+        assert_eq!(kinds[1], (false, true));
+    }
 }

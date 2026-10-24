@@ -120,6 +120,12 @@ pub struct TableXApp {
     export_dialog: Option<export_ui::ExportDialog>,
     export_run: Option<export_ui::ExportRun>,
     dump_import: Option<export_ui::DumpImport>,
+    /// Rolling frame durations (ms) when `TABLEX_FRAME_TIME` is set.
+    frame_times_ms: Vec<f32>,
+    last_frame_ns: Option<std::time::Instant>,
+    show_frame_time: bool,
+    /// Optional path to append per-frame ms lines (`TABLEX_FRAME_TIME=/tmp/ft.log`).
+    frame_time_log: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -594,11 +600,63 @@ impl TableXApp {
             export_dialog: None,
             export_run: None,
             dump_import: None,
+            frame_times_ms: Vec::new(),
+            last_frame_ns: None,
+            show_frame_time: std::env::var_os("TABLEX_FRAME_TIME").is_some(),
+            frame_time_log: std::env::var("TABLEX_FRAME_TIME")
+                .ok()
+                .filter(|value| value.contains('/') || value.ends_with(".log")),
         }
     }
 
     fn request_tick(&self) {
         self.ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    /// Rolling frame-time sample for scroll smoothness work (`TABLEX_FRAME_TIME=1` or a log path).
+    fn sample_frame_time(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.last_frame_ns.replace(now) {
+            let ms = prev.elapsed().as_secs_f32() * 1_000.0;
+            self.frame_times_ms.push(ms);
+            if self.frame_times_ms.len() > 120 {
+                let drain = self.frame_times_ms.len() - 120;
+                self.frame_times_ms.drain(0..drain);
+            }
+            if let Some(path) = &self.frame_time_log {
+                use std::io::Write;
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(file, "{ms:.3}");
+                }
+            }
+        }
+    }
+
+    fn paint_frame_time(&self, ui: &mut egui::Ui) {
+        if !self.show_frame_time || self.frame_times_ms.len() < 2 {
+            return;
+        }
+        let n = self.frame_times_ms.len();
+        let sum: f32 = self.frame_times_ms.iter().sum();
+        let avg = sum / n as f32;
+        let mut sorted = self.frame_times_ms.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p95 = sorted[((n as f32) * 0.95) as usize].min(sorted[n - 1]);
+        let last = *self.frame_times_ms.last().unwrap_or(&0.0);
+        let text = format!("frame {last:.1}ms  avg {avg:.1}  p95 {p95:.1}");
+        let rect = ui.max_rect();
+        let pos = egui::pos2(rect.right() - 12.0, rect.top() + 48.0);
+        ui.painter().text(
+            pos,
+            egui::Align2::RIGHT_TOP,
+            text,
+            theme::mono(11.0),
+            egui::Color32::from_rgb(120, 200, 140),
+        );
     }
 
     /// Remember a status line and show it as a toast, even when the text did not change.
@@ -2486,6 +2544,7 @@ impl TableXApp {
 impl eframe::App for TableXApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.ctx = ui.ctx().clone();
+        self.sample_frame_time();
         self.poll();
         if self.busy() {
             self.request_tick();
@@ -2501,6 +2560,7 @@ impl eframe::App for TableXApp {
         }
         self.overlays();
         self.paint_toast();
+        self.paint_frame_time(ui);
     }
 }
 

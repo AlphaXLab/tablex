@@ -590,7 +590,9 @@ fn form_row(ui: &mut egui::Ui, label_w: f32, label: &str, add: impl FnOnce(&mut 
 
 /// When `TABLEX_LAYOUT_LOG` is set, append panel/dialog sizes for growth tests.
 pub(super) fn layout_trace(name: &str, width: f32, height: f32) {
-    let Ok(path) = std::env::var("TABLEX_LAYOUT_LOG") else {
+    use std::sync::OnceLock;
+    static PATH: OnceLock<Option<String>> = OnceLock::new();
+    let Some(path) = PATH.get_or_init(|| std::env::var("TABLEX_LAYOUT_LOG").ok()).as_ref() else {
         return;
     };
     use std::io::Write;
