@@ -2228,8 +2228,13 @@ impl TableXApp {
             .cloned()
             .unwrap_or_default();
         let anchor = self.selection_anchor.get(&tab_id).copied().unwrap_or(0);
-        let pending = self.tabs[index].pending.clone();
-        let dirty_count = pending.values().map(|cells| cells.len()).sum::<usize>();
+        // Avoid cloning the ResultSet every frame — that deep-copies every cell
+        // string and was the main UI-thread hitch during scroll/hover.
+        let dirty_count = self.tabs[index]
+            .pending
+            .values()
+            .map(|cells| cells.len())
+            .sum::<usize>();
         let mode = self.tabs[index].mode;
         let mut filters_open = self.tabs[index].filters_open;
         let mut columns_open = self.tabs[index].columns_open;
@@ -2241,7 +2246,6 @@ impl TableXApp {
         let known = self.tabs[index].known_columns.clone();
         let sort_desc = self.tabs[index].sort_desc;
         let sort_name = self.tabs[index].sort_column.clone();
-        let result = self.tabs[index].result.clone();
         let allow_structure = self.tabs[index]
             .connection_id
             .and_then(|id| self.store.get(id))
@@ -2250,6 +2254,8 @@ impl TableXApp {
             .connection_id
             .and_then(|id| self.store.get(id))
             .is_some_and(|config| config.engine.is_redis());
+        // Take the in-cell editor before borrowing the tab for the grid paint.
+        let mut grid_edit = self.grid_edit.take();
 
         if filters_open && filters.is_empty() {
             let column = known.first().cloned().unwrap_or_default();
@@ -2320,12 +2326,12 @@ impl TableXApp {
         let mut started_edit = None;
         let mut edit_commit = false;
         let mut edit_cancel = false;
-        let (dirty, overlay) = cell_overlay(result.as_ref(), &pending);
-        let mut grid_edit = self.grid_edit.take();
+        let (dirty, overlay) =
+            cell_overlay(self.tabs[index].result.as_ref(), &self.tabs[index].pending);
         let edit_for_tab = grid_edit
             .as_mut()
             .filter(|edit| edit.tab_id == tab_id && mode == TableMode::Data);
-        if let Some(result) = result.as_ref() {
+        if let Some(result) = self.tabs[index].result.as_ref() {
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .max_rect(grid_rect)
