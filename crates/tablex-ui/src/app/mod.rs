@@ -20,6 +20,7 @@ mod import;
 mod menu;
 mod menu_model;
 mod native_menu;
+mod pending_history;
 mod scripts;
 mod table_sql;
 mod welcome;
@@ -344,6 +345,8 @@ struct Tab {
     hidden_columns: Vec<String>,
     /// Uncommitted cell edits, keyed by the row index in the current page.
     pending: HashMap<usize, HashMap<String, table_sql::PendingValue>>,
+    /// Undo / redo stack for `pending` mutations on this tab.
+    pending_history: pending_history::PendingHistory,
     pk_columns: Vec<String>,
     pk_known: bool,
     pk_request: u64,
@@ -904,6 +907,7 @@ impl TableXApp {
                                     self.tabs.iter().position(|tab| tab.id == tab_id)
                                 {
                                     self.tabs[index].pending.clear();
+                                    self.tabs[index].pending_history.clear();
                                     self.status = "Committed.".into();
                                     self.push_toast("Committed.");
                                     self.reload_table(index);
@@ -941,6 +945,7 @@ impl TableXApp {
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.request == request_id) {
                         discarded_edits = !tab.pending.is_empty();
                         tab.pending.clear();
+                        tab.pending_history.clear();
                         tab.loading = false;
                         tab.error = None;
                         tab.message = outcome.message.clone();
@@ -1506,6 +1511,7 @@ impl TableXApp {
             known_columns: Vec::new(),
             hidden_columns: Vec::new(),
             pending: HashMap::new(),
+            pending_history: pending_history::PendingHistory::default(),
             pk_columns: Vec::new(),
             pk_known: false,
             pk_request: 0,
@@ -1554,6 +1560,7 @@ impl TableXApp {
             known_columns: Vec::new(),
             hidden_columns: Vec::new(),
             pending: HashMap::new(),
+            pending_history: pending_history::PendingHistory::default(),
             pk_columns: Vec::new(),
             pk_known: false,
             pk_request: 0,
@@ -1614,6 +1621,7 @@ impl TableXApp {
             known_columns: Vec::new(),
             hidden_columns: Vec::new(),
             pending: HashMap::new(),
+            pending_history: pending_history::PendingHistory::default(),
             pk_columns: Vec::new(),
             pk_known: false,
             pk_request: 0,
@@ -2262,7 +2270,51 @@ impl TableXApp {
             return;
         }
         self.tabs[index].pending.clear();
+        self.tabs[index].pending_history.clear();
         self.push_toast("Discarded uncommitted edits.");
+    }
+
+    fn can_undo_pending(&self) -> bool {
+        self.active_table_index()
+            .map(|index| self.tabs[index].pending_history.can_undo())
+            .unwrap_or(false)
+    }
+
+    fn can_redo_pending(&self) -> bool {
+        self.active_table_index()
+            .map(|index| self.tabs[index].pending_history.can_redo())
+            .unwrap_or(false)
+    }
+
+    fn undo_pending_edits(&mut self) {
+        // Drop an in-progress cell editor without staging it; TextEdit undo
+        // already owns Cmd/Ctrl+Z while a field has focus.
+        self.grid_edit = None;
+        self.field_editor = None;
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Nothing to undo.");
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        if !tab.pending_history.undo(&mut tab.pending) {
+            self.push_toast("Nothing to undo.");
+            return;
+        }
+        self.status = "Undid pending edit.".into();
+    }
+
+    fn redo_pending_edits(&mut self) {
+        self.grid_edit = None;
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Nothing to redo.");
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        if !tab.pending_history.redo(&mut tab.pending) {
+            self.push_toast("Nothing to redo.");
+            return;
+        }
+        self.status = "Redid pending edit.".into();
     }
 
     fn flush_grid_edit(&mut self) {
@@ -2365,6 +2417,8 @@ impl TableXApp {
         let Some(col) = result.columns.iter().position(|item| item.name == column) else {
             return;
         };
+        let before =
+            pending_history::snapshot_cells(&self.tabs[index].pending, rows, column);
         for &row in rows {
             let original = result
                 .rows
@@ -2392,6 +2446,10 @@ impl TableXApp {
                     .insert(column.to_string(), value.clone());
             }
         }
+        let after = pending_history::snapshot_cells(&self.tabs[index].pending, rows, column);
+        self.tabs[index]
+            .pending_history
+            .push(pending_history::PendingEdit { before, after });
     }
 
     fn set_theme(&mut self, theme: ThemePreference) {

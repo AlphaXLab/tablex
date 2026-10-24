@@ -82,7 +82,7 @@ Shortcuts: **Ctrl** on Linux/Windows, **Cmd** on macOS. While a text field is fo
 
 | Item | Status |
 | --- | --- |
-| Undo / Redo | Stub |
+| Undo / Redo | Working for pending table cell edits (Cmd/Ctrl+Z, Shift+Cmd/Ctrl+Z or Ctrl+Y). Disabled in the Edit menu when the stack is empty. Text fields / SQL editor keep egui’s built-in text undo while focused. Add Row / row-delete staging still TODO |
 | Commit / Discard | Working for uncommitted cell edits on the open table (needs a primary key). Redis: Commit applies string / rebuilt hash·list·set·zset values |
 | Preview | Stub |
 | Add Row / Duplicate Rows | Stub |

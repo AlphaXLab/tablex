@@ -251,6 +251,8 @@ impl TableXApp {
             self.show_inspector,
             self.show_log,
             self.show_results,
+            self.can_undo_pending(),
+            self.can_redo_pending(),
         );
         super::native_menu::sync(&model);
         if let Some(action) = super::native_menu::poll() {
@@ -307,7 +309,8 @@ impl TableXApp {
         }
         // Shift/Alt chords are consumed even while typing so they do not fall through
         // to the plain command (extra Shift and Alt are ignored by matches_logically).
-        if self.take(cmd_shift(Key::Z)) {
+        // Redo: Shift+Cmd/Ctrl+Z everywhere; also Ctrl/Cmd+Y (common on Windows/Linux).
+        if self.take(cmd_shift(Key::Z)) || self.take(cmd(Key::Y)) {
             if !editing {
                 self.apply_menu(MenuAction::Redo);
             }
@@ -555,8 +558,8 @@ impl TableXApp {
             MenuAction::ImportJson => self.open_import_kind(SourceKind::Json),
             MenuAction::ImportSql => self.open_sql_dump(),
             MenuAction::Close => self.close_file(),
-            MenuAction::Undo => self.stub("Undo"),
-            MenuAction::Redo => self.stub("Redo"),
+            MenuAction::Undo => self.undo_pending_edits(),
+            MenuAction::Redo => self.redo_pending_edits(),
             MenuAction::Commit => self.commit_table_edits(),
             MenuAction::Discard => self.discard_table_edits(),
             MenuAction::Preview => self.push_toast("Quick Look is not in this version yet."),
