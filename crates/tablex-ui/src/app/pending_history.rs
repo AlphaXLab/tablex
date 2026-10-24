@@ -1,0 +1,377 @@
+//! Undo / redo for uncommitted table edits.
+//!
+//! Staging lives in `Tab.pending`. Each mutation records the previous and next
+//! pending values for the touched cells so Undo restores the map without
+//! changing how Commit / Discard / dirty highlighting work.
+
+use std::collections::HashMap;
+
+use super::table_sql::PendingValue;
+
+/// Snapshot of one undoable batch of pending-map mutations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingEdit {
+    /// `(row, column, previous)` — `None` means the cell was not pending.
+    pub before: Vec<(usize, String, Option<PendingValue>)>,
+    /// `(row, column, next)` — `None` means the cell was cleared from pending.
+    pub after: Vec<(usize, String, Option<PendingValue>)>,
+}
+
+impl PendingEdit {
+    pub fn is_empty(&self) -> bool {
+        self.before.is_empty() && self.after.is_empty()
+    }
+
+    pub fn is_noop(&self) -> bool {
+        self.before == self.after
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PendingHistory {
+    undo: Vec<PendingEdit>,
+    redo: Vec<PendingEdit>,
+}
+
+impl PendingHistory {
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    /// Push a completed edit and invalidate the redo branch.
+    pub fn push(&mut self, edit: PendingEdit) {
+        if edit.is_empty() || edit.is_noop() {
+            return;
+        }
+        self.undo.push(edit);
+        self.redo.clear();
+    }
+
+    pub fn undo(
+        &mut self,
+        pending: &mut HashMap<usize, HashMap<String, PendingValue>>,
+    ) -> bool {
+        let Some(edit) = self.undo.pop() else {
+            return false;
+        };
+        apply_snapshot(pending, &edit.before);
+        self.redo.push(edit);
+        true
+    }
+
+    pub fn redo(
+        &mut self,
+        pending: &mut HashMap<usize, HashMap<String, PendingValue>>,
+    ) -> bool {
+        let Some(edit) = self.redo.pop() else {
+            return false;
+        };
+        apply_snapshot(pending, &edit.after);
+        self.undo.push(edit);
+        true
+    }
+}
+
+fn apply_snapshot(
+    pending: &mut HashMap<usize, HashMap<String, PendingValue>>,
+    cells: &[(usize, String, Option<PendingValue>)],
+) {
+    for (row, column, value) in cells {
+        match value {
+            Some(next) => {
+                pending
+                    .entry(*row)
+                    .or_default()
+                    .insert(column.clone(), next.clone());
+            }
+            None => {
+                if let Some(map) = pending.get_mut(row) {
+                    map.remove(column);
+                    if map.is_empty() {
+                        pending.remove(row);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Capture current pending values for the listed cells (for the `before` side).
+pub(super) fn snapshot_cells(
+    pending: &HashMap<usize, HashMap<String, PendingValue>>,
+    rows: &[usize],
+    column: &str,
+) -> Vec<(usize, String, Option<PendingValue>)> {
+    rows.iter()
+        .map(|row| {
+            let value = pending
+                .get(row)
+                .and_then(|cells| cells.get(column))
+                .cloned();
+            (*row, column.to_string(), value)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(value: &str) -> PendingValue {
+        PendingValue::Text(value.into())
+    }
+
+    #[test]
+    fn undo_redo_restores_pending_map() {
+        let mut pending = HashMap::new();
+        pending
+            .entry(0)
+            .or_insert_with(HashMap::new)
+            .insert("title".into(), text("alpha"));
+
+        let mut history = PendingHistory::default();
+        history.push(PendingEdit {
+            before: vec![(0, "title".into(), Some(text("alpha")))],
+            after: vec![(0, "title".into(), Some(text("beta")))],
+        });
+
+        apply_snapshot(
+            &mut pending,
+            &[(0, "title".into(), Some(text("beta")))],
+        );
+        assert_eq!(
+            pending.get(&0).and_then(|m| m.get("title")),
+            Some(&text("beta"))
+        );
+
+        assert!(history.undo(&mut pending));
+        assert_eq!(
+            pending.get(&0).and_then(|m| m.get("title")),
+            Some(&text("alpha"))
+        );
+        assert!(history.can_redo());
+
+        assert!(history.redo(&mut pending));
+        assert_eq!(
+            pending.get(&0).and_then(|m| m.get("title")),
+            Some(&text("beta"))
+        );
+        assert!(!history.can_redo());
+        assert!(history.can_undo());
+    }
+
+    #[test]
+    fn undo_clears_a_newly_pending_cell() {
+        let mut pending = HashMap::new();
+        let mut history = PendingHistory::default();
+        history.push(PendingEdit {
+            before: vec![(1, "notes".into(), None)],
+            after: vec![(1, "notes".into(), Some(text("hello")))],
+        });
+        apply_snapshot(
+            &mut pending,
+            &[(1, "notes".into(), Some(text("hello")))],
+        );
+        assert!(history.undo(&mut pending));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn push_clears_redo_branch() {
+        let mut history = PendingHistory::default();
+        history.push(PendingEdit {
+            before: vec![(0, "a".into(), None)],
+            after: vec![(0, "a".into(), Some(text("1")))],
+        });
+        let mut pending = HashMap::new();
+        apply_snapshot(
+            &mut pending,
+            &[(0, "a".into(), Some(text("1")))],
+        );
+        assert!(history.undo(&mut pending));
+        assert!(history.can_redo());
+        history.push(PendingEdit {
+            before: vec![(0, "a".into(), None)],
+            after: vec![(0, "a".into(), Some(text("2")))],
+        });
+        assert!(!history.can_redo());
+    }
+
+    fn server_up(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        !(lower.contains("connection refused")
+            || lower.contains("connect timed out")
+            || lower.contains("pool timed out")
+            || lower.contains("timed out")
+            || lower.contains("network is unreachable")
+            || lower.contains("no route to host"))
+    }
+
+    /// Stage → undo → redo → commit against a real Postgres table when available.
+    #[tokio::test]
+    async fn undo_redo_commit_roundtrip_postgres() {
+        use std::sync::Arc;
+
+        use tablex_core::{
+            CellValue, ConnectionConfig, DatabaseSession, EngineKind, ResultSet, SslMode,
+        };
+        use tablex_drivers::connect;
+
+        use crate::app::table_sql::{self, PendingValue};
+
+        let mut cfg = ConnectionConfig::new("undo-pg", EngineKind::Postgres);
+        cfg.host = "127.0.0.1".into();
+        cfg.port = 5432;
+        cfg.username = "postgres".into();
+        cfg.password =
+            std::env::var("TABLEX_PG_PASSWORD").unwrap_or_else(|_| "postgres".into());
+        cfg.database = "tablex_test".into();
+        cfg.ssl_mode = SslMode::Disable;
+
+        let session: Arc<dyn DatabaseSession> = match connect(&cfg).await {
+            Ok(s) => s,
+            Err(err) if !server_up(&err.to_string()) => return,
+            Err(err) => panic!("postgres connect: {err}"),
+        };
+
+        session
+            .execute(
+                "DROP TABLE IF EXISTS undo_demo_e2e;
+                 CREATE TABLE undo_demo_e2e (
+                   id SERIAL PRIMARY KEY,
+                   title TEXT NOT NULL,
+                   notes TEXT,
+                   amount NUMERIC(10,2)
+                 );
+                 INSERT INTO undo_demo_e2e (title, notes, amount) VALUES
+                   ('alpha', 'first row', 10.50),
+                   ('beta', NULL, 20.00),
+                   ('gamma', 'third', 30.25);",
+                1,
+            )
+            .await
+            .expect("reset");
+
+        let loaded = session
+            .execute(
+                "SELECT id, title, notes, amount FROM undo_demo_e2e ORDER BY id",
+                100,
+            )
+            .await
+            .expect("select");
+        let result: ResultSet = loaded.result.expect("rows");
+
+        let mut pending: HashMap<usize, HashMap<String, PendingValue>> = HashMap::new();
+        let mut history = PendingHistory::default();
+
+        let stage = |pending: &mut HashMap<usize, HashMap<String, PendingValue>>,
+                     history: &mut PendingHistory,
+                     row: usize,
+                     column: &str,
+                     value: PendingValue,
+                     original: &ResultSet| {
+            let before = snapshot_cells(pending, &[row], column);
+            let col = original
+                .columns
+                .iter()
+                .position(|c| c.name == column)
+                .expect("column");
+            let cell = original
+                .rows
+                .get(row)
+                .and_then(|r| r.get(col))
+                .cloned()
+                .unwrap_or(CellValue::Null);
+            let same = match (&cell, &value) {
+                (CellValue::Null, PendingValue::Null) => true,
+                (CellValue::Text(a), PendingValue::Text(b)) => a == b,
+                _ => false,
+            };
+            if same {
+                if let Some(map) = pending.get_mut(&row) {
+                    map.remove(column);
+                    if map.is_empty() {
+                        pending.remove(&row);
+                    }
+                }
+            } else {
+                pending
+                    .entry(row)
+                    .or_default()
+                    .insert(column.to_string(), value);
+            }
+            let after = snapshot_cells(pending, &[row], column);
+            history.push(PendingEdit { before, after });
+        };
+
+        stage(
+            &mut pending,
+            &mut history,
+            0,
+            "title",
+            PendingValue::Text("alpha-edited".into()),
+            &result,
+        );
+        stage(
+            &mut pending,
+            &mut history,
+            1,
+            "notes",
+            PendingValue::Text("second".into()),
+            &result,
+        );
+        assert_eq!(pending.len(), 2);
+
+        assert!(history.undo(&mut pending));
+        assert!(!pending.contains_key(&1));
+        assert!(history.can_redo());
+
+        assert!(history.redo(&mut pending));
+        assert_eq!(
+            pending.get(&1).and_then(|m| m.get("notes")),
+            Some(&PendingValue::Text("second".into()))
+        );
+
+        let columns: Vec<String> = result.columns.iter().map(|c| c.name.clone()).collect();
+        let pk = vec!["id".to_string()];
+        for (row, cells) in &pending {
+            let original = &result.rows[*row];
+            let changes: Vec<(String, PendingValue)> = cells
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            let sql = table_sql::update_sql(
+                EngineKind::Postgres,
+                "public",
+                "undo_demo_e2e",
+                &pk,
+                &columns,
+                original,
+                &changes,
+            )
+            .expect("sql");
+            session.execute(&sql, 1).await.expect("commit");
+        }
+
+        let check = session
+            .execute(
+                "SELECT title, notes FROM undo_demo_e2e WHERE id IN (1, 2) ORDER BY id",
+                10,
+            )
+            .await
+            .expect("verify")
+            .result
+            .expect("rows");
+        assert_eq!(check.rows[0][0], CellValue::Text("alpha-edited".into()));
+        assert_eq!(check.rows[1][1], CellValue::Text("second".into()));
+    }
+}
