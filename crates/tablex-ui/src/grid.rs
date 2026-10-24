@@ -468,11 +468,14 @@ fn body_rows(
     }
 
     let mods = ui.input(|input| input.modifiers);
+    let pointer = ui.input(|input| input.pointer.interact_pos());
     let selected_set: HashSet<usize> = selected.iter().copied().collect();
     for row_index in first_row..last_row {
         let row = &result.rows[row_index];
+        // One interact per row — per-cell Sense::click was the main hover/scroll cost
+        // on tiny tables (N_cols widgets × every frame while the pointer moves).
         let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(total, row_h), Sense::hover());
+            ui.allocate_exact_size(egui::vec2(total, row_h), Sense::click());
         // Skip paint when the allocated row misses the viewport (overscan edge).
         if rect.max.y < viewport.min.y || rect.min.y > viewport.max.y {
             continue;
@@ -500,6 +503,13 @@ fn body_rows(
             widths,
             Stroke::new(1.0, pal.grid_line),
         );
+
+        let pointer_col = pointer.and_then(|pos| {
+            if !rect.contains(pos) {
+                return None;
+            }
+            column_at_x(widths, pos.x - rect.min.x)
+        });
 
         let mut x = rect.min.x + x_before;
         for col_index in first_col..last_col {
@@ -548,40 +558,43 @@ fn body_rows(
                     }
                 }
             } else {
-                let chevron = if temporal {
-                    Some(paint_temporal_chevron(
+                // Chevron hit-target only while the row is hovered — avoids N idle interacts.
+                let chevron_clicked = if temporal && response.hovered() {
+                    paint_temporal_chevron(
                         ui,
                         cell_rect,
                         tab_id,
                         row_index,
                         col_index,
                         pal,
-                    ))
+                    )
+                    .clicked()
                 } else {
-                    None
+                    if temporal {
+                        // Still draw the affordance without a widget.
+                        paint_temporal_chevron_glyph(ui.painter(), cell_rect, pal.text_faint);
+                    }
+                    false
                 };
                 paint_cell(ui, cell_rect, cell, numeric, temporal, pal);
-                let hit = ui.interact(
-                    cell_rect,
-                    ui.scope_id().with(("cell", tab_id, row_index, col_index)),
-                    Sense::click(),
-                );
-                let open_editor = (hit.double_clicked()
-                    || chevron.is_some_and(|response| response.clicked()))
-                    && editable;
+                let open_editor = editable
+                    && ((response.double_clicked() && pointer_col == Some(col_index))
+                        || chevron_clicked);
                 if open_editor {
                     let text = match cell {
                         CellValue::Null => String::new(),
                         CellValue::Text(text) => text.clone(),
                     };
                     pick.started_edit = Some((row_index, col_index, text));
-                } else if hit.clicked() {
-                    let (rows, next_anchor) = click_selection(selected, anchor, row_index, mods);
-                    pick.selected = rows;
-                    pick.anchor = next_anchor;
                 }
             }
             x += width;
+        }
+
+        if response.clicked() && pick.started_edit.is_none() {
+            let (rows, next_anchor) = click_selection(selected, anchor, row_index, mods);
+            pick.selected = rows;
+            pick.anchor = next_anchor;
         }
     }
 
@@ -590,6 +603,21 @@ fn body_rows(
         ui.allocate_exact_size(egui::vec2(total, after as f32 * row_h), Sense::hover());
     }
     pick
+}
+
+/// Column index under a content-local x (0 = left edge of the row).
+fn column_at_x(widths: &[f32], local_x: f32) -> Option<usize> {
+    if local_x < 0.0 {
+        return None;
+    }
+    let mut x = 0.0;
+    for (index, width) in widths.iter().copied().enumerate() {
+        if local_x < x + width {
+            return Some(index);
+        }
+        x += width;
+    }
+    None
 }
 
 /// First/last visible column indices and the x-offset before `first_col`.
@@ -729,6 +757,35 @@ fn truncate_job(
     job
 }
 
+fn temporal_chevron_rect(cell: Rect) -> Rect {
+    Rect::from_min_max(
+        egui::pos2(cell.max.x - TEMPORAL_CHEVRON - 2.0, cell.min.y),
+        egui::pos2(cell.max.x - 2.0, cell.max.y),
+    )
+}
+
+fn paint_temporal_chevron_glyph(painter: &egui::Painter, cell: Rect, color: Color32) {
+    let handle = temporal_chevron_rect(cell);
+    let cx = handle.center().x;
+    let cy = handle.center().y;
+    painter.line_segment(
+        [egui::pos2(cx - 3.5, cy - 1.0), egui::pos2(cx, cy - 4.5)],
+        Stroke::new(1.2, color),
+    );
+    painter.line_segment(
+        [egui::pos2(cx, cy - 4.5), egui::pos2(cx + 3.5, cy - 1.0)],
+        Stroke::new(1.2, color),
+    );
+    painter.line_segment(
+        [egui::pos2(cx - 3.5, cy + 1.0), egui::pos2(cx, cy + 4.5)],
+        Stroke::new(1.2, color),
+    );
+    painter.line_segment(
+        [egui::pos2(cx, cy + 4.5), egui::pos2(cx + 3.5, cy + 1.0)],
+        Stroke::new(1.2, color),
+    );
+}
+
 /// TablePlus-style up/down chevron on the right edge of temporal cells.
 fn paint_temporal_chevron(
     ui: &mut egui::Ui,
@@ -738,10 +795,7 @@ fn paint_temporal_chevron(
     column: usize,
     pal: Palette,
 ) -> egui::Response {
-    let handle = Rect::from_min_max(
-        egui::pos2(cell.max.x - TEMPORAL_CHEVRON - 2.0, cell.min.y),
-        egui::pos2(cell.max.x - 2.0, cell.max.y),
-    );
+    let handle = temporal_chevron_rect(cell);
     let response = ui.interact(
         handle,
         ui.scope_id()
@@ -753,39 +807,7 @@ fn paint_temporal_chevron(
     } else {
         pal.text_faint
     };
-    let cx = handle.center().x;
-    let cy = handle.center().y;
-    let painter = ui.painter();
-    // Up chevron
-    painter.line_segment(
-        [
-            egui::pos2(cx - 3.5, cy - 1.0),
-            egui::pos2(cx, cy - 4.5),
-        ],
-        Stroke::new(1.2, color),
-    );
-    painter.line_segment(
-        [
-            egui::pos2(cx, cy - 4.5),
-            egui::pos2(cx + 3.5, cy - 1.0),
-        ],
-        Stroke::new(1.2, color),
-    );
-    // Down chevron
-    painter.line_segment(
-        [
-            egui::pos2(cx - 3.5, cy + 1.0),
-            egui::pos2(cx, cy + 4.5),
-        ],
-        Stroke::new(1.2, color),
-    );
-    painter.line_segment(
-        [
-            egui::pos2(cx, cy + 4.5),
-            egui::pos2(cx + 3.5, cy + 1.0),
-        ],
-        Stroke::new(1.2, color),
-    );
+    paint_temporal_chevron_glyph(ui.painter(), cell, color);
     response.on_hover_text("Edit date/time")
 }
 
