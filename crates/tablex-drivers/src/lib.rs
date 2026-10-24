@@ -249,4 +249,130 @@ mod server_tests {
             Ok(_) => panic!("wrong password must fail"),
         }
     }
+
+    #[tokio::test]
+    async fn sqlserver_lists_shop_customers_when_available() {
+        let mut ok = ConnectionConfig::new("ms-ok", EngineKind::SqlServer);
+        ok.host = "127.0.0.1".into();
+        ok.port = 1433;
+        ok.username = "sa".into();
+        ok.password =
+            std::env::var("TABLEX_MSSQL_PASSWORD").unwrap_or_else(|_| "TableX_Passw0rd!".into());
+        ok.database = "shop".into();
+        ok.encrypt = true;
+        ok.trust_server_certificate = true;
+
+        let session = match connect(&ok).await {
+            Ok(session) => session,
+            Err(err) if !server_up(&err.to_string()) => return,
+            Err(err) => panic!("expected sqlserver login to succeed: {err}"),
+        };
+        let schemas = session.list_schemas().await.unwrap();
+        assert!(schemas.iter().any(|s| s.name == "dbo"));
+        let relations = session.list_relations("dbo").await.unwrap();
+        assert!(relations.iter().any(|r| r.name == "customers"));
+        let page = session.fetch_table("dbo", "customers", 10, 0).await.unwrap();
+        let set = page.result.expect("rows");
+        assert!(!set.rows.is_empty());
+        assert!(set.columns.iter().any(|c| c.name == "name"));
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_reaches_postgres_when_bastion_available() {
+        use tablex_core::SshAuthMethod;
+
+        let key = std::env::var("TABLEX_SSH_KEY")
+            .unwrap_or_else(|_| "/tmp/tablex-ssh/id_ed25519".into());
+        if !std::path::Path::new(&key).exists() {
+            return;
+        }
+
+        let mut ok = ConnectionConfig::new("pg-ssh", EngineKind::Postgres);
+        // Prefer an internal-only DB address (docker bridge). Fall back to localhost.
+        ok.host = std::env::var("TABLEX_SSH_PG_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+        ok.port = std::env::var("TABLEX_SSH_PG_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(5432);
+        ok.username = "postgres".into();
+        ok.password = "postgres".into();
+        ok.database = "tablex_test".into();
+        ok.ssl_mode = SslMode::Disable;
+        ok.over_ssh = true;
+        ok.ssh_host = "127.0.0.1".into();
+        ok.ssh_port = std::env::var("TABLEX_SSH_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(2200);
+        ok.ssh_user = "jump".into();
+        ok.ssh_auth = SshAuthMethod::PrivateKey;
+        ok.ssh_private_key = key;
+
+        match connect(&ok).await {
+            Ok(session) => {
+                let schemas = session.list_schemas().await.unwrap();
+                assert!(!schemas.is_empty());
+            }
+            Err(err) if !server_up(&err.to_string()) => return,
+            Err(err) if err.to_string().to_ascii_lowercase().contains("ssh:") => {
+                let display = format_connect_error(err.to_string());
+                assert!(display.title.contains("SSH") || display.detail.contains("SSH"));
+                return;
+            }
+            Err(err) => panic!("unexpected ssh/pg failure: {err}"),
+        }
+
+        let mut bad = ok.clone();
+        bad.ssh_auth = SshAuthMethod::Password;
+        bad.ssh_password = "not-the-password".into();
+        match connect(&bad).await {
+            Err(err) => {
+                let display = format_connect_error(err.to_string());
+                assert_eq!(display.title, "SSH authentication failed");
+            }
+            Ok(_) => panic!("bad ssh password must fail"),
+        }
+
+        // Password auth success path when the bastion allows it.
+        let mut pass_ok = ok.clone();
+        pass_ok.ssh_auth = SshAuthMethod::Password;
+        pass_ok.ssh_password = std::env::var("TABLEX_SSH_PASSWORD")
+            .unwrap_or_else(|_| "jump-pass".into());
+        match connect(&pass_ok).await {
+            Ok(_) => {}
+            Err(err) if err.to_string().to_ascii_lowercase().contains("ssh:") => {}
+            Err(err) => panic!("ssh password auth should work: {err}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_verify_full_fails_clearly_on_self_signed_when_available() {
+        // Optional: TABLEX_PG_SSL_HOST points at a TLS Postgres with a self-signed cert.
+        let Ok(host) = std::env::var("TABLEX_PG_SSL_HOST") else {
+            return;
+        };
+        let mut cfg = ConnectionConfig::new("pg-ssl", EngineKind::Postgres);
+        cfg.host = host;
+        cfg.port = std::env::var("TABLEX_PG_SSL_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(5432);
+        cfg.username = "postgres".into();
+        cfg.password = std::env::var("TABLEX_PG_PASSWORD").unwrap_or_else(|_| "postgres".into());
+        cfg.database = "tablex_test".into();
+        cfg.ssl_mode = SslMode::VerifyFull;
+        match connect(&cfg).await {
+            Err(err) => {
+                let display = format_connect_error(err.to_string());
+                assert_eq!(display.title, "TLS / SSL error");
+            }
+            Ok(_) => panic!("verify-full against self-signed must fail without CA"),
+        }
+        if let Ok(ca) = std::env::var("TABLEX_PG_SSL_CA") {
+            cfg.ssl_ca = ca;
+            connect(&cfg)
+                .await
+                .expect("verify-full should succeed with CA");
+        }
+    }
 }
