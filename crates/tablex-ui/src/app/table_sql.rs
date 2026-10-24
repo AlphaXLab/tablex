@@ -84,13 +84,28 @@ pub(super) fn table_select_sql(
         sql.push_str(" WHERE ");
         sql.push_str(&clause);
     }
+    let limit = limit.max(1);
+    let has_order = sort_column.filter(|column| !column.is_empty()).is_some();
     if let Some(column) = sort_column.filter(|column| !column.is_empty()) {
         let quoted = quote_ident(engine, column).ok()?;
         let direction = if sort_desc { "DESC" } else { "ASC" };
         sql.push_str(&format!(" ORDER BY {quoted} {direction}"));
     }
-    let limit = limit.max(1);
-    sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+    match engine {
+        EngineKind::SqlServer => {
+            // OFFSET/FETCH requires ORDER BY on SQL Server.
+            if !has_order {
+                sql.push_str(" ORDER BY (SELECT NULL)");
+            }
+            sql.push_str(&format!(
+                " OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+            ));
+        }
+        EngineKind::Redis => return None,
+        EngineKind::Postgres | EngineKind::Mysql | EngineKind::Sqlite => {
+            sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+        }
+    }
     Some(sql)
 }
 
@@ -178,6 +193,39 @@ pub(super) fn structure_sql(engine: EngineKind, schema: &str, table: &str) -> Op
                  ORDER BY c.ORDINAL_POSITION"
             ))
         }
+        EngineKind::SqlServer => {
+            if schema.is_empty() {
+                return None;
+            }
+            let schema_lit = sql_literal(schema);
+            Some(format!(
+                "SELECT c.name AS name, \
+                 TYPE_NAME(c.user_type_id) AS type, \
+                 CASE WHEN c.is_nullable = 1 THEN 'YES' ELSE 'NO' END AS nullable, \
+                 ISNULL(dc.definition, '') AS [default], \
+                 CASE WHEN EXISTS ( \
+                    SELECT 1 FROM sys.index_columns ic \
+                    INNER JOIN sys.indexes i ON i.object_id = ic.object_id AND i.index_id = ic.index_id \
+                    WHERE ic.object_id = c.object_id AND ic.column_id = c.column_id AND i.is_primary_key = 1 \
+                 ) THEN 'PK' ELSE '' END AS [key], \
+                 ISNULL(( \
+                    SELECT OBJECT_NAME(fk.referenced_object_id) + '(' + rc.name + ')' \
+                    FROM sys.foreign_key_columns fkc \
+                    INNER JOIN sys.foreign_keys fk ON fk.object_id = fkc.constraint_object_id \
+                    INNER JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id \
+                      AND rc.column_id = fkc.referenced_column_id \
+                    WHERE fkc.parent_object_id = c.object_id AND fkc.parent_column_id = c.column_id \
+                 ), '') AS foreign_key \
+                 FROM sys.columns c \
+                 INNER JOIN sys.tables t ON t.object_id = c.object_id \
+                 INNER JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                 LEFT JOIN sys.default_constraints dc ON dc.parent_object_id = c.object_id \
+                   AND dc.parent_column_id = c.column_id \
+                 WHERE s.name = {schema_lit} AND t.name = {table_lit} \
+                 ORDER BY c.column_id"
+            ))
+        }
+        EngineKind::Redis => None,
     }
 }
 
@@ -226,6 +274,30 @@ pub(super) fn index_sql(engine: EngineKind, schema: &str, table: &str) -> Option
                  ORDER BY INDEX_NAME"
             ))
         }
+        EngineKind::SqlServer => {
+            if schema.is_empty() {
+                return None;
+            }
+            let schema_lit = sql_literal(schema);
+            Some(format!(
+                "SELECT i.name AS name, \
+                 CASE WHEN i.is_primary_key = 1 THEN 'PRIMARY KEY' \
+                      WHEN i.is_unique = 1 THEN 'UNIQUE' ELSE '' END AS kind, \
+                 STUFF(( \
+                    SELECT ', ' + c.name \
+                    FROM sys.index_columns ic \
+                    INNER JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+                    WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                    ORDER BY ic.key_ordinal \
+                    FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '') AS columns \
+                 FROM sys.indexes i \
+                 INNER JOIN sys.tables t ON t.object_id = i.object_id \
+                 INNER JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                 WHERE s.name = {schema_lit} AND t.name = {table_lit} AND i.name IS NOT NULL \
+                 ORDER BY i.name"
+            ))
+        }
+        EngineKind::Redis => None,
     }
 }
 
@@ -392,6 +464,23 @@ pub(super) fn primary_key_sql(engine: EngineKind, schema: &str, table: &str) -> 
                  ORDER BY kcu.ORDINAL_POSITION"
             ))
         }
+        EngineKind::SqlServer => {
+            if schema.is_empty() {
+                return None;
+            }
+            let schema_lit = sql_literal(schema);
+            Some(format!(
+                "SELECT c.name AS name \
+                 FROM sys.indexes i \
+                 INNER JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                 INNER JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+                 INNER JOIN sys.tables t ON t.object_id = i.object_id \
+                 INNER JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                 WHERE s.name = {schema_lit} AND t.name = {table_lit} AND i.is_primary_key = 1 \
+                 ORDER BY ic.key_ordinal"
+            ))
+        }
+        EngineKind::Redis => None,
     }
 }
 
@@ -445,6 +534,8 @@ fn pending_literal(value: &PendingValue, engine: EngineKind) -> String {
         PendingValue::Now => match engine {
             EngineKind::Sqlite => "CURRENT_TIMESTAMP".into(),
             EngineKind::Postgres | EngineKind::Mysql => "NOW()".into(),
+            EngineKind::SqlServer => "SYSUTCDATETIME()".into(),
+            EngineKind::Redis => "NOW()".into(),
         },
     }
 }
