@@ -1,5 +1,5 @@
 use eframe::egui::{self, Align, Align2, Frame, Layout, Margin, Sense};
-use tablex_core::{EngineKind, Environment};
+use tablex_core::{EngineKind, Environment, StatusColor};
 use uuid::Uuid;
 
 use crate::icons::Icon;
@@ -13,6 +13,7 @@ struct ConnRow {
     name: String,
     engine: EngineKind,
     environment: Environment,
+    status_color: StatusColor,
     subtitle: String,
     group: String,
     connected: bool,
@@ -307,6 +308,7 @@ impl TableXApp {
                 name: config.name.clone(),
                 engine: config.engine,
                 environment: config.environment,
+                status_color: config.status_color,
                 subtitle: config.subtitle(),
                 group: config.group_label(),
                 connected: self.is_connected(config.id),
@@ -386,6 +388,13 @@ fn connection_row(ui: &mut egui::Ui, row: &ConnRow, selected: bool) -> egui::Res
         row.engine.badge(),
         theme::semi(11.0),
         egui::Color32::WHITE,
+    );
+    // Status color swatch at the left of the badge.
+    let status = theme::status_swatch(row.status_color);
+    painter.rect_filled(
+        egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 20.0), egui::vec2(4.0, 12.0)),
+        egui::CornerRadius::same(2),
+        status,
     );
     if row.connected {
         let dot = badge_rect.right_bottom() + egui::vec2(-1.0, -1.0);

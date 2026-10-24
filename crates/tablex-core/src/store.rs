@@ -102,7 +102,11 @@ impl ConnectionStore {
         let file = StoreFile {
             version: 1,
             theme: self.theme,
-            connections: self.connections.clone(),
+            connections: self
+                .connections
+                .iter()
+                .map(ConnectionConfig::for_persistence)
+                .collect(),
         };
         let text = serde_json::to_string_pretty(&file)? + "\n";
         let tmp = self.path.with_extension("json.tmp");

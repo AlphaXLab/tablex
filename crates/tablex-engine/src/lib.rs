@@ -35,6 +35,13 @@ pub enum EngineEvent {
         connection_id: Uuid,
         message: String,
     },
+    /// Result of a dialog "Test" that does not keep the session open.
+    TestFinished {
+        connection_id: Uuid,
+        ok: bool,
+        message: String,
+        elapsed_ms: u128,
+    },
     Disconnected {
         connection_id: Uuid,
     },
@@ -80,6 +87,9 @@ enum Job {
     Connect {
         config: ConnectionConfig,
         seed_demo: bool,
+    },
+    TestConnect {
+        config: ConnectionConfig,
     },
     Disconnect {
         connection_id: Uuid,
@@ -156,6 +166,11 @@ impl EngineHandle {
             config,
             seed_demo: false,
         });
+    }
+
+    /// Open a session just long enough to prove credentials, then drop it.
+    pub fn test_connect(&self, config: ConnectionConfig) {
+        self.send(Job::TestConnect { config });
     }
 
     pub fn open_demo(&self, config: ConnectionConfig) {
@@ -433,13 +448,48 @@ async fn dispatch(
                         },
                     );
                 }
-                Err(err) => push(
-                    &events,
-                    EngineEvent::ConnectFailed {
-                        connection_id,
-                        message: err.to_string(),
-                    },
-                ),
+                Err(err) => {
+                    let display = tablex_core::format_connect_error(err.to_string());
+                    push(
+                        &events,
+                        EngineEvent::ConnectFailed {
+                            connection_id,
+                            message: display.detail,
+                        },
+                    );
+                }
+            }
+        }
+        Job::TestConnect { config } => {
+            let started = Instant::now();
+            let connection_id = config.id;
+            let result = tablex_drivers::connect(&config).await;
+            let elapsed_ms = started.elapsed().as_millis();
+            match result {
+                Ok(_session) => {
+                    // Drop the session immediately — Test must not leave it open.
+                    push(
+                        &events,
+                        EngineEvent::TestFinished {
+                            connection_id,
+                            ok: true,
+                            message: format!("Connected successfully in {elapsed_ms} ms"),
+                            elapsed_ms,
+                        },
+                    );
+                }
+                Err(err) => {
+                    let display = tablex_core::format_connect_error(err.to_string());
+                    push(
+                        &events,
+                        EngineEvent::TestFinished {
+                            connection_id,
+                            ok: false,
+                            message: display.detail,
+                            elapsed_ms,
+                        },
+                    );
+                }
             }
         }
         Job::Disconnect { connection_id } => {

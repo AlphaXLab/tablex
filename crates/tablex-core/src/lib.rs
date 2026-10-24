@@ -14,9 +14,11 @@ mod result;
 mod store;
 mod url;
 
-pub use config::{ConnectionConfig, EngineKind, Environment, SslMode};
+pub use config::{
+    ConnectionConfig, EngineKind, Environment, PasswordStorage, SslMode, StatusColor,
+};
 pub use driver::DatabaseSession;
-pub use error::{redact_secret, Error, Result};
+pub use error::{format_connect_error, redact_secret, ConnectErrorDisplay, Error, Result};
 pub use import::{
     detect_delimiter, parse_delimited, read_delimited_file, script_for, sheet_from_cells,
     split_sql_dump, split_statements, ImportAction, ImportScript, ParsedSheet, SourceKind, SqlPiece,

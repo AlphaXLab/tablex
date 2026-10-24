@@ -1,9 +1,10 @@
-use eframe::egui::{self, RichText};
-use tablex_core::{EngineKind, Environment, SslMode};
+use eframe::egui::{self, Align, Layout, RichText};
+use tablex_core::{EngineKind, Environment, PasswordStorage, SslMode, StatusColor};
 
 use crate::theme;
 use crate::widgets;
 
+use super::files::{self, PickKind};
 use super::TableXApp;
 
 impl TableXApp {
@@ -11,14 +12,16 @@ impl TableXApp {
         if self.show_form {
             let mut open = true;
             let ctx = self.ctx.clone();
-            egui::Window::new("Connection")
+            let title = format!("{} Connection", self.form.engine.label());
+            egui::Window::new(title)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(480.0)
+                .default_width(560.0)
+                .min_width(520.0)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(&ctx, |ui| self.form_contents(ui));
-            if !open {
+            if !open && !self.form.busy {
                 self.show_form = false;
             }
         }
@@ -61,47 +64,91 @@ impl TableXApp {
 
     fn form_contents(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
-        ui.label(RichText::new("Import URL").color(pal.text_muted).size(12.0));
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.form.import_url)
-                    .hint_text("postgres://user@localhost/db")
-                    .desired_width(320.0),
-            );
-            if ui.button("Apply").clicked() {
-                self.apply_import_url();
-            }
-        });
-        ui.add_space(8.0);
+        let label_w = 108.0;
+        let field_w = ui.available_width() - label_w - 8.0;
 
-        labeled(ui, "Name", |ui| {
-            ui.text_edit_singleline(&mut self.form.name);
+        // Import URL stays available but compact — not part of the TablePlus chrome.
+        form_row(ui, label_w, "Import URL", |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.form.import_url)
+                        .hint_text("postgres://user@localhost/db")
+                        .desired_width((field_w - 72.0).max(160.0)),
+                );
+                if ui.button("Apply").clicked() {
+                    self.apply_import_url();
+                }
+            });
         });
-        labeled(ui, "Group", |ui| {
+        ui.add_space(6.0);
+
+        form_row(ui, label_w, "Name", |ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.form.group)
-                    .hint_text("Local")
-                    .desired_width(220.0),
+                egui::TextEdit::singleline(&mut self.form.name)
+                    .hint_text("Connection name")
+                    .desired_width(field_w),
             );
         });
-        labeled(ui, "Environment", |ui| {
-            egui::ComboBox::from_id_salt("connection-environment")
-                .selected_text(self.form.environment.label())
-                .show_ui(ui, |ui| {
-                    for environment in Environment::all() {
-                        ui.selectable_value(
-                            &mut self.form.environment,
-                            environment,
-                            environment.label(),
+
+        form_row(ui, label_w, "Status color", |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for color in StatusColor::all() {
+                    let selected = self.form.status_color == color;
+                    let swatch = theme::status_swatch(color);
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                    ui.painter().rect_filled(rect, egui::CornerRadius::same(4), swatch);
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            egui::CornerRadius::same(4),
+                            egui::Stroke::new(2.0, pal.text),
+                            egui::StrokeKind::Outside,
+                        );
+                    } else if response.hovered() {
+                        ui.painter().rect_stroke(
+                            rect,
+                            egui::CornerRadius::same(4),
+                            egui::Stroke::new(1.0, pal.text_muted),
+                            egui::StrokeKind::Outside,
                         );
                     }
-                });
+                    if response.clicked() {
+                        self.form.status_color = color;
+                    }
+                    response.on_hover_text(color.label());
+                }
+                ui.add_space(12.0);
+                ui.label(RichText::new("Tag").color(pal.text_muted).size(12.5));
+                egui::ComboBox::from_id_salt("connection-tag")
+                    .selected_text(self.form.environment.label())
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        for environment in Environment::all() {
+                            ui.selectable_value(
+                                &mut self.form.environment,
+                                environment,
+                                environment.label(),
+                            );
+                        }
+                    });
+            });
+        });
+
+        form_row(ui, label_w, "Group", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.form.group)
+                    .hint_text("Connections")
+                    .desired_width(field_w),
+            );
         });
 
         let previous = self.form.engine;
-        labeled(ui, "Engine", |ui| {
+        form_row(ui, label_w, "Engine", |ui| {
             egui::ComboBox::from_id_salt("connection-engine")
                 .selected_text(self.form.engine.label())
+                .width(field_w.min(220.0))
                 .show_ui(ui, |ui| {
                     for engine in EngineKind::all() {
                         ui.selectable_value(&mut self.form.engine, engine, engine.label());
@@ -119,83 +166,217 @@ impl TableXApp {
 
         match self.form.engine {
             EngineKind::Sqlite => {
-                labeled(ui, "File", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.form.file_path)
-                            .hint_text("/path/to/database.db")
-                            .desired_width(280.0),
+                form_row(ui, label_w, "File", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form.file_path)
+                                .hint_text("/path/to/database.db")
+                                .desired_width((field_w - 72.0).max(160.0)),
+                        );
+                        if ui.button("Browse…").clicked() {
+                            if let Some(path) =
+                                files::pick_path(PickKind::OpenAny, "SQLite database", &self.form.file_path)
+                            {
+                                self.form.file_path = path.display().to_string();
+                            }
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([label_w, 18.0], egui::Label::new(""));
+                    ui.checkbox(
+                        &mut self.form.create_if_missing,
+                        "Create the file if it is missing",
                     );
                 });
-                ui.checkbox(
-                    &mut self.form.create_if_missing,
-                    "Create the file if it is missing",
-                );
             }
             EngineKind::Postgres | EngineKind::Mysql => {
-                labeled(ui, "Host", |ui| {
-                    ui.text_edit_singleline(&mut self.form.host);
+                form_row(ui, label_w, "Host/Socket", |ui| {
+                    ui.horizontal(|ui| {
+                        let host_w = (field_w - 120.0).max(160.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form.host)
+                                .hint_text("127.0.0.1")
+                                .desired_width(host_w),
+                        );
+                        ui.label(RichText::new("Port").color(pal.text_muted).size(12.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form.port)
+                                .hint_text(self.form.engine.default_port().to_string())
+                                .desired_width(72.0),
+                        );
+                    });
                 });
-                labeled(ui, "Port", |ui| {
-                    ui.text_edit_singleline(&mut self.form.port);
+
+                form_row(ui, label_w, "User", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.form.username)
+                            .hint_text("user name")
+                            .desired_width(field_w),
+                    );
                 });
-                labeled(ui, "User", |ui| {
-                    ui.text_edit_singleline(&mut self.form.username);
+
+                form_row(ui, label_w, "Password", |ui| {
+                    ui.horizontal(|ui| {
+                        let pass_w = (field_w - 200.0).max(140.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form.password)
+                                .password(true)
+                                .hint_text("password")
+                                .desired_width(pass_w),
+                        );
+                        egui::ComboBox::from_id_salt("password-storage")
+                            .selected_text(self.form.password_storage.label())
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for mode in PasswordStorage::all() {
+                                    ui.selectable_value(
+                                        &mut self.form.password_storage,
+                                        mode,
+                                        mode.label(),
+                                    );
+                                }
+                            });
+                    });
                 });
-                labeled(ui, "Password", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.form.password).password(true));
+
+                form_row(ui, label_w, "Database", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.form.database)
+                            .hint_text("database name")
+                            .desired_width(field_w),
+                    );
                 });
-                labeled(ui, "Database", |ui| {
-                    ui.text_edit_singleline(&mut self.form.database);
-                });
-                labeled(ui, "SSL", |ui| {
+
+                form_row(ui, label_w, "SSL mode", |ui| {
                     egui::ComboBox::from_id_salt("ssl-mode")
-                        .selected_text(self.form.ssl_mode.label())
+                        .selected_text(self.form.ssl_mode.dialog_label())
+                        .width(field_w.min(280.0))
                         .show_ui(ui, |ui| {
                             for mode in [SslMode::Disable, SslMode::Prefer, SslMode::Require] {
-                                ui.selectable_value(&mut self.form.ssl_mode, mode, mode.label());
+                                ui.selectable_value(
+                                    &mut self.form.ssl_mode,
+                                    mode,
+                                    mode.dialog_label(),
+                                );
                             }
                         });
                 });
-                ui.label(
-                    RichText::new(
-                        "prefer tries TLS and then falls back. verify-ca / verify-full are stored as require.",
-                    )
-                    .color(pal.text_faint)
-                    .size(11.0),
-                );
+
+                form_row(ui, label_w, "SSL keys", |ui| {
+                    ui.horizontal(|ui| {
+                        ssl_pick_button(ui, "Key…", &mut self.form.ssl_key);
+                        ssl_pick_button(ui, "Cert…", &mut self.form.ssl_cert);
+                        ssl_pick_button(ui, "CA Cert…", &mut self.form.ssl_ca);
+                        if (!self.form.ssl_key.is_empty()
+                            || !self.form.ssl_cert.is_empty()
+                            || !self.form.ssl_ca.is_empty())
+                            && ui
+                                .button(RichText::new("—").strong())
+                                .on_hover_text("Clear SSL key paths")
+                                .clicked()
+                        {
+                            self.form.ssl_key.clear();
+                            self.form.ssl_cert.clear();
+                            self.form.ssl_ca.clear();
+                        }
+                    });
+                });
             }
         }
 
-        if let Some(error) = &self.form.error {
-            ui.add_space(6.0);
-            widgets::error_banner(ui, error);
+        if let Some(success) = &self.form.test_success {
+            ui.add_space(8.0);
+            widgets::success_banner(ui, "Connection successful", success);
         }
+        if let (Some(title), Some(detail)) = (&self.form.error_title, &self.form.error_detail) {
+            ui.add_space(8.0);
+            widgets::connect_error_banner(ui, title, detail);
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
         ui.add_space(8.0);
+
+        let busy = self.form.busy;
         ui.horizontal(|ui| {
-            if ui.button("Save").clicked() {
-                self.save_form(false);
-            }
-            if ui.button("Save & connect").clicked() {
-                self.save_form(true);
-            }
-            if ui.button("Cancel").clicked() {
-                self.show_form = false;
-            }
+            let over_ssh = ui
+                .add_enabled(!busy, egui::Checkbox::new(&mut self.form.over_ssh, "Over SSH"))
+                .on_hover_text("SSH tunneling is not wired in this build yet.");
+            let _ = over_ssh;
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let connect = ui.add_enabled(!busy, egui::Button::new("Connect"));
+                let test = ui.add_enabled(!busy, egui::Button::new("Test"));
+                let save = ui.add_enabled(!busy, egui::Button::new("Save"));
+                let cancel = ui.add_enabled(!busy, egui::Button::new("Cancel"));
+
+                if cancel.clicked() {
+                    self.show_form = false;
+                }
+                if save.clicked() {
+                    let _ = self.save_form(true);
+                }
+                if test.clicked() {
+                    self.test_form();
+                }
+                if connect.clicked() {
+                    self.connect_form();
+                }
+            });
         });
-        ui.label(
-            RichText::new(format!("Saved to {}", self.store.path().display()))
+
+        if busy {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(if self.form.pending_test {
+                    "Testing…"
+                } else {
+                    "Connecting…"
+                })
                 .color(pal.text_faint)
                 .size(11.0),
-        );
+            );
+        }
     }
 }
 
-fn labeled(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+fn form_row(ui: &mut egui::Ui, label_w: f32, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [96.0, 18.0],
-            egui::Label::new(egui::RichText::new(label).size(12.5)),
+        let pal = theme::palette(ui.visuals().dark_mode);
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_w, 22.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.label(RichText::new(label).size(12.5).color(pal.text_muted));
+            },
         );
+        ui.add_space(8.0);
         add(ui);
     });
+    ui.add_space(4.0);
+}
+
+fn ssl_pick_button(ui: &mut egui::Ui, label: &str, path: &mut String) {
+    let text = if path.trim().is_empty() {
+        label.to_string()
+    } else {
+        std::path::Path::new(path.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(label)
+            .to_string()
+    };
+    let response = ui
+        .button(text)
+        .on_hover_text(if path.is_empty() {
+            label.to_string()
+        } else {
+            path.clone()
+        });
+    if response.clicked() {
+        if let Some(picked) = files::pick_path(PickKind::OpenAny, label, path) {
+            *path = picked.display().to_string();
+        }
+    }
 }
