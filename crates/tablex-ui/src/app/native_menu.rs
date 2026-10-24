@@ -216,7 +216,7 @@ mod macos {
             match node {
                 MenuNode::Separator => out.push_str("-/"),
                 MenuNode::System(kind) => {
-                    out.push_str(&format!("sys{:?}/", kind as u8));
+                    out.push_str(&format!("sys{:?}/", *kind as u8));
                 }
                 MenuNode::Submenu { label, items } => {
                     out.push_str(label);
