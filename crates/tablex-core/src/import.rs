@@ -640,12 +640,16 @@ fn infer_type<'a>(
             EngineKind::Sqlite => "REAL",
             EngineKind::Postgres => "double precision",
             EngineKind::Mysql => "DOUBLE",
+            EngineKind::SqlServer => "FLOAT",
+            EngineKind::Redis => "TEXT",
         };
     }
     if saw_int {
         return match engine {
             EngineKind::Sqlite => "INTEGER",
             EngineKind::Postgres | EngineKind::Mysql => "BIGINT",
+            EngineKind::SqlServer => "BIGINT",
+            EngineKind::Redis => "TEXT",
         };
     }
     "TEXT"

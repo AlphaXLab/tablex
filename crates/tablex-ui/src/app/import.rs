@@ -191,6 +191,14 @@ impl TableXApp {
     }
 
     pub(super) fn open_import(&mut self) {
+        if self
+            .focus_id()
+            .and_then(|id| self.store.get(id))
+            .is_some_and(|config| config.engine.is_redis())
+        {
+            self.push_toast("Import is not available for Redis connections.");
+            return;
+        }
         self.screen = super::Screen::Import;
         if self.import.target_schema.trim().is_empty() {
             self.import.target_schema = self.suggested_schema();
@@ -1112,6 +1120,15 @@ impl TableXApp {
                 } else {
                     config.database.clone()
                 }
+            }
+            tablex_core::EngineKind::SqlServer => "dbo".into(),
+            tablex_core::EngineKind::Redis => {
+                let db = if config.database.is_empty() {
+                    "0"
+                } else {
+                    config.database.as_str()
+                };
+                format!("db{db}")
             }
         }
     }

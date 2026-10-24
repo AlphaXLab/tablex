@@ -219,6 +219,8 @@ pub fn engine_fill(engine: EngineKind) -> Color32 {
         EngineKind::Postgres => hex(0x2f6fed),
         EngineKind::Mysql => hex(0xe07a1f),
         EngineKind::Sqlite => hex(0x0f8f86),
+        EngineKind::SqlServer => hex(0xc43d3d),
+        EngineKind::Redis => hex(0xd82c20),
     }
 }
 

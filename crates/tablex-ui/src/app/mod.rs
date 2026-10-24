@@ -6,7 +6,7 @@ use eframe::egui;
 use tablex_core::{
     demo_database_path, format_connect_error, parse_connection_url, qualified_name, quote_ident,
     CellValue, ConnectionConfig, ConnectionStore, EngineKind, Environment, PasswordStorage,
-    RelationInfo, RelationKind, ResultSet, SslMode, StatusColor, ThemePreference,
+    RelationInfo, RelationKind, ResultSet, SshAuthMethod, SslMode, StatusColor, ThemePreference,
 };
 use tablex_engine::{EngineEvent, EngineHandle};
 use uuid::Uuid;
@@ -98,6 +98,8 @@ pub struct TableXApp {
     grid_edit: Option<crate::grid::GridEdit>,
     field_editor: Option<FieldEditor>,
     import: import::ImportState,
+    /// Right-pane Redis key editor (preview / loaded value for Commit).
+    redis_draft: Option<RedisKeyDraft>,
     /// Inspector filter: skip NULL cells.
     hide_null_fields: bool,
     /// Same menu command already applied during this pass (native menu + key).
@@ -206,6 +208,8 @@ enum SideKind {
     ExportColumns,
     ExportData { index: usize },
     ExportCatalog { index: usize },
+    /// Fill the Redis inspector body from GET / HGETALL / LRANGE / …
+    RedisLoad,
 }
 
 #[derive(Clone, Copy)]
@@ -371,6 +375,19 @@ struct FieldEditor {
     text: String,
 }
 
+/// Editable Redis key body shown in the right-hand inspector.
+#[derive(Clone)]
+struct RedisKeyDraft {
+    tab_id: u64,
+    key: String,
+    type_name: String,
+    ttl: String,
+    /// Type-specific editor text (string body, hash `field\\tvalue` lines, list/set/zset lines).
+    body: String,
+    readonly: bool,
+    dirty: bool,
+}
+
 struct FormState {
     id: Uuid,
     name: String,
@@ -388,7 +405,16 @@ struct FormState {
     ssl_key: String,
     ssl_cert: String,
     ssl_ca: String,
+    encrypt: bool,
+    trust_server_certificate: bool,
     over_ssh: bool,
+    ssh_host: String,
+    ssh_port: String,
+    ssh_user: String,
+    ssh_password: String,
+    ssh_auth: SshAuthMethod,
+    ssh_private_key: String,
+    ssh_passphrase: String,
     file_path: String,
     create_if_missing: bool,
     import_url: String,
@@ -437,7 +463,20 @@ impl FormState {
             ssl_key: config.ssl_key.clone(),
             ssl_cert: config.ssl_cert.clone(),
             ssl_ca: config.ssl_ca.clone(),
+            encrypt: config.encrypt,
+            trust_server_certificate: config.trust_server_certificate,
             over_ssh: config.over_ssh,
+            ssh_host: config.ssh_host.clone(),
+            ssh_port: if config.ssh_port == 0 {
+                "22".into()
+            } else {
+                config.ssh_port.to_string()
+            },
+            ssh_user: config.ssh_user.clone(),
+            ssh_password: config.ssh_password.clone(),
+            ssh_auth: config.ssh_auth,
+            ssh_private_key: config.ssh_private_key.clone(),
+            ssh_passphrase: config.ssh_passphrase.clone(),
             file_path: config.file_path.clone(),
             create_if_missing: config.create_if_missing,
             import_url: String::new(),
@@ -536,6 +575,7 @@ impl TableXApp {
             grid_edit: None,
             field_editor: None,
             import: import::ImportState::default(),
+            redis_draft: None,
             hide_null_fields: false,
             menu_guard: None,
             pinned_items: HashMap::new(),
@@ -689,6 +729,25 @@ impl TableXApp {
                         self.sidebar_tab = SidebarTab::Items;
                         self.open_query(connection_id, "Demo query", DEMO_SQL);
                         self.open_table(connection_id, "main", "customers");
+                    } else if self
+                        .store
+                        .get(connection_id)
+                        .is_some_and(|config| config.engine.is_redis())
+                    {
+                        self.sidebar_tab = SidebarTab::Items;
+                        let db = self
+                            .store
+                            .get(connection_id)
+                            .map(|config| {
+                                let trimmed = config.database.trim();
+                                if trimmed.is_empty() {
+                                    "0".to_string()
+                                } else {
+                                    trimmed.to_string()
+                                }
+                            })
+                            .unwrap_or_else(|| "0".into());
+                        self.open_table(connection_id, &format!("db{db}"), "keys");
                     }
                 }
                 EngineEvent::ConnectFailed {
@@ -1069,12 +1128,6 @@ impl TableXApp {
                 return;
             }
         };
-        if config.over_ssh {
-            self.form.set_validation_error(
-                "Over SSH is not available in this build. Turn it off to test.",
-            );
-            return;
-        }
         self.form.clear_feedback();
         self.form.busy = true;
         self.form.pending_test = true;
@@ -1098,12 +1151,6 @@ impl TableXApp {
                 return;
             }
         };
-        if config.over_ssh {
-            self.form.set_validation_error(
-                "Over SSH is not available in this build. Turn it off to connect.",
-            );
-            return;
-        }
         self.form.clear_feedback();
         self.form.busy = true;
         self.form.pending_connect = true;
@@ -1134,7 +1181,42 @@ impl TableXApp {
         config.environment = self.form.environment;
         config.status_color = self.form.status_color;
         config.password_storage = self.form.password_storage;
-        config.over_ssh = self.form.over_ssh;
+        config.over_ssh = self.form.over_ssh && self.form.engine.supports_ssh();
+        if config.over_ssh {
+            if self.form.ssh_host.trim().is_empty() {
+                return Err("SSH host is required when Over SSH is enabled".into());
+            }
+            let ssh_port: u16 = if self.form.ssh_port.trim().is_empty() {
+                22
+            } else {
+                self.form
+                    .ssh_port
+                    .trim()
+                    .parse()
+                    .map_err(|_| "SSH port must be a number from 1 to 65535".to_string())?
+            };
+            if ssh_port == 0 {
+                return Err("SSH port must be greater than 0".into());
+            }
+            config.ssh_host = self.form.ssh_host.trim().to_string();
+            config.ssh_port = ssh_port;
+            config.ssh_user = self.form.ssh_user.trim().to_string();
+            config.ssh_auth = self.form.ssh_auth;
+            config.ssh_password = self.form.ssh_password.clone();
+            config.ssh_private_key = self.form.ssh_private_key.trim().to_string();
+            config.ssh_passphrase = self.form.ssh_passphrase.clone();
+            if config.ssh_auth == SshAuthMethod::PrivateKey && config.ssh_private_key.is_empty() {
+                return Err("SSH private key path is required".into());
+            }
+        } else {
+            config.ssh_host.clear();
+            config.ssh_port = 22;
+            config.ssh_user.clear();
+            config.ssh_password.clear();
+            config.ssh_auth = SshAuthMethod::Password;
+            config.ssh_private_key.clear();
+            config.ssh_passphrase.clear();
+        }
         match self.form.engine {
             EngineKind::Sqlite => {
                 if self.form.file_path.trim().is_empty() {
@@ -1144,7 +1226,7 @@ impl TableXApp {
                 config.create_if_missing = self.form.create_if_missing;
                 config.port = 0;
             }
-            EngineKind::Postgres | EngineKind::Mysql => {
+            EngineKind::Postgres | EngineKind::Mysql | EngineKind::SqlServer | EngineKind::Redis => {
                 if self.form.host.trim().is_empty() {
                     return Err("Host is required".into());
                 }
@@ -1166,6 +1248,27 @@ impl TableXApp {
                 config.ssl_key = self.form.ssl_key.trim().to_string();
                 config.ssl_cert = self.form.ssl_cert.trim().to_string();
                 config.ssl_ca = self.form.ssl_ca.trim().to_string();
+                if self.form.engine == EngineKind::SqlServer {
+                    config.encrypt = self.form.encrypt;
+                    config.trust_server_certificate = self.form.trust_server_certificate;
+                }
+                if self.form.engine == EngineKind::Redis {
+                    let db = if config.database.is_empty() {
+                        0i64
+                    } else {
+                        config
+                            .database
+                            .parse()
+                            .map_err(|_| "Redis DB index must be an integer from 0 to 15".to_string())?
+                    };
+                    if !(0..=15).contains(&db) {
+                        return Err("Redis DB index must be from 0 to 15".into());
+                    }
+                    config.database = db.to_string();
+                    if matches!(config.ssl_mode, SslMode::Prefer) {
+                        config.ssl_mode = SslMode::Disable;
+                    }
+                }
             }
         }
         Ok(config)
@@ -1584,6 +1687,39 @@ impl TableXApp {
         } else {
             schema.clone()
         };
+        // Redis has no Structure/Index; keep the keys browser on Data.
+        let mode = if engine.is_redis() && mode != TableMode::Data {
+            self.tabs[index].mode = TableMode::Data;
+            TableMode::Data
+        } else {
+            mode
+        };
+        let request = self.alloc_request();
+        self.tabs[index].request = request;
+        self.tabs[index].count_request = 0;
+        self.tabs[index].meta_request = 0;
+        self.tabs[index].pk_request = 0;
+        self.tabs[index].loading = true;
+        self.tabs[index].error = None;
+        if self
+            .grid_edit
+            .as_ref()
+            .is_some_and(|edit| edit.tab_id == tab_id)
+        {
+            self.grid_edit = None;
+        }
+
+        if engine.is_redis() {
+            self.note_table_sql(
+                index,
+                &format!("-- Redis SCAN {schema}.{table} LIMIT {limit} OFFSET {offset}"),
+            );
+            self.engine
+                .fetch_table(request, connection_id, schema, table, limit, offset);
+            self.request_tick();
+            return;
+        }
+
         let count_filters: &[table_sql::RowFilter] = if mode == TableMode::Data {
             &filters
         } else {
@@ -1618,7 +1754,6 @@ impl TableXApp {
         } else {
             None
         };
-        let request = self.alloc_request();
         let count_request = self.alloc_request();
         let meta_request = self.alloc_request();
         let pk_request = if pk_sql.is_some() {
@@ -1626,22 +1761,12 @@ impl TableXApp {
         } else {
             0
         };
-        self.tabs[index].request = request;
         self.tabs[index].count_request = count_request;
         self.tabs[index].meta_request = meta_request;
         self.tabs[index].pk_request = pk_request;
         if pk_sql.is_some() {
             self.tabs[index].pk_known = false;
             self.tabs[index].pk_columns.clear();
-        }
-        self.tabs[index].loading = true;
-        self.tabs[index].error = None;
-        if self
-            .grid_edit
-            .as_ref()
-            .is_some_and(|edit| edit.tab_id == tab_id)
-        {
-            self.grid_edit = None;
         }
         self.note_table_sql(index, &load_sql);
         if let Some(sql) = &count_sql {
@@ -1872,6 +1997,21 @@ impl TableXApp {
             SideKind::ExportColumns => self.note_export_columns(result),
             SideKind::ExportData { index } => self.note_export_data(index, result),
             SideKind::ExportCatalog { index } => self.note_export_catalog(index, result),
+            SideKind::RedisLoad => {
+                let pair = self
+                    .redis_draft
+                    .as_ref()
+                    .is_some_and(|draft| matches!(draft.type_name.as_str(), "hash" | "zset"));
+                let body = result
+                    .as_ref()
+                    .map(|set| redis_result_body(set, pair))
+                    .unwrap_or_default();
+                if let Some(draft) = self.redis_draft.as_mut() {
+                    draft.body = body;
+                    draft.dirty = false;
+                }
+                self.status = "Redis value loaded.".into();
+            }
         }
     }
 
@@ -2378,6 +2518,45 @@ fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+fn redis_result_body(result: &ResultSet, pair_rows: bool) -> String {
+    let cell_text = |cell: &CellValue| -> String {
+        match cell {
+            CellValue::Text(text) => text.clone(),
+            CellValue::Null => String::new(),
+        }
+    };
+    if result.columns.len() >= 2 {
+        return result
+            .rows
+            .iter()
+            .map(|row| {
+                let left = row.first().map(cell_text).unwrap_or_default();
+                let right = row.get(1).map(cell_text).unwrap_or_default();
+                format!("{left}\t{right}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let values: Vec<String> = result
+        .rows
+        .iter()
+        .map(|row| row.first().map(cell_text).unwrap_or_default())
+        .collect();
+    if pair_rows {
+        let mut lines = Vec::new();
+        let mut index = 0;
+        while index < values.len() {
+            let left = &values[index];
+            let right = values.get(index + 1).map(String::as_str).unwrap_or("");
+            lines.push(format!("{left}\t{right}"));
+            index += 2;
+        }
+        lines.join("\n")
+    } else {
+        values.join("\n")
+    }
+}
+
 /// Engine-specific size and comment query. Identifiers and literals are quoted.
 fn table_meta_sql(engine: EngineKind, schema: &str, table: &str) -> Option<String> {
     match engine {
@@ -2416,6 +2595,27 @@ fn table_meta_sql(engine: EngineKind, schema: &str, table: &str) -> Option<Strin
                  WHERE TABLE_SCHEMA = {schema_lit} AND TABLE_NAME = {table_lit}"
             ))
         }
+        EngineKind::SqlServer => {
+            if schema.is_empty() {
+                return None;
+            }
+            let schema_lit = sql_literal(schema);
+            let table_lit = sql_literal(table);
+            Some(format!(
+                "SELECT SUM(CASE WHEN i.index_id < 2 THEN p.rows ELSE 0 END) * 0 AS data_size, \
+                 0 AS index_size, 0 AS total_size, \
+                 CAST(ep.value AS nvarchar(4000)) AS comment \
+                 FROM sys.tables t \
+                 INNER JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                 LEFT JOIN sys.indexes i ON i.object_id = t.object_id \
+                 LEFT JOIN sys.partitions p ON p.object_id = i.object_id AND p.index_id = i.index_id \
+                 LEFT JOIN sys.extended_properties ep \
+                   ON ep.major_id = t.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description' \
+                 WHERE s.name = {schema_lit} AND t.name = {table_lit} \
+                 GROUP BY ep.value"
+            ))
+        }
+        EngineKind::Redis => None,
     }
 }
 
@@ -2764,6 +2964,17 @@ fn relations_log_sql(engine: EngineKind, schema: &str) -> String {
                 "SELECT c.relname AS name, CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'view' ELSE 'table' END AS kind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '{schema}' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') ORDER BY c.relname"
             )
         }
+        EngineKind::SqlServer => {
+            let schema = schema.replace('\'', "''");
+            format!(
+                "SELECT t.name AS name, CASE WHEN t.type = 'V' THEN 'view' ELSE 'table' END AS kind \
+                 FROM sys.objects t \
+                 INNER JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                 WHERE s.name = '{schema}' AND t.type IN ('U', 'V') \
+                 ORDER BY t.name"
+            )
+        }
+        EngineKind::Redis => format!("-- Redis keys browser for {schema}"),
     }
 }
 

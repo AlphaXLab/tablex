@@ -116,9 +116,26 @@ fn find_location_noise(text: &str) -> Option<usize> {
 
 fn connect_error_title(detail: &str) -> String {
     let lower = detail.to_ascii_lowercase();
+    if lower.contains("ssh:") || lower.starts_with("ssh ") {
+        if lower.contains("auth") || lower.contains("permission denied") || lower.contains("password")
+        {
+            return "SSH authentication failed".into();
+        }
+        if lower.contains("host key") || lower.contains("unknown host") {
+            return "SSH host key error".into();
+        }
+        if lower.contains("connection refused") || lower.contains("unreachable") {
+            return "SSH host unreachable".into();
+        }
+        return "SSH tunnel failed".into();
+    }
     if lower.contains("password authentication failed")
         || lower.contains("access denied for user")
         || lower.contains("authentication failed")
+        || lower.contains("login failed for user")
+        || lower.contains("wrongpass")
+        || lower.contains("invalid password")
+        || lower.contains("noauth")
     {
         return "Password authentication failed".into();
     }
@@ -134,10 +151,18 @@ fn connect_error_title(detail: &str) -> String {
     if lower.contains("unknown database") {
         return "Database does not exist".into();
     }
+    if lower.contains("cannot open database") {
+        return "Database does not exist".into();
+    }
     if lower.contains("role") && lower.contains("does not exist") {
         return "Role does not exist".into();
     }
-    if lower.contains("ssl") || lower.contains("tls") {
+    if lower.contains("certificate")
+        || lower.contains("hostname")
+            && (lower.contains("mismatch") || lower.contains("verify"))
+        || lower.contains("ssl")
+        || lower.contains("tls")
+    {
         return "TLS / SSL error".into();
     }
     if lower.contains("no such file") || lower.contains("unable to open") {
@@ -208,5 +233,14 @@ mod tests {
         assert_eq!(display.title, "Connection refused");
         assert!(!display.detail.contains(".rs:"));
         assert!(!display.detail.contains("/home/"));
+    }
+
+    #[test]
+    fn formats_sqlserver_login_and_ssh_failures() {
+        let ms = format_connect_error("Login failed for user 'sa'.");
+        assert_eq!(ms.title, "Password authentication failed");
+
+        let ssh = format_connect_error("SSH: authentication failed for user jump");
+        assert_eq!(ssh.title, "SSH authentication failed");
     }
 }

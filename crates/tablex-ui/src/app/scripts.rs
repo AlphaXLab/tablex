@@ -68,10 +68,15 @@ pub(super) fn truncate_script(
     let qualified = qualified_name(engine, schema, name)?;
     Ok(match engine {
         EngineKind::Sqlite => format!("DELETE FROM {qualified};"),
-        EngineKind::Mysql => format!("TRUNCATE TABLE {qualified};"),
+        EngineKind::Mysql | EngineKind::SqlServer => format!("TRUNCATE TABLE {qualified};"),
         EngineKind::Postgres => {
             let cascade = if cascade { " CASCADE" } else { "" };
             format!("TRUNCATE TABLE {qualified}{cascade};")
+        }
+        EngineKind::Redis => {
+            return Err(tablex_core::Error::msg(
+                "Redis does not support TRUNCATE; use FLUSHDB carefully from the query tab",
+            ));
         }
     })
 }
@@ -119,6 +124,8 @@ pub(super) fn ddl_source(
                 sql_literal(name)
             ))
         }
+        EngineKind::SqlServer => DdlSource::Reconstruct,
+        EngineKind::Redis => DdlSource::Reconstruct,
     }
 }
 
@@ -182,6 +189,31 @@ pub(super) fn column_catalog_sql(
             sql_literal(schema),
             sql_literal(table)
         ),
+        EngineKind::SqlServer => format!(
+            "SELECT c.name AS column_name, \
+             TYPE_NAME(c.user_type_id) AS column_type, \
+             CASE WHEN c.is_nullable = 1 THEN 'YES' ELSE 'NO' END AS is_nullable, \
+             CASE WHEN EXISTS ( \
+                SELECT 1 FROM sys.index_columns ic \
+                INNER JOIN sys.indexes i ON i.object_id = ic.object_id AND i.index_id = ic.index_id \
+                WHERE ic.object_id = c.object_id AND ic.column_id = c.column_id AND i.is_primary_key = 1 \
+             ) THEN 'PRI' ELSE '' END AS column_key, \
+             ISNULL(dc.definition, '') AS column_default \
+             FROM sys.columns c \
+             INNER JOIN sys.tables t ON t.object_id = c.object_id \
+             INNER JOIN sys.schemas s ON s.schema_id = t.schema_id \
+             LEFT JOIN sys.default_constraints dc ON dc.parent_object_id = c.object_id \
+               AND dc.parent_column_id = c.column_id \
+             WHERE s.name = {} AND t.name = {} \
+             ORDER BY c.column_id",
+            sql_literal(schema),
+            sql_literal(table)
+        ),
+        EngineKind::Redis => {
+            return Err(tablex_core::Error::msg(
+                "Redis keys have no column catalog",
+            ));
+        }
     })
 }
 
@@ -299,6 +331,12 @@ pub(super) fn clone_script(
         EngineKind::Mysql => format!("CREATE TABLE {new} LIKE {old};"),
         EngineKind::Postgres => format!("CREATE TABLE {new} (LIKE {old} INCLUDING ALL);"),
         EngineKind::Sqlite => format!("CREATE TABLE {new} AS SELECT * FROM {old} WHERE 0;"),
+        EngineKind::SqlServer => format!(
+            "SELECT * INTO {new} FROM {old} WHERE 1 = 0;"
+        ),
+        EngineKind::Redis => {
+            return Err(tablex_core::Error::msg("Redis does not support cloning tables"));
+        }
     };
     if include_data {
         Ok(format!("{create}\nINSERT INTO {new} SELECT * FROM {old};"))

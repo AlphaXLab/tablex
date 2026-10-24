@@ -18,7 +18,7 @@ use super::scripts::{self, DdlSource};
 use super::table_sql::{self, FilterOp, RowFilter};
 use super::{
     file_name, CatalogUse, DestructiveAction, LiveState, ScriptBatch, SideKind,
-    SidebarItem, SidebarTab, TabKind, TableMode, TableXApp,
+    SidebarItem, SidebarTab, TabKind, TableMode, TableXApp, QUERY_ROW_CAP,
 };
 
 impl TableXApp {
@@ -851,6 +851,16 @@ impl TableXApp {
                 .map(|config| config.database.clone())
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "database".into()),
+            Some(EngineKind::SqlServer) => "dbo".into(),
+            Some(EngineKind::Redis) => {
+                let db = self
+                    .store
+                    .get(connection_id)
+                    .map(|config| config.database.trim().to_string())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| "0".into());
+                format!("db{db}")
+            }
             _ => "main".into(),
         }
     }
@@ -1057,6 +1067,16 @@ impl TableXApp {
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
+        let redis = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.connection_id)
+            .and_then(|id| self.store.get(id))
+            .is_some_and(|config| config.engine.is_redis());
+        if redis {
+            self.redis_inspector(ui);
+            return;
+        }
         let mut hide_null = self.hide_null_fields;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1258,6 +1278,186 @@ impl TableXApp {
                 }
             }
         }
+    }
+
+    fn redis_inspector(&mut self, ui: &mut egui::Ui) {
+        let pal = theme::palette(ui.visuals().dark_mode);
+        ui.label(
+            egui::RichText::new("Redis key")
+                .color(pal.text)
+                .size(13.0),
+        );
+        ui.add_space(6.0);
+        let rect = ui.available_rect_before_wrap();
+        ui.painter()
+            .hline(rect.x_range(), rect.top(), Stroke::new(1.0, pal.separator));
+        ui.add_space(8.0);
+
+        let tab = self.tabs.get(self.active_tab);
+        let Some(tab) = tab else {
+            ui.label(widgets::faint("No key selected", pal));
+            return;
+        };
+        let tab_id = tab.id;
+        let connection_id = tab.connection_id;
+        let rows = self.selected_rows.get(&tab_id).cloned().unwrap_or_default();
+        let Some(row_index) = rows.first().copied() else {
+            ui.label(widgets::faint("Select a key in the grid.", pal));
+            let edge = ui.max_rect();
+            ui.painter()
+                .vline(edge.left(), edge.y_range(), Stroke::new(1.0, pal.separator));
+            return;
+        };
+        let Some(result) = tab.result.as_ref() else {
+            ui.label(widgets::faint("No keys loaded.", pal));
+            return;
+        };
+        let Some(row) = result.rows.get(row_index) else {
+            ui.label(widgets::faint("No key selected", pal));
+            return;
+        };
+        let cell = |name: &str| -> String {
+            result
+                .columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(name))
+                .and_then(|index| row.get(index))
+                .map(|cell| match cell {
+                    CellValue::Text(text) => text.clone(),
+                    CellValue::Null => String::new(),
+                })
+                .unwrap_or_default()
+        };
+        let key = cell("key");
+        let type_name = cell("type");
+        let ttl = cell("ttl");
+        let preview = cell("preview");
+        if key.is_empty() {
+            ui.label(widgets::faint("Select a key in the grid.", pal));
+            return;
+        }
+
+        let needs_reset = self
+            .redis_draft
+            .as_ref()
+            .is_none_or(|draft| draft.tab_id != tab_id || draft.key != key);
+        if needs_reset {
+            let (body, readonly) = redis_initial_body(&type_name, &preview);
+            self.redis_draft = Some(super::RedisKeyDraft {
+                tab_id,
+                key: key.clone(),
+                type_name: type_name.clone(),
+                ttl: ttl.clone(),
+                body,
+                readonly,
+                dirty: false,
+            });
+        }
+
+        let mut load_cmd = None;
+        let mut commit_cmd = None;
+        let editable = !self.read_only;
+        if let Some(draft) = self.redis_draft.as_mut() {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Key").color(pal.text_muted).size(12.0));
+                ui.label(
+                    egui::RichText::new(&draft.key)
+                        .color(pal.text)
+                        .monospace()
+                        .size(12.5),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Type").color(pal.text_muted).size(12.0));
+                ui.label(
+                    egui::RichText::new(&draft.type_name)
+                        .color(pal.text)
+                        .size(12.5),
+                );
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("TTL").color(pal.text_muted).size(12.0));
+                ui.label(egui::RichText::new(&draft.ttl).color(pal.text).size(12.5));
+            });
+            ui.add_space(8.0);
+            let hint = match draft.type_name.as_str() {
+                "string" => "String value",
+                "hash" => "field\\tvalue per line",
+                "list" | "set" => "one member per line",
+                "zset" => "member\\tscore per line",
+                "stream" => "Stream entries are read-only",
+                _ => "Value",
+            };
+            ui.label(egui::RichText::new(hint).color(pal.text_faint).size(11.0));
+            let before = draft.body.clone();
+            let response = ui.add(
+                egui::TextEdit::multiline(&mut draft.body)
+                    .desired_rows(12)
+                    .desired_width(ui.available_width())
+                    .font(theme::mono(12.5))
+                    .interactive(editable && !draft.readonly),
+            );
+            if draft.body != before {
+                draft.dirty = true;
+            }
+            if draft.dirty {
+                ui.painter().rect_stroke(
+                    response.rect.expand(1.0),
+                    CornerRadius::same(4),
+                    Stroke::new(1.0, pal.accent),
+                    StrokeKind::Inside,
+                );
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if !matches!(draft.type_name.as_str(), "string" | "stream")
+                    && ui.button("Load value").clicked()
+                {
+                    load_cmd = Some(redis_load_command(&draft.type_name, &draft.key));
+                }
+                if editable
+                    && !draft.readonly
+                    && draft.dirty
+                    && ui
+                        .add_enabled(true, egui::Button::new("Commit"))
+                        .clicked()
+                {
+                    commit_cmd = redis_commit_commands(&draft.type_name, &draft.key, &draft.body);
+                }
+            });
+        }
+
+        if let (Some(connection_id), Some(cmd)) = (connection_id, load_cmd) {
+            let request = self.alloc_request();
+            self.note_table_sql(self.active_tab, &cmd);
+            self.side_queries.insert(
+                request,
+                super::SideQuery {
+                    connection_id,
+                    kind: super::SideKind::RedisLoad,
+                },
+            );
+            self.engine
+                .execute(request, connection_id, cmd, QUERY_ROW_CAP);
+            self.status = "Loading Redis value…".into();
+            self.request_tick();
+        }
+        if let (Some(connection_id), Some(cmds)) = (connection_id, commit_cmd) {
+            for cmd in cmds {
+                let request = self.alloc_request();
+                self.note_table_sql(self.active_tab, &cmd);
+                self.engine.execute(request, connection_id, cmd, 1);
+            }
+            if let Some(draft) = self.redis_draft.as_mut() {
+                draft.dirty = false;
+            }
+            self.status = "Redis key updated.".into();
+            self.push_toast("Redis key updated.");
+            self.request_tick();
+        }
+
+        let edge = ui.max_rect();
+        ui.painter()
+            .vline(edge.left(), edge.y_range(), Stroke::new(1.0, pal.separator));
     }
 
     fn field_rows(&self, rows: &[usize]) -> Option<Vec<FieldRow>> {
@@ -1867,6 +2067,14 @@ impl TableXApp {
         let sort_desc = self.tabs[index].sort_desc;
         let sort_name = self.tabs[index].sort_column.clone();
         let result = self.tabs[index].result.clone();
+        let allow_structure = self.tabs[index]
+            .connection_id
+            .and_then(|id| self.store.get(id))
+            .is_some_and(|config| config.engine.is_sql());
+        let is_redis = self.tabs[index]
+            .connection_id
+            .and_then(|id| self.store.get(id))
+            .is_some_and(|config| config.engine.is_redis());
 
         if filters_open && filters.is_empty() {
             let column = known.first().cloned().unwrap_or_default();
@@ -2126,12 +2334,18 @@ impl TableXApp {
                 } else {
                     mode
                 };
-                mode_pick = mode_control(ui, shown);
+                mode_pick = mode_control(ui, shown, allow_structure);
                 let add_label = match shown {
-                    TableMode::Data => "Row",
+                    TableMode::Data => {
+                        if is_redis {
+                            "Key"
+                        } else {
+                            "Row"
+                        }
+                    }
                     TableMode::Structure | TableMode::Index => "Column",
                 };
-                if plus_button(ui, add_label).clicked() {
+                if allow_structure && plus_button(ui, add_label).clicked() {
                     add_clicked = true;
                 }
                 if dirty_count > 0 && mode == TableMode::Data {
@@ -2995,10 +3209,13 @@ enum CreateKind {
 }
 
 fn function_create_enabled(engine: EngineKind) -> bool {
-    engine != EngineKind::Sqlite
+    matches!(engine, EngineKind::Postgres | EngineKind::Mysql)
 }
 
 fn create_template(engine: EngineKind, kind: CreateKind, schema: &str) -> String {
+    if engine.is_redis() {
+        return String::new();
+    }
     let object = match kind {
         CreateKind::Table => "new_table",
         CreateKind::View => "new_view",
@@ -3014,6 +3231,8 @@ fn create_template(engine: EngineKind, kind: CreateKind, schema: &str) -> String
                 EngineKind::Mysql => ("BIGINT NOT NULL PRIMARY KEY", "VARCHAR(255)"),
                 EngineKind::Postgres => ("integer PRIMARY KEY", "text"),
                 EngineKind::Sqlite => ("INTEGER PRIMARY KEY", "TEXT"),
+                EngineKind::SqlServer => ("BIGINT NOT NULL PRIMARY KEY", "NVARCHAR(255)"),
+                EngineKind::Redis => ("", ""),
             };
             format!("CREATE TABLE {qualified} (\n    id {id_ty},\n    name {name_ty}\n);")
         }
@@ -3028,7 +3247,7 @@ fn create_template(engine: EngineKind, kind: CreateKind, schema: &str) -> String
             EngineKind::Mysql => format!(
                 "CREATE FUNCTION {qualified}()\nRETURNS VARCHAR(255)\nDETERMINISTIC\nBEGIN\n    RETURN 'ok';\nEND;"
             ),
-            EngineKind::Sqlite => String::new(),
+            EngineKind::Sqlite | EngineKind::SqlServer | EngineKind::Redis => String::new(),
         },
     }
 }
@@ -3333,10 +3552,22 @@ fn pager_control(ui: &mut egui::Ui, can_prev: bool, can_next: bool, gear_open: b
     }
 }
 
-fn mode_control(ui: &mut egui::Ui, current: TableMode) -> Option<TableMode> {
+fn mode_control(
+    ui: &mut egui::Ui,
+    current: TableMode,
+    allow_structure: bool,
+) -> Option<TableMode> {
     let pal = theme::palette(ui.visuals().dark_mode);
-    let modes = [TableMode::Data, TableMode::Structure];
-    let labels = ["Data", "Structure"];
+    let modes: &[TableMode] = if allow_structure {
+        &[TableMode::Data, TableMode::Structure]
+    } else {
+        &[TableMode::Data]
+    };
+    let labels: &[&str] = if allow_structure {
+        &["Data", "Structure"]
+    } else {
+        &["Keys"]
+    };
     let height = 28.0;
     let seg = 96.0;
     let (rect, _) =
@@ -3374,7 +3605,7 @@ fn mode_control(ui: &mut egui::Ui, current: TableMode) -> Option<TableMode> {
             theme::semi(12.0),
             color,
         );
-        if response.clicked() {
+        if response.clicked() && allow_structure {
             picked = Some(*mode);
         }
     }
@@ -3515,6 +3746,8 @@ fn pill_text(
         EngineKind::Postgres => "PostgreSQL",
         EngineKind::Mysql => "MySQL",
         EngineKind::Sqlite => "SQLite",
+        EngineKind::SqlServer => "SQL Server",
+        EngineKind::Redis => "Redis",
     };
     let engine = match version.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         Some(version) => format!("{engine} {version}"),
@@ -3532,7 +3765,17 @@ fn pill_text(
     }
     let database = match config.engine {
         EngineKind::Sqlite => file_name(&config.file_path),
-        EngineKind::Postgres | EngineKind::Mysql => config.database.trim().to_string(),
+        EngineKind::Postgres | EngineKind::Mysql | EngineKind::SqlServer => {
+            config.database.trim().to_string()
+        }
+        EngineKind::Redis => {
+            let db = config.database.trim();
+            if db.is_empty() {
+                "db0".into()
+            } else {
+                format!("db{db}")
+            }
+        }
     };
     if !database.is_empty() && database != "sqlite" {
         parts.push(database);
@@ -3734,10 +3977,11 @@ fn paint_relation(
         .any(|(pinned_schema, pinned_name)| pinned_schema == schema && pinned_name == name);
     let chosen = selection.clone();
     let functions_on = engine.is_some_and(function_create_enabled);
+    let sql_engine = engine.is_some_and(EngineKind::is_sql);
     egui::Popup::context_menu(&response).width(280.0).show(|ui| {
         ui.set_min_width(260.0);
         ui.spacing_mut().item_spacing.y = 1.0;
-        let action = item_menu(ui, &item, &chosen, pinned, read_only, functions_on);
+        let action = item_menu(ui, &item, &chosen, pinned, read_only, functions_on, sql_engine);
         if action != ItemAction::None {
             *menu_action = action;
         }
@@ -3751,13 +3995,14 @@ fn item_menu(
     pinned: bool,
     read_only: bool,
     functions_on: bool,
+    sql_engine: bool,
 ) -> ItemAction {
     let mut action = ItemAction::None;
     if menu_row(ui, "Open in new tab", true) {
         ui.close();
         action = ItemAction::OpenNew(target.schema.clone(), target.name.clone());
     }
-    if menu_row(ui, "Open structure", true) {
+    if menu_row(ui, "Open structure", sql_engine) {
         ui.close();
         action = ItemAction::OpenStructure(target.schema.clone(), target.name.clone());
     }
@@ -4152,5 +4397,101 @@ mod tests {
             egui::Shape::Vec(list) => list.iter().any(|shape| shape_has_label(shape, needle)),
             _ => false,
         }
+    }
+}
+
+fn redis_initial_body(type_name: &str, preview: &str) -> (String, bool) {
+    match type_name {
+        "string" => (preview.to_string(), false),
+        "stream" => (preview.to_string(), true),
+        "hash" | "list" | "set" | "zset" => {
+            (format!("# {preview}\n# Click Load value to fetch the full body"), false)
+        }
+        _ => (preview.to_string(), true),
+    }
+}
+
+fn redis_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn redis_load_command(type_name: &str, key: &str) -> String {
+    let key = redis_quote(key);
+    match type_name {
+        "string" => format!("GET {key}"),
+        "hash" => format!("HGETALL {key}"),
+        "list" => format!("LRANGE {key} 0 -1"),
+        "set" => format!("SMEMBERS {key}"),
+        "zset" => format!("ZRANGE {key} 0 -1 WITHSCORES"),
+        "stream" => format!("XRANGE {key} - + COUNT 50"),
+        _ => format!("GET {key}"),
+    }
+}
+
+fn redis_commit_commands(type_name: &str, key: &str, body: &str) -> Option<Vec<String>> {
+    let key_q = redis_quote(key);
+    match type_name {
+        "string" => Some(vec![format!("SET {key_q} {}", redis_quote(body))]),
+        "hash" => {
+            let mut cmds = vec![format!("DEL {key_q}")];
+            for line in body.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let (field, value) = line
+                    .split_once('\t')
+                    .or_else(|| line.split_once('='))
+                    .unwrap_or((line, ""));
+                cmds.push(format!(
+                    "HSET {key_q} {} {}",
+                    redis_quote(field.trim()),
+                    redis_quote(value.trim())
+                ));
+            }
+            Some(cmds)
+        }
+        "list" => {
+            let mut cmds = vec![format!("DEL {key_q}")];
+            for line in body.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                cmds.push(format!("RPUSH {key_q} {}", redis_quote(line)));
+            }
+            Some(cmds)
+        }
+        "set" => {
+            let mut cmds = vec![format!("DEL {key_q}")];
+            for line in body.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                cmds.push(format!("SADD {key_q} {}", redis_quote(line)));
+            }
+            Some(cmds)
+        }
+        "zset" => {
+            let mut cmds = vec![format!("DEL {key_q}")];
+            for line in body.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let (member, score) = line
+                    .split_once('\t')
+                    .or_else(|| line.split_once(' '))
+                    .unwrap_or((line, "0"));
+                cmds.push(format!(
+                    "ZADD {key_q} {} {}",
+                    score.trim(),
+                    redis_quote(member.trim())
+                ));
+            }
+            Some(cmds)
+        }
+        _ => None,
     }
 }

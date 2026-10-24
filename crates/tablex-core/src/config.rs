@@ -2,18 +2,27 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
 
-/// Database engines wired in TableX v1.
+/// Database engines wired in TableX.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineKind {
     Postgres,
     Mysql,
     Sqlite,
+    #[serde(alias = "mssql", alias = "sqlserver")]
+    SqlServer,
+    Redis,
 }
 
 impl EngineKind {
-    pub fn all() -> [Self; 3] {
-        [Self::Postgres, Self::Mysql, Self::Sqlite]
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Postgres,
+            Self::Mysql,
+            Self::Sqlite,
+            Self::SqlServer,
+            Self::Redis,
+        ]
     }
 
     pub fn label(self) -> &'static str {
@@ -21,6 +30,8 @@ impl EngineKind {
             Self::Postgres => "PostgreSQL",
             Self::Mysql => "MySQL / MariaDB",
             Self::Sqlite => "SQLite",
+            Self::SqlServer => "SQL Server",
+            Self::Redis => "Redis",
         }
     }
 
@@ -29,6 +40,8 @@ impl EngineKind {
             Self::Postgres => "PG",
             Self::Mysql => "MY",
             Self::Sqlite => "SL",
+            Self::SqlServer => "MS",
+            Self::Redis => "RD",
         }
     }
 
@@ -36,8 +49,10 @@ impl EngineKind {
     pub fn badge(self) -> &'static str {
         match self {
             Self::Postgres => "Pg",
-            Self::Mysql => "Ms",
+            Self::Mysql => "My",
             Self::Sqlite => "Sl",
+            Self::SqlServer => "Ms",
+            Self::Redis => "Rd",
         }
     }
 
@@ -46,20 +61,44 @@ impl EngineKind {
             Self::Postgres => 5432,
             Self::Mysql => 3306,
             Self::Sqlite => 0,
+            Self::SqlServer => 1433,
+            Self::Redis => 6379,
         }
+    }
+
+    /// True for engines that connect over a host/port (not a local file).
+    pub fn is_network(self) -> bool {
+        !matches!(self, Self::Sqlite)
+    }
+
+    /// SSH tunneling is available for every network engine.
+    pub fn supports_ssh(self) -> bool {
+        self.is_network()
+    }
+
+    pub fn is_redis(self) -> bool {
+        matches!(self, Self::Redis)
+    }
+
+    /// Relational SQL engines (not Redis, not a special key-value mode).
+    pub fn is_sql(self) -> bool {
+        !matches!(self, Self::Redis)
     }
 }
 
-/// TLS preference for PostgreSQL and MySQL.
+/// TLS preference for network engines.
 ///
-/// `verify-ca` and `verify-full` in a URL are stored as [`SslMode::Require`].
-/// Optional key / cert / CA paths pin client and server certificates when set.
+/// Postgres maps 1:1. MySQL maps `VerifyFull` to `VerifyIdentity`. SQL Server
+/// uses encrypt / trust-server-certificate derived from these modes. Redis uses
+/// Disable for plain TCP and Require+ for TLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum SslMode {
     Disable,
     Prefer,
     Require,
+    VerifyCa,
+    VerifyFull,
 }
 
 impl Default for SslMode {
@@ -69,11 +108,23 @@ impl Default for SslMode {
 }
 
 impl SslMode {
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Disable,
+            Self::Prefer,
+            Self::Require,
+            Self::VerifyCa,
+            Self::VerifyFull,
+        ]
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Disable => "disable",
             Self::Prefer => "prefer",
             Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
         }
     }
 
@@ -83,6 +134,37 @@ impl SslMode {
             Self::Disable => "DISABLE",
             Self::Prefer => "PREFERRED",
             Self::Require => "REQUIRE",
+            Self::VerifyCa => "VERIFY CA",
+            Self::VerifyFull => "VERIFY FULL",
+        }
+    }
+
+    /// True when the mode encrypts the wire (or prefers encryption).
+    pub fn wants_tls(self) -> bool {
+        !matches!(self, Self::Disable)
+    }
+}
+
+/// How SSH authentication is performed when Over SSH is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SshAuthMethod {
+    #[default]
+    Password,
+    PrivateKey,
+    Agent,
+}
+
+impl SshAuthMethod {
+    pub fn all() -> [Self; 3] {
+        [Self::Password, Self::PrivateKey, Self::Agent]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Password => "Password",
+            Self::PrivateKey => "Private key",
+            Self::Agent => "SSH agent",
         }
     }
 }
@@ -209,7 +291,7 @@ pub struct ConnectionConfig {
     pub username: String,
     #[serde(default)]
     pub password: String,
-    /// Whether [`Self::password`] is written to the connection file.
+    /// Whether [`Self::password`] (and SSH secrets) are written to the connection file.
     #[serde(default)]
     pub password_storage: PasswordStorage,
     #[serde(default)]
@@ -222,9 +304,29 @@ pub struct ConnectionConfig {
     pub ssl_cert: String,
     #[serde(default)]
     pub ssl_ca: String,
-    /// UI preference for tunneling over SSH. The tunnel itself is not wired yet.
+    /// SQL Server: encrypt the TDS session. Ignored by other engines.
+    #[serde(default)]
+    pub encrypt: bool,
+    /// SQL Server: skip certificate validation when encrypting. Ignored by others.
+    #[serde(default)]
+    pub trust_server_certificate: bool,
+    /// Open a local port-forward through an SSH bastion before connecting.
     #[serde(default)]
     pub over_ssh: bool,
+    #[serde(default)]
+    pub ssh_host: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    #[serde(default)]
+    pub ssh_user: String,
+    #[serde(default)]
+    pub ssh_password: String,
+    #[serde(default)]
+    pub ssh_auth: SshAuthMethod,
+    #[serde(default)]
+    pub ssh_private_key: String,
+    #[serde(default)]
+    pub ssh_passphrase: String,
     #[serde(default)]
     pub file_path: String,
     /// When true, a missing SQLite file is created. Server engines ignore this.
@@ -240,9 +342,13 @@ fn default_group() -> String {
     "Connections".to_string()
 }
 
+fn default_ssh_port() -> u16 {
+    22
+}
+
 impl ConnectionConfig {
     pub fn new(name: impl Into<String>, engine: EngineKind) -> Self {
-        Self {
+        let mut config = Self {
             id: Uuid::new_v4(),
             name: name.into(),
             engine,
@@ -259,17 +365,38 @@ impl ConnectionConfig {
             ssl_key: String::new(),
             ssl_cert: String::new(),
             ssl_ca: String::new(),
+            encrypt: false,
+            trust_server_certificate: false,
             over_ssh: false,
+            ssh_host: String::new(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            ssh_password: String::new(),
+            ssh_auth: SshAuthMethod::Password,
+            ssh_private_key: String::new(),
+            ssh_passphrase: String::new(),
             file_path: String::new(),
             create_if_missing: false,
+        };
+        if engine == EngineKind::SqlServer {
+            config.encrypt = true;
+            config.trust_server_certificate = true;
+            config.ssl_mode = SslMode::Require;
         }
+        if engine == EngineKind::Redis {
+            config.database = "0".into();
+            config.ssl_mode = SslMode::Disable;
+        }
+        config
     }
 
-    /// Config written to disk. Clears the password when storage is ask-every-time.
+    /// Config written to disk. Clears secrets when storage is ask-every-time.
     pub fn for_persistence(&self) -> Self {
         let mut config = self.clone();
         if config.password_storage == PasswordStorage::AskEveryTime {
             config.password.clear();
+            config.ssh_password.clear();
+            config.ssh_passphrase.clear();
         }
         config
     }
@@ -300,7 +427,10 @@ impl ConnectionConfig {
                     self.file_path.clone()
                 }
             }
-            EngineKind::Postgres | EngineKind::Mysql => {
+            EngineKind::Postgres
+            | EngineKind::Mysql
+            | EngineKind::SqlServer
+            | EngineKind::Redis => {
                 let host = if self.host.trim().is_empty() {
                     "localhost".to_string()
                 } else if self.port == 0 {
@@ -337,7 +467,16 @@ impl fmt::Debug for ConnectionConfig {
             .field("ssl_key", &self.ssl_key)
             .field("ssl_cert", &self.ssl_cert)
             .field("ssl_ca", &self.ssl_ca)
+            .field("encrypt", &self.encrypt)
+            .field("trust_server_certificate", &self.trust_server_certificate)
             .field("over_ssh", &self.over_ssh)
+            .field("ssh_host", &self.ssh_host)
+            .field("ssh_port", &self.ssh_port)
+            .field("ssh_user", &self.ssh_user)
+            .field("ssh_password", &"<redacted>")
+            .field("ssh_auth", &self.ssh_auth)
+            .field("ssh_private_key", &self.ssh_private_key)
+            .field("ssh_passphrase", &"<redacted>")
             .field("file_path", &self.file_path)
             .field("create_if_missing", &self.create_if_missing)
             .finish()
@@ -360,6 +499,8 @@ mod tests {
         assert_eq!(config.environment, Environment::Local);
         assert_eq!(config.host, "localhost");
         assert_eq!(config.engine.badge(), "Pg");
+        assert!(!config.over_ssh);
+        assert_eq!(config.ssh_port, 22);
     }
 
     #[test]
@@ -373,7 +514,30 @@ mod tests {
         server.port = 3306;
         server.database = "shop".into();
         assert_eq!(server.subtitle(), "127.0.0.1:3306 · shop");
-        assert_eq!(server.engine.badge(), "Ms");
+        assert_eq!(server.engine.badge(), "My");
         assert_eq!(EngineKind::Sqlite.badge(), "Sl");
+        assert_eq!(EngineKind::SqlServer.badge(), "Ms");
+        assert_eq!(EngineKind::Redis.badge(), "Rd");
+    }
+
+    #[test]
+    fn sql_server_defaults_encrypt_and_trust() {
+        let config = ConnectionConfig::new("ms", EngineKind::SqlServer);
+        assert!(config.encrypt);
+        assert!(config.trust_server_certificate);
+        assert_eq!(config.port, 1433);
+    }
+
+    #[test]
+    fn persistence_clears_ssh_secrets_with_ask_every_time() {
+        let mut config = ConnectionConfig::new("pg", EngineKind::Postgres);
+        config.password = "db-secret".into();
+        config.ssh_password = "ssh-secret".into();
+        config.ssh_passphrase = "key-phrase".into();
+        config.password_storage = PasswordStorage::AskEveryTime;
+        let saved = config.for_persistence();
+        assert!(saved.password.is_empty());
+        assert!(saved.ssh_password.is_empty());
+        assert!(saved.ssh_passphrase.is_empty());
     }
 }

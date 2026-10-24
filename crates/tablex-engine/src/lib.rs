@@ -332,6 +332,10 @@ pub fn schema_list_sql(engine: EngineKind) -> &'static str {
         EngineKind::Postgres => {
             "SELECT n.nspname AS name FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema' ORDER BY n.nspname"
         }
+        EngineKind::SqlServer => {
+            "SELECT name FROM sys.schemas WHERE name NOT IN ('guest','INFORMATION_SCHEMA','sys') ORDER BY name"
+        }
+        EngineKind::Redis => "PING",
     }
 }
 
@@ -340,12 +344,14 @@ fn version_sql(engine: EngineKind) -> &'static str {
         EngineKind::Sqlite => "SELECT sqlite_version()",
         EngineKind::Mysql => "SELECT VERSION()",
         EngineKind::Postgres => "SELECT current_setting('server_version')",
+        EngineKind::SqlServer => "SELECT @@VERSION",
+        EngineKind::Redis => "INFO server",
     }
 }
 
 fn tls_sql(engine: EngineKind) -> Option<&'static str> {
     match engine {
-        EngineKind::Sqlite => None,
+        EngineKind::Sqlite | EngineKind::Redis | EngineKind::SqlServer => None,
         EngineKind::Mysql => Some("SHOW STATUS LIKE 'Ssl_version'"),
         EngineKind::Postgres => Some("SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()"),
     }

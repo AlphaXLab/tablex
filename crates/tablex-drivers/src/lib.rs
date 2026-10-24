@@ -1,4 +1,4 @@
-//! sqlx sessions behind [`tablex_core::DatabaseSession`].
+//! Database sessions behind [`tablex_core::DatabaseSession`].
 //!
 //! Database I/O is async. Callers (the engine crate) run it on a Tokio runtime
 //! that is not the UI thread.
@@ -8,21 +8,105 @@
 mod decode;
 mod demo;
 mod exec;
+mod mssql;
 mod mysql;
 mod postgres;
+mod redis_sess;
 mod sqlite;
+mod ssh;
 
 use std::sync::Arc;
 
-use tablex_core::{ConnectionConfig, DatabaseSession, EngineKind, Result};
+use async_trait::async_trait;
+use tablex_core::{
+    ConnectionConfig, DatabaseSession, EngineKind, RelationInfo, Result, SchemaInfo,
+    StatementOutcome,
+};
 
 pub use demo::seed_demo;
+pub use redis_sess::{load_key_value, RedisKeyBody, RedisKeyValue};
+pub use ssh::SshTunnel;
+
+/// Session plus an optional SSH tunnel that must outlive the driver connection.
+pub struct OpenSession {
+    session: Arc<dyn DatabaseSession>,
+    _tunnel: Option<SshTunnel>,
+}
+
+impl OpenSession {
+    pub fn session(&self) -> Arc<dyn DatabaseSession> {
+        Arc::clone(&self.session)
+    }
+}
+
+#[async_trait]
+impl DatabaseSession for OpenSession {
+    fn engine(&self) -> EngineKind {
+        self.session.engine()
+    }
+
+    async fn list_schemas(&self) -> Result<Vec<SchemaInfo>> {
+        self.session.list_schemas().await
+    }
+
+    async fn list_relations(&self, schema: &str) -> Result<Vec<RelationInfo>> {
+        self.session.list_relations(schema).await
+    }
+
+    async fn fetch_table(
+        &self,
+        schema: &str,
+        table: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<StatementOutcome> {
+        self.session.fetch_table(schema, table, limit, offset).await
+    }
+
+    async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        self.session.execute(sql, max_rows).await
+    }
+}
 
 pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseSession>> {
+    let opened = connect_open(config).await?;
+    Ok(Arc::new(opened))
+}
+
+pub async fn connect_open(config: &ConnectionConfig) -> Result<OpenSession> {
+    if config.over_ssh {
+        if !config.engine.supports_ssh() {
+            return Err(tablex_core::Error::msg(
+                "SSH tunneling is not supported for SQLite",
+            ));
+        }
+        let target_host = config.host.trim().to_string();
+        let target_port = config.port;
+        let tunnel = ssh::open_tunnel(config, &target_host, target_port).await?;
+        let mut local = config.clone();
+        local.host = "127.0.0.1".into();
+        local.port = tunnel.local_port();
+        local.over_ssh = false;
+        let session = connect_direct(&local).await?;
+        Ok(OpenSession {
+            session,
+            _tunnel: Some(tunnel),
+        })
+    } else {
+        Ok(OpenSession {
+            session: connect_direct(config).await?,
+            _tunnel: None,
+        })
+    }
+}
+
+async fn connect_direct(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseSession>> {
     match config.engine {
         EngineKind::Postgres => Ok(Arc::new(postgres::PostgresSession::connect(config).await?)),
         EngineKind::Mysql => Ok(Arc::new(mysql::MysqlSession::connect(config).await?)),
         EngineKind::Sqlite => Ok(Arc::new(sqlite::SqliteSession::connect(config).await?)),
+        EngineKind::SqlServer => Ok(Arc::new(mssql::MssqlSession::connect(config).await?)),
+        EngineKind::Redis => Ok(Arc::new(redis_sess::RedisSession::connect(config).await?)),
     }
 }
 
@@ -108,5 +192,187 @@ mod server_tests {
             display.detail
         );
         assert!(!display.detail.contains("at line"));
+    }
+
+    #[tokio::test]
+    async fn redis_connects_and_rejects_bad_auth_when_available() {
+        let mut ok = ConnectionConfig::new("redis-ok", EngineKind::Redis);
+        ok.host = "127.0.0.1".into();
+        ok.port = 6379;
+        ok.database = "0".into();
+        ok.ssl_mode = SslMode::Disable;
+
+        match connect(&ok).await {
+            Ok(session) => {
+                let schemas = session.list_schemas().await.unwrap();
+                assert_eq!(schemas.len(), 16);
+                let outcome = session.execute("PING", 10).await.unwrap();
+                assert!(
+                    outcome.message.to_ascii_uppercase().contains("PONG")
+                        || outcome
+                            .result
+                            .as_ref()
+                            .and_then(|r| r.rows.first())
+                            .is_some()
+                );
+            }
+            Err(err) if !server_up(&err.to_string()) => return,
+            Err(err) => panic!("expected redis connect to succeed: {err}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlserver_formats_login_failed_when_available() {
+        let mut bad = ConnectionConfig::new("ms-bad", EngineKind::SqlServer);
+        bad.host = "127.0.0.1".into();
+        bad.port = 1433;
+        bad.username = "sa".into();
+        bad.password = "WrongPassword1".into();
+        bad.database = "master".into();
+        bad.encrypt = true;
+        bad.trust_server_certificate = true;
+
+        match connect(&bad).await {
+            Err(err) => {
+                if !server_up(&err.to_string()) {
+                    return;
+                }
+                let display = format_connect_error(err.to_string());
+                assert!(
+                    display.title.contains("Password")
+                        || display.detail.to_ascii_lowercase().contains("login failed"),
+                    "title={} detail={}",
+                    display.title,
+                    display.detail
+                );
+            }
+            Ok(_) => panic!("wrong password must fail"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlserver_lists_shop_customers_when_available() {
+        let mut ok = ConnectionConfig::new("ms-ok", EngineKind::SqlServer);
+        ok.host = "127.0.0.1".into();
+        ok.port = 1433;
+        ok.username = "sa".into();
+        ok.password =
+            std::env::var("TABLEX_MSSQL_PASSWORD").unwrap_or_else(|_| "TableX_Passw0rd!".into());
+        ok.database = "shop".into();
+        ok.encrypt = true;
+        ok.trust_server_certificate = true;
+
+        let session = match connect(&ok).await {
+            Ok(session) => session,
+            Err(err) if !server_up(&err.to_string()) => return,
+            Err(err) => panic!("expected sqlserver login to succeed: {err}"),
+        };
+        let schemas = session.list_schemas().await.unwrap();
+        assert!(schemas.iter().any(|s| s.name == "dbo"));
+        let relations = session.list_relations("dbo").await.unwrap();
+        assert!(relations.iter().any(|r| r.name == "customers"));
+        let page = session.fetch_table("dbo", "customers", 10, 0).await.unwrap();
+        let set = page.result.expect("rows");
+        assert!(!set.rows.is_empty());
+        assert!(set.columns.iter().any(|c| c.name == "name"));
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_reaches_postgres_when_bastion_available() {
+        use tablex_core::SshAuthMethod;
+
+        let key = std::env::var("TABLEX_SSH_KEY")
+            .unwrap_or_else(|_| "/tmp/tablex-ssh/id_ed25519".into());
+        if !std::path::Path::new(&key).exists() {
+            return;
+        }
+
+        let mut ok = ConnectionConfig::new("pg-ssh", EngineKind::Postgres);
+        // Prefer an internal-only DB address (docker bridge). Fall back to localhost.
+        ok.host = std::env::var("TABLEX_SSH_PG_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+        ok.port = std::env::var("TABLEX_SSH_PG_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(5432);
+        ok.username = "postgres".into();
+        ok.password = "postgres".into();
+        ok.database = "tablex_test".into();
+        ok.ssl_mode = SslMode::Disable;
+        ok.over_ssh = true;
+        ok.ssh_host = "127.0.0.1".into();
+        ok.ssh_port = std::env::var("TABLEX_SSH_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(2200);
+        ok.ssh_user = "jump".into();
+        ok.ssh_auth = SshAuthMethod::PrivateKey;
+        ok.ssh_private_key = key;
+
+        match connect(&ok).await {
+            Ok(session) => {
+                let schemas = session.list_schemas().await.unwrap();
+                assert!(!schemas.is_empty());
+            }
+            Err(err) if !server_up(&err.to_string()) => return,
+            Err(err) if err.to_string().to_ascii_lowercase().contains("ssh:") => {
+                let display = format_connect_error(err.to_string());
+                assert!(display.title.contains("SSH") || display.detail.contains("SSH"));
+                return;
+            }
+            Err(err) => panic!("unexpected ssh/pg failure: {err}"),
+        }
+
+        let mut bad = ok.clone();
+        bad.ssh_auth = SshAuthMethod::Password;
+        bad.ssh_password = "not-the-password".into();
+        match connect(&bad).await {
+            Err(err) => {
+                let display = format_connect_error(err.to_string());
+                assert_eq!(display.title, "SSH authentication failed");
+            }
+            Ok(_) => panic!("bad ssh password must fail"),
+        }
+
+        // Password auth success path when the bastion allows it.
+        let mut pass_ok = ok.clone();
+        pass_ok.ssh_auth = SshAuthMethod::Password;
+        pass_ok.ssh_password = std::env::var("TABLEX_SSH_PASSWORD")
+            .unwrap_or_else(|_| "jump-pass".into());
+        match connect(&pass_ok).await {
+            Ok(_) => {}
+            Err(err) if err.to_string().to_ascii_lowercase().contains("ssh:") => {}
+            Err(err) => panic!("ssh password auth should work: {err}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_verify_full_fails_clearly_on_self_signed_when_available() {
+        // Optional: TABLEX_PG_SSL_HOST points at a TLS Postgres with a self-signed cert.
+        let Ok(host) = std::env::var("TABLEX_PG_SSL_HOST") else {
+            return;
+        };
+        let mut cfg = ConnectionConfig::new("pg-ssl", EngineKind::Postgres);
+        cfg.host = host;
+        cfg.port = std::env::var("TABLEX_PG_SSL_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(5432);
+        cfg.username = "postgres".into();
+        cfg.password = std::env::var("TABLEX_PG_PASSWORD").unwrap_or_else(|_| "postgres".into());
+        cfg.database = "tablex_test".into();
+        cfg.ssl_mode = SslMode::VerifyFull;
+        match connect(&cfg).await {
+            Err(err) => {
+                let display = format_connect_error(err.to_string());
+                assert_eq!(display.title, "TLS / SSL error");
+            }
+            Ok(_) => panic!("verify-full against self-signed must fail without CA"),
+        }
+        if let Ok(ca) = std::env::var("TABLEX_PG_SSL_CA") {
+            cfg.ssl_ca = ca;
+            connect(&cfg)
+                .await
+                .expect("verify-full should succeed with CA");
+        }
     }
 }

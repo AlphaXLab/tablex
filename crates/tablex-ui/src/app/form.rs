@@ -1,5 +1,7 @@
 use eframe::egui::{self, Align, Layout, RichText};
-use tablex_core::{EngineKind, Environment, PasswordStorage, SslMode, StatusColor};
+use tablex_core::{
+    EngineKind, Environment, PasswordStorage, SshAuthMethod, SslMode, StatusColor,
+};
 
 use crate::theme;
 use crate::widgets;
@@ -159,8 +161,22 @@ impl TableXApp {
             let port = self.form.port.trim().to_string();
             let was_default =
                 port.is_empty() || port == "0" || port == previous.default_port().to_string();
-            if was_default && self.form.engine != EngineKind::Sqlite {
+            if was_default && self.form.engine.is_network() {
                 self.form.port = self.form.engine.default_port().to_string();
+            }
+            if self.form.engine == EngineKind::SqlServer {
+                self.form.encrypt = true;
+                self.form.trust_server_certificate = true;
+                self.form.ssl_mode = SslMode::Require;
+            }
+            if self.form.engine == EngineKind::Redis {
+                if self.form.database.trim().is_empty() {
+                    self.form.database = "0".into();
+                }
+                self.form.ssl_mode = SslMode::Disable;
+            }
+            if !self.form.engine.supports_ssh() {
+                self.form.over_ssh = false;
             }
         }
 
@@ -191,69 +207,13 @@ impl TableXApp {
                 });
             }
             EngineKind::Postgres | EngineKind::Mysql => {
-                form_row(ui, label_w, "Host/Socket", |ui| {
-                    ui.horizontal(|ui| {
-                        let host_w = (field_w - 120.0).max(160.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.form.host)
-                                .hint_text("127.0.0.1")
-                                .desired_width(host_w),
-                        );
-                        ui.label(RichText::new("Port").color(pal.text_muted).size(12.5));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.form.port)
-                                .hint_text(self.form.engine.default_port().to_string())
-                                .desired_width(72.0),
-                        );
-                    });
-                });
-
-                form_row(ui, label_w, "User", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.form.username)
-                            .hint_text("user name")
-                            .desired_width(field_w),
-                    );
-                });
-
-                form_row(ui, label_w, "Password", |ui| {
-                    ui.horizontal(|ui| {
-                        let pass_w = (field_w - 200.0).max(140.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.form.password)
-                                .password(true)
-                                .hint_text("password")
-                                .desired_width(pass_w),
-                        );
-                        egui::ComboBox::from_id_salt("password-storage")
-                            .selected_text(self.form.password_storage.label())
-                            .width(190.0)
-                            .show_ui(ui, |ui| {
-                                for mode in PasswordStorage::all() {
-                                    ui.selectable_value(
-                                        &mut self.form.password_storage,
-                                        mode,
-                                        mode.label(),
-                                    );
-                                }
-                            });
-                    });
-                });
-
-                form_row(ui, label_w, "Database", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.form.database)
-                            .hint_text("database name")
-                            .desired_width(field_w),
-                    );
-                });
-
+                self.network_common_fields(ui, label_w, field_w, &pal, true);
                 form_row(ui, label_w, "SSL mode", |ui| {
                     egui::ComboBox::from_id_salt("ssl-mode")
                         .selected_text(self.form.ssl_mode.dialog_label())
                         .width(field_w.min(280.0))
                         .show_ui(ui, |ui| {
-                            for mode in [SslMode::Disable, SslMode::Prefer, SslMode::Require] {
+                            for mode in SslMode::all() {
                                 ui.selectable_value(
                                     &mut self.form.ssl_mode,
                                     mode,
@@ -262,27 +222,169 @@ impl TableXApp {
                             }
                         });
                 });
-
-                form_row(ui, label_w, "SSL keys", |ui| {
-                    ui.horizontal(|ui| {
-                        ssl_pick_button(ui, "Key…", &mut self.form.ssl_key);
-                        ssl_pick_button(ui, "Cert…", &mut self.form.ssl_cert);
-                        ssl_pick_button(ui, "CA Cert…", &mut self.form.ssl_ca);
-                        if (!self.form.ssl_key.is_empty()
-                            || !self.form.ssl_cert.is_empty()
-                            || !self.form.ssl_ca.is_empty())
-                            && ui
-                                .button(RichText::new("—").strong())
-                                .on_hover_text("Clear SSL key paths")
-                                .clicked()
-                        {
-                            self.form.ssl_key.clear();
-                            self.form.ssl_cert.clear();
-                            self.form.ssl_ca.clear();
-                        }
+                self.ssl_keys_row(ui, label_w);
+            }
+            EngineKind::SqlServer => {
+                self.network_common_fields(ui, label_w, field_w, &pal, true);
+                ui.horizontal(|ui| {
+                    ui.add_sized([label_w, 18.0], egui::Label::new(""));
+                    ui.checkbox(&mut self.form.encrypt, "Encrypt");
+                    ui.add_space(12.0);
+                    ui.checkbox(
+                        &mut self.form.trust_server_certificate,
+                        "Trust server certificate",
+                    );
+                });
+                ui.add_space(4.0);
+                if self.form.encrypt && !self.form.trust_server_certificate {
+                    form_row(ui, label_w, "SSL CA", |ui| {
+                        ui.horizontal(|ui| {
+                            ssl_pick_button(ui, "CA Cert…", &mut self.form.ssl_ca);
+                            if !self.form.ssl_ca.is_empty()
+                                && ui
+                                    .button(RichText::new("—").strong())
+                                    .on_hover_text("Clear CA path")
+                                    .clicked()
+                            {
+                                self.form.ssl_ca.clear();
+                            }
+                        });
                     });
+                }
+            }
+            EngineKind::Redis => {
+                self.network_common_fields(ui, label_w, field_w, &pal, false);
+                form_row(ui, label_w, "Database", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.form.database)
+                            .hint_text("0–15")
+                            .desired_width(field_w.min(80.0)),
+                    );
+                });
+                form_row(ui, label_w, "SSL mode", |ui| {
+                    egui::ComboBox::from_id_salt("redis-ssl-mode")
+                        .selected_text(self.form.ssl_mode.dialog_label())
+                        .width(field_w.min(280.0))
+                        .show_ui(ui, |ui| {
+                            for mode in [
+                                SslMode::Disable,
+                                SslMode::Require,
+                                SslMode::VerifyCa,
+                                SslMode::VerifyFull,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.form.ssl_mode,
+                                    mode,
+                                    mode.dialog_label(),
+                                );
+                            }
+                        });
                 });
             }
+        }
+
+        if self.form.engine.supports_ssh() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_sized([label_w, 18.0], egui::Label::new(""));
+                ui.add_enabled(
+                    !self.form.busy,
+                    egui::Checkbox::new(&mut self.form.over_ssh, "Over SSH"),
+                );
+            });
+            if self.form.over_ssh {
+                ui.add_space(4.0);
+                form_row(ui, label_w, "SSH host", |ui| {
+                    ui.horizontal(|ui| {
+                        let host_w = (field_w - 120.0).max(160.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form.ssh_host)
+                                .hint_text("bastion.example.com")
+                                .desired_width(host_w),
+                        );
+                        ui.label(RichText::new("Port").color(pal.text_muted).size(12.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form.ssh_port)
+                                .hint_text("22")
+                                .desired_width(72.0),
+                        );
+                    });
+                });
+                form_row(ui, label_w, "SSH user", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.form.ssh_user)
+                            .hint_text("ssh user")
+                            .desired_width(field_w),
+                    );
+                });
+                form_row(ui, label_w, "SSH auth", |ui| {
+                    egui::ComboBox::from_id_salt("ssh-auth")
+                        .selected_text(self.form.ssh_auth.label())
+                        .width(field_w.min(220.0))
+                        .show_ui(ui, |ui| {
+                            for method in SshAuthMethod::all() {
+                                ui.selectable_value(
+                                    &mut self.form.ssh_auth,
+                                    method,
+                                    method.label(),
+                                );
+                            }
+                        });
+                });
+                match self.form.ssh_auth {
+                    SshAuthMethod::Password => {
+                        form_row(ui, label_w, "SSH password", |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.ssh_password)
+                                    .password(true)
+                                    .hint_text("ssh password")
+                                    .desired_width(field_w),
+                            );
+                        });
+                    }
+                    SshAuthMethod::PrivateKey => {
+                        form_row(ui, label_w, "Private key", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.form.ssh_private_key)
+                                        .hint_text("~/.ssh/id_rsa")
+                                        .desired_width((field_w - 72.0).max(160.0)),
+                                );
+                                if ui.button("Browse…").clicked() {
+                                    if let Some(path) = files::pick_path(
+                                        PickKind::OpenAny,
+                                        "SSH private key",
+                                        &self.form.ssh_private_key,
+                                    ) {
+                                        self.form.ssh_private_key = path.display().to_string();
+                                    }
+                                }
+                            });
+                        });
+                        form_row(ui, label_w, "Passphrase", |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.ssh_passphrase)
+                                    .password(true)
+                                    .hint_text("optional")
+                                    .desired_width(field_w),
+                            );
+                        });
+                    }
+                    SshAuthMethod::Agent => {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([label_w, 18.0], egui::Label::new(""));
+                            ui.label(
+                                RichText::new("Uses the local SSH agent (SSH_AUTH_SOCK).")
+                                    .color(pal.text_muted)
+                                    .size(12.0),
+                            );
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+            }
+        } else {
+            self.form.over_ssh = false;
         }
 
         if let Some(success) = &self.form.test_success {
@@ -300,11 +402,6 @@ impl TableXApp {
 
         let busy = self.form.busy;
         ui.horizontal(|ui| {
-            let over_ssh = ui
-                .add_enabled(!busy, egui::Checkbox::new(&mut self.form.over_ssh, "Over SSH"))
-                .on_hover_text("SSH tunneling is not wired in this build yet.");
-            let _ = over_ssh;
-
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let connect = ui.add_enabled(!busy, egui::Button::new("Connect"));
                 let test = ui.add_enabled(!busy, egui::Button::new("Test"));
@@ -338,6 +435,107 @@ impl TableXApp {
                 .size(11.0),
             );
         }
+    }
+
+    fn network_common_fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        label_w: f32,
+        field_w: f32,
+        pal: &theme::Palette,
+        require_user: bool,
+    ) {
+        let _ = require_user;
+        form_row(ui, label_w, "Host/Socket", |ui| {
+            ui.horizontal(|ui| {
+                let host_w = (field_w - 120.0).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.form.host)
+                        .hint_text("127.0.0.1")
+                        .desired_width(host_w),
+                );
+                ui.label(RichText::new("Port").color(pal.text_muted).size(12.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.form.port)
+                        .hint_text(self.form.engine.default_port().to_string())
+                        .desired_width(72.0),
+                );
+            });
+        });
+
+        let user_hint = if self.form.engine.is_redis() {
+            "optional"
+        } else {
+            "user name"
+        };
+        form_row(ui, label_w, "User", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.form.username)
+                    .hint_text(user_hint)
+                    .desired_width(field_w),
+            );
+        });
+
+        form_row(ui, label_w, "Password", |ui| {
+            ui.horizontal(|ui| {
+                let pass_w = (field_w - 200.0).max(140.0);
+                let pass_hint = if self.form.engine.is_redis() {
+                    "optional"
+                } else {
+                    "password"
+                };
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.form.password)
+                        .password(true)
+                        .hint_text(pass_hint)
+                        .desired_width(pass_w),
+                );
+                egui::ComboBox::from_id_salt("password-storage")
+                    .selected_text(self.form.password_storage.label())
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for mode in PasswordStorage::all() {
+                            ui.selectable_value(
+                                &mut self.form.password_storage,
+                                mode,
+                                mode.label(),
+                            );
+                        }
+                    });
+            });
+        });
+
+        if !self.form.engine.is_redis() {
+            form_row(ui, label_w, "Database", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.form.database)
+                        .hint_text("database name")
+                        .desired_width(field_w),
+                );
+            });
+        }
+    }
+
+    fn ssl_keys_row(&mut self, ui: &mut egui::Ui, label_w: f32) {
+        form_row(ui, label_w, "SSL keys", |ui| {
+            ui.horizontal(|ui| {
+                ssl_pick_button(ui, "Key…", &mut self.form.ssl_key);
+                ssl_pick_button(ui, "Cert…", &mut self.form.ssl_cert);
+                ssl_pick_button(ui, "CA Cert…", &mut self.form.ssl_ca);
+                if (!self.form.ssl_key.is_empty()
+                    || !self.form.ssl_cert.is_empty()
+                    || !self.form.ssl_ca.is_empty())
+                    && ui
+                        .button(RichText::new("—").strong())
+                        .on_hover_text("Clear SSL key paths")
+                        .clicked()
+                {
+                    self.form.ssl_key.clear();
+                    self.form.ssl_cert.clear();
+                    self.form.ssl_ca.clear();
+                }
+            });
+        });
     }
 }
 

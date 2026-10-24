@@ -4,7 +4,7 @@ TableX is a cross-platform native database client, in the spirit of TablePlus. T
 
 See [FEATURES.md](FEATURES.md) for a full inventory of what works in this build.
 
-v1 talks to PostgreSQL, MySQL / MariaDB, and SQLite.
+Supported databases: PostgreSQL, MySQL / MariaDB, SQLite, Microsoft SQL Server, and Redis.
 
 ## Architecture
 
@@ -14,13 +14,13 @@ The UI is a thin shell over an engine. Database I/O never runs on the frame thre
 apps/tablex            binary. `cargo run` launches the desktop window.
 crates/tablex-ui       egui shell: welcome screen, workspace, SQL editor, grid
 crates/tablex-engine   Tokio runtime on a background thread; UI polls events
-crates/tablex-drivers  sqlx sessions for Postgres, MySQL/MariaDB, and SQLite
+crates/tablex-drivers  sessions for Postgres, MySQL, SQLite, SQL Server, Redis (+ SSH tunnels)
 crates/tablex-core     connection model, URL parsing, driver trait, JSON store
 ```
 
-`DatabaseSession` is the shared driver contract: list schemas, list tables and views, fetch a page of rows, and execute ad-hoc SQL. Postgres, MySQL, and SQLite each implement that trait. The engine stores `Arc<dyn DatabaseSession>` and the UI only sees plain result grids (`CellValue::Text` / `Null`).
+`DatabaseSession` is the shared driver contract: list schemas, list tables and views (or Redis DB indexes / keys), fetch a page of rows, and execute ad-hoc SQL or Redis commands. Each engine implements that trait. The engine stores `Arc<dyn DatabaseSession>` and the UI only sees plain result grids (`CellValue::Text` / `Null`). Optional SSH tunnels (russh) wrap the session and tear down on disconnect.
 
-Identifiers used to open a table are quoted per engine (`"name"` or `` `name` ``). Ad-hoc SQL is sent as raw SQL because that is what a query editor is for. A bad statement returns an error into the tab; it does not crash the window.
+Identifiers used to open a table are quoted per engine (`"name"`, `` `name` ``, or `[name]`). Ad-hoc SQL / Redis commands are sent as raw text because that is what a query editor is for. A bad statement returns an error into the tab; it does not crash the window.
 
 ## Stack
 
@@ -30,12 +30,12 @@ Identifiers used to open a table are quoted per engine (`"name"` or `` `name` ``
 | UI | egui + eframe 0.37, dark or light theme, wgpu by default |
 | Type | Inter and JetBrains Mono, bundled under the SIL Open Font License (`crates/tablex-ui/assets/fonts/`) |
 | Async | Tokio, off the UI thread |
-| Drivers | sqlx 0.9 with `runtime-tokio` and rustls (`postgres`, `mysql`, `sqlite`) |
+| Drivers | sqlx 0.9 + rustls (Postgres, MySQL, SQLite); tiberius + rustls (SQL Server); redis-rs (Redis); russh (SSH tunnels) |
 | Persistence | JSON file in the OS data directory, mode `0600` on Unix |
 
-Passwords are in that JSON file today. The same file stores the theme (`dark` or `light`). A sun or moon button on the welcome screen and in the workspace toolbar switches it, and the choice is restored on the next launch. The default is dark. TableX does not follow the operating-system appearance.
+Passwords (and SSH passwords / key passphrases) are in that JSON file today when storage is "Store in TableX config". The same file stores the theme (`dark` or `light`). A sun or moon button on the welcome screen and in the workspace toolbar switches it, and the choice is restored on the next launch. The default is dark. TableX does not follow the operating-system appearance.
 
-The window opens on a connection manager: saved connections are grouped, each row has an engine badge (`Pg`, `Ms`, `Sl`) and an environment tag (`local`, `development`, `staging`, `production`). Double-click or Enter connects. Production connections tint the workspace status pill. Backup and Restore copy a SQLite file to and from a `.bak` beside it; server dumps are not in this version.
+The window opens on a connection manager: saved connections are grouped, each row has an engine badge (`Pg`, `My`, `Sl`, `Ms`, `Rd`) and an environment tag (`local`, `development`, `staging`, `production`). Double-click or Enter connects. Production connections tint the workspace status pill. Backup and Restore copy a SQLite file to and from a `.bak` beside it; server dumps are not in this version.
 
 Once connected, the workspace has a sidebar (Items, Queries, History) and a field inspector. The toolbar’s left cluster opens the connection list, disconnects, reports that Quick Look is not in this version yet, opens Import, toggles read-only, and filters the tree by schema. A dim **SQL** label sits beside the connection pill (environment, engine, database or file, TLS when the SSL mode says so, and the open table or query). The right side keeps refresh, theme, and the sidebar and inspector toggles. Items starts with a **Search for item...** field and a filter for Tables, Views, and Functions. A table opens as its own grid. Under the grid, a footer has **Filters**, **Columns**, a pager (`<`, limit/offset, `>`), and the row count. The next strip switches **Data**, **Structure**, and **Index**, and offers **+ Row** (or **+ Column** / **+ Index**). A statement log under that strip shows the SQL that loaded the table. **SQL Query** stays a separate center view: the editor on top, a strip with the caret position, row limit, Beautify, and Run Current, then results and that query's own log. The SQL editor is not docked under table grids.
 
@@ -59,24 +59,31 @@ Launch the app and choose **Open demo database**. TableX creates `tablex-demo.db
 
 You can also point a SQLite connection at any existing `.db` file. Leave "Create the file if it is missing" off unless you want a new database.
 
-### PostgreSQL and MySQL
+### PostgreSQL, MySQL, SQL Server, and Redis
 
-**Create connection**, pick the engine, and fill host, port, user, password, database, SSL mode (`disable`, `prefer`, `require`), group, and environment. Prefer tries TLS and then falls back. URL values `verify-ca` and `verify-full` are stored as `require`; v1 does not pin a custom CA.
+**Create connection**, pick the engine, and fill the per-engine fields (host, port, user, password, database / DB index, SSL or Encrypt options), group, and environment.
+
+SSL modes are `disable`, `prefer`, `require`, `verify-ca`, and `verify-full`. Postgres maps them 1:1; MySQL maps `verify-full` to `VerifyIdentity`. SQL Server uses **Encrypt** and **Trust server certificate** (with an optional CA when not trusting). Redis uses plain TCP for `disable` and TLS for `require` / verify modes.
+
+Check **Over SSH** to open a local port-forward through a bastion (password, private key + optional passphrase, or SSH agent). SQLite has no SSH option. SSH secrets follow the same password-storage choice as the DB password.
 
 The form can import a URL:
 
 ```text
-postgres://USER:PASSWORD@localhost:5432/dbname?sslmode=prefer
+postgres://USER:PASSWORD@localhost:5432/dbname?sslmode=verify-full
 mysql://USER:PASSWORD@127.0.0.1:3306/dbname
 mariadb://USER:PASSWORD@127.0.0.1:3306/dbname
+sqlserver://sa:PASSWORD@localhost:1433/shop?encrypt=true&trustServerCertificate=true
+redis://:PASSWORD@127.0.0.1:6379/0
+rediss://127.0.0.1:6379/0
 sqlite:///absolute/path/to/file.db
 ```
 
 Do not commit real passwords. The app does not ship credentials.
 
-After connecting, Items lists tables and views. Click a relation to open a grid. The default page is 300 rows. The gear between the page arrows edits **Limit** and **Offset**, and **Go** reloads with that page. **Filters** (Ctrl/Cmd+F) builds a WHERE clause from column, operator (`=`, `<>`, `<`, `>`, Contains, IS NULL, IS NOT NULL), and value. Checked rows are ANDed when you press Apply. Clear reloads the full table. **Columns** (Ctrl/Cmd+Alt+F) shows or hides columns; Clear selects every column and Apply reloads. Click a column header to sort descending, then ascending, then clear the sort. Structure loads column name, type, nullability, default, and key hints. Index lists the table's indexes. Both are read-only in this version. **+ Row**, **+ Column**, and **+ Index** are visible and report that writing is not in this version yet. With no row selected, the inspector shows table size, row count, and comment. Select a row to see its fields. The status pill includes the open table or query name. History lists statements from the session.
+After connecting, Items lists schemas and tables/views (or Redis `db0`…`db15` with a `keys` browser). Click a relation to open a grid. The default page is 300 rows. SQL Server pages with `OFFSET` / `FETCH NEXT`. Redis browses keys with `SCAN` (never `KEYS`). Structure and Index are for SQL engines; Redis shows key type, TTL, and value in the right pane. The **SQL Query** tab is a Redis command console when the engine is Redis.
 
-**New query** in the Queries sidebar opens an SQL Query tab on the current connection. Read-only blocks writes and imports; table browsing still runs. Run Current executes the statement at the caret. The row limit is **No limit**, 100, 500, 1,000, or 5,000. Beautify rewrites the editor text. Each query tab keeps its own statement log.
+**New query** in the Queries sidebar opens an SQL Query / Redis console tab on the current connection. Read-only blocks writes and imports; table browsing still runs. Run Current executes the statement at the caret. The row limit is **No limit**, 100, 500, 1,000, or 5,000. Beautify rewrites the editor text. Each query tab keeps its own statement log.
 
 ### Import
 
