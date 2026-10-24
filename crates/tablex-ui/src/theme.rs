@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontFamily, FontId, Margin, Stroke};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontFamily, FontId, Frame, Margin, Shadow, Stroke,
+};
 use tablex_core::{EngineKind, ThemePreference};
 
 pub const SPACE_1: f32 = 4.0;
@@ -23,10 +25,13 @@ pub const ROW_H: f32 = 28.0;
 pub const HEADER_H: f32 = 28.0;
 
 /// Compact TablePlus-like toolbar chrome (~37 pt tall with margins).
-pub const TOOLBAR_ICON: f32 = 22.0;
+/// Hit target ~24×24; glyphs stay small/muted inside.
+pub const TOOLBAR_ICON: f32 = 24.0;
 pub const TOOLBAR_GLYPH: f32 = 14.0;
-/// Center-to-center pitch for the left/right icon clusters (~24–25 pt).
-pub const TOOLBAR_ICON_GAP: f32 = 3.0;
+/// Item spacing so center-to-center pitch is ~26–28 pt (TablePlus ~24–28).
+pub const TOOLBAR_ICON_GAP: f32 = 4.0;
+/// Clear air between the SQL label / right cluster and the connection pill.
+pub const TOOLBAR_PILL_GAP: f32 = 12.0;
 pub const TOOLBAR_PILL_H: f32 = 28.0;
 /// macOS traffic-light cluster width when lights sit in the toolbar row.
 pub const TOOLBAR_TRAFFIC_LIGHTS: f32 = 68.0;
@@ -282,14 +287,42 @@ fn visuals(dark: bool) -> egui::Visuals {
     visuals.widgets.hovered.bg_fill = pal.hover;
     visuals.widgets.active.bg_fill = pal.selection;
     visuals.widgets.open.bg_fill = pal.elevated;
+    // Window title bars paint with `widgets.open.weak_bg_fill` when topmost.
+    // Match `window_fill` so the header is not a separate color band.
+    visuals.widgets.open.weak_bg_fill = pal.chrome;
+    visuals.widgets.noninteractive.weak_bg_fill = pal.chrome;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text);
     visuals.menu_corner_radius = CornerRadius::same(RADIUS_MD);
     visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
     visuals.selection.bg_fill = pal.selection;
     visuals.selection.stroke = Stroke::new(1.0, pal.accent);
     visuals.window_stroke = Stroke::new(1.0, pal.separator);
+    // Centered soft shadow — a large X offset reads as a duplicate frame edge.
+    visuals.window_shadow = Shadow {
+        offset: [0, 10],
+        blur: 24,
+        spread: 0,
+        color: if dark {
+            Color32::from_black_alpha(120)
+        } else {
+            Color32::from_black_alpha(40)
+        },
+    };
     visuals.weak_text_color = Some(pal.text_muted);
     visuals
+}
+
+/// Title strip for modal sheets: same fill as the body, no stroke (no divider).
+///
+/// egui's default title frame reuses the window stroke, which draws a hard line
+/// under the centered title. TablePlus sheets are one uniform surface.
+pub fn sheet_title_frame(ctx: &egui::Context) -> Frame {
+    let style = ctx.style_of(ctx.theme());
+    Frame::new()
+        .inner_margin(style.spacing.window_margin)
+        .corner_radius(style.visuals.window_corner_radius)
+        .fill(style.visuals.window_fill)
+        .stroke(Stroke::NONE)
 }
 
 pub fn hex(rgb: u32) -> Color32 {

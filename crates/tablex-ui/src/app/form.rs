@@ -35,6 +35,7 @@ impl TableXApp {
                 .min_width(CONNECTION_DIALOG_WIDTH)
                 .max_width(CONNECTION_DIALOG_WIDTH)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .title_frame(theme::sheet_title_frame(&ctx))
                 .show(&ctx, |ui| {
                     // Hard cap so children cannot report a larger desired width.
                     ui.set_width(CONNECTION_DIALOG_WIDTH - 16.0);
@@ -70,6 +71,7 @@ impl TableXApp {
                 .min_width(CONFIRM_DIALOG_WIDTH)
                 .max_width(CONFIRM_DIALOG_WIDTH)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 40.0))
+                .title_frame(theme::sheet_title_frame(&ctx))
                 .show(&ctx, |ui| {
                     ui.set_max_width(CONFIRM_DIALOG_WIDTH - 24.0);
                     ui.add(

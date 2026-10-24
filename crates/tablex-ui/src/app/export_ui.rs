@@ -203,6 +203,7 @@ impl TableXApp {
             .default_width(480.0)
             .min_width(440.0)
             .max_width(640.0)
+            .title_frame(crate::theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(dialog) = self.export_dialog.as_mut() else {
                     return;
@@ -704,6 +705,7 @@ impl TableXApp {
             .default_width(460.0)
             .min_width(420.0)
             .max_width(640.0)
+            .title_frame(crate::theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(dump) = self.dump_import.as_ref() else {
                     return;
