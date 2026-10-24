@@ -4,9 +4,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use tablex_core::{
-    demo_database_path, parse_connection_url, qualified_name, quote_ident, CellValue, ConnectionConfig,
-    ConnectionStore, EngineKind, Environment, RelationInfo, RelationKind, ResultSet, SslMode,
-    ThemePreference,
+    demo_database_path, format_connect_error, parse_connection_url, qualified_name, quote_ident,
+    CellValue, ConnectionConfig, ConnectionStore, EngineKind, Environment, PasswordStorage,
+    RelationInfo, RelationKind, ResultSet, SslMode, StatusColor, ThemePreference,
 };
 use tablex_engine::{EngineEvent, EngineHandle};
 use uuid::Uuid;
@@ -376,17 +376,33 @@ struct FormState {
     name: String,
     group: String,
     environment: Environment,
+    status_color: StatusColor,
     engine: EngineKind,
     host: String,
     port: String,
     username: String,
     password: String,
+    password_storage: PasswordStorage,
     database: String,
     ssl_mode: SslMode,
+    ssl_key: String,
+    ssl_cert: String,
+    ssl_ca: String,
+    over_ssh: bool,
     file_path: String,
     create_if_missing: bool,
     import_url: String,
-    error: Option<String>,
+    /// Validation / connect / test failure shown inside the dialog.
+    error_title: Option<String>,
+    error_detail: Option<String>,
+    /// Inline success after a successful Test.
+    test_success: Option<String>,
+    /// True while a Test or Connect from the dialog is in flight.
+    busy: bool,
+    /// When set, a Connect from the dialog is waiting on the engine.
+    pending_connect: bool,
+    /// When set, a Test from the dialog is waiting on the engine.
+    pending_test: bool,
 }
 
 impl FormState {
@@ -405,6 +421,7 @@ impl FormState {
             name: config.name.clone(),
             group: config.group_label(),
             environment: config.environment,
+            status_color: config.status_color,
             engine: config.engine,
             host: config.host.clone(),
             port: if config.port == 0 {
@@ -414,13 +431,43 @@ impl FormState {
             },
             username: config.username.clone(),
             password: config.password.clone(),
+            password_storage: config.password_storage,
             database: config.database.clone(),
             ssl_mode: config.ssl_mode,
+            ssl_key: config.ssl_key.clone(),
+            ssl_cert: config.ssl_cert.clone(),
+            ssl_ca: config.ssl_ca.clone(),
+            over_ssh: config.over_ssh,
             file_path: config.file_path.clone(),
             create_if_missing: config.create_if_missing,
             import_url: String::new(),
-            error: None,
+            error_title: None,
+            error_detail: None,
+            test_success: None,
+            busy: false,
+            pending_connect: false,
+            pending_test: false,
         }
+    }
+
+    fn clear_feedback(&mut self) {
+        self.error_title = None;
+        self.error_detail = None;
+        self.test_success = None;
+    }
+
+    fn set_error(&mut self, message: impl AsRef<str>) {
+        let display = format_connect_error(message.as_ref());
+        self.test_success = None;
+        self.error_title = Some(display.title);
+        self.error_detail = Some(display.detail);
+    }
+
+    fn set_validation_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.test_success = None;
+        self.error_title = Some(message.clone());
+        self.error_detail = Some(message);
     }
 }
 
@@ -628,6 +675,12 @@ impl TableXApp {
                     self.status = format!("Connected in {elapsed_ms} ms");
                     let open_demo = self.demo_pending == Some(connection_id);
                     self.import.note_connected(elapsed_ms);
+                    if self.form.pending_connect && self.form.id == connection_id {
+                        self.form.busy = false;
+                        self.form.pending_connect = false;
+                        self.form.clear_feedback();
+                        self.show_form = false;
+                    }
                     if open_demo || self.screen != Screen::Import {
                         self.screen = Screen::Workspace;
                     }
@@ -642,10 +695,11 @@ impl TableXApp {
                     connection_id,
                     message,
                 } => {
+                    let display = format_connect_error(&message);
                     self.live.insert(
                         connection_id,
                         LiveConn {
-                            state: LiveState::Failed(message.clone()),
+                            state: LiveState::Failed(display.detail.clone()),
                             schemas: Vec::new(),
                             server_version: None,
                             tls_version: None,
@@ -655,7 +709,38 @@ impl TableXApp {
                     if self.demo_pending == Some(connection_id) {
                         self.demo_pending = None;
                     }
-                    self.import.note_connect_failed(&message);
+                    self.import.note_connect_failed(&display.detail);
+                    if self.form.pending_connect && self.form.id == connection_id {
+                        self.form.busy = false;
+                        self.form.pending_connect = false;
+                        self.form.error_title = Some(display.title);
+                        self.form.error_detail = Some(display.detail.clone());
+                        self.form.test_success = None;
+                        self.show_form = true;
+                        self.screen = Screen::Welcome;
+                    }
+                    self.status = display.detail;
+                }
+                EngineEvent::TestFinished {
+                    connection_id,
+                    ok,
+                    message,
+                    elapsed_ms: _,
+                } => {
+                    if self.form.pending_test && self.form.id == connection_id {
+                        self.form.busy = false;
+                        self.form.pending_test = false;
+                        if ok {
+                            self.form.clear_feedback();
+                            self.form.test_success = Some(message.clone());
+                        } else {
+                            let display = format_connect_error(&message);
+                            self.form.error_title = Some(display.title);
+                            self.form.error_detail = Some(display.detail);
+                            self.form.test_success = None;
+                        }
+                        self.show_form = true;
+                    }
                     self.status = message;
                 }
                 EngineEvent::Disconnected { connection_id } => {
@@ -943,27 +1028,93 @@ impl TableXApp {
         self.show_form = true;
     }
 
-    fn save_form(&mut self, connect: bool) -> bool {
+    /// Persist the form. Returns the saved id on success.
+    fn save_form(&mut self, close: bool) -> Option<Uuid> {
         let config = match self.form_config() {
             Ok(config) => config,
             Err(message) => {
-                self.form.error = Some(message);
-                return false;
+                self.form.set_validation_error(message);
+                return None;
             }
         };
         let id = config.id;
-        self.store.upsert(config);
+        // Keep the typed password in memory for Ask every time during this session.
+        let mut stored = config.for_persistence();
+        if stored.password_storage == PasswordStorage::AskEveryTime {
+            // Preserve in-memory password for immediate Connect/Test after Save.
+            stored.password = config.password.clone();
+        }
+        self.store.upsert(stored);
         if let Err(err) = self.store.save() {
-            self.form.error = Some(err.to_string());
-            return false;
+            self.form.set_error(err.to_string());
+            return None;
         }
         self.selected = Some(id);
-        self.show_form = false;
+        self.form.clear_feedback();
         self.status = "Connection saved".into();
-        if connect {
-            self.connect_id(id);
+        if close {
+            self.show_form = false;
         }
-        true
+        Some(id)
+    }
+
+    fn test_form(&mut self) {
+        if self.form.busy {
+            return;
+        }
+        let config = match self.form_config() {
+            Ok(config) => config,
+            Err(message) => {
+                self.form.set_validation_error(message);
+                return;
+            }
+        };
+        if config.over_ssh {
+            self.form.set_validation_error(
+                "Over SSH is not available in this build. Turn it off to test.",
+            );
+            return;
+        }
+        self.form.clear_feedback();
+        self.form.busy = true;
+        self.form.pending_test = true;
+        self.form.pending_connect = false;
+        self.status = "Testing connection…".into();
+        self.engine.test_connect(config);
+        self.request_tick();
+    }
+
+    fn connect_form(&mut self) {
+        if self.form.busy {
+            return;
+        }
+        let Some(id) = self.save_form(false) else {
+            return;
+        };
+        let config = match self.form_config() {
+            Ok(config) => config,
+            Err(message) => {
+                self.form.set_validation_error(message);
+                return;
+            }
+        };
+        if config.over_ssh {
+            self.form.set_validation_error(
+                "Over SSH is not available in this build. Turn it off to connect.",
+            );
+            return;
+        }
+        self.form.clear_feedback();
+        self.form.busy = true;
+        self.form.pending_connect = true;
+        self.form.pending_test = false;
+        self.selected = Some(id);
+        self.note_recent(id);
+        self.live.insert(id, LiveConn::connecting());
+        // Prefer the form config so Ask-every-time passwords are included.
+        self.engine.connect(config);
+        self.status = "Connecting…".into();
+        self.request_tick();
     }
 
     fn form_config(&self) -> Result<ConnectionConfig, String> {
@@ -981,6 +1132,9 @@ impl TableXApp {
             }
         };
         config.environment = self.form.environment;
+        config.status_color = self.form.status_color;
+        config.password_storage = self.form.password_storage;
+        config.over_ssh = self.form.over_ssh;
         match self.form.engine {
             EngineKind::Sqlite => {
                 if self.form.file_path.trim().is_empty() {
@@ -1009,6 +1163,9 @@ impl TableXApp {
                 config.password = self.form.password.clone();
                 config.database = self.form.database.trim().to_string();
                 config.ssl_mode = self.form.ssl_mode;
+                config.ssl_key = self.form.ssl_key.trim().to_string();
+                config.ssl_cert = self.form.ssl_cert.trim().to_string();
+                config.ssl_ca = self.form.ssl_ca.trim().to_string();
             }
         }
         Ok(config)
@@ -1023,16 +1180,20 @@ impl TableXApp {
                 let name = self.form.name.clone();
                 let group = self.form.group.clone();
                 let environment = self.form.environment;
+                let status_color = self.form.status_color;
+                let password_storage = self.form.password_storage;
                 let mut form = FormState::from_config(&parsed);
                 form.id = id;
                 form.group = group;
                 form.environment = environment;
+                form.status_color = status_color;
+                form.password_storage = password_storage;
                 if keep_name {
                     form.name = name;
                 }
                 self.form = form;
             }
-            Err(err) => self.form.error = Some(err.to_string()),
+            Err(err) => self.form.set_error(err.to_string()),
         }
     }
 
@@ -1040,6 +1201,9 @@ impl TableXApp {
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
+        self.form.pending_connect = false;
+        self.form.pending_test = false;
+        self.form.busy = false;
         self.selected = Some(id);
         self.note_recent(id);
         self.live.insert(id, LiveConn::connecting());

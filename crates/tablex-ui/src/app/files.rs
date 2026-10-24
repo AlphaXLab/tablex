@@ -7,6 +7,8 @@ pub(super) enum PickKind {
     SaveFile,
     Folder,
     OpenFile,
+    /// Any file (SSL keys, certs, SQLite databases).
+    OpenAny,
 }
 
 pub(super) fn pick_path(kind: PickKind, title: &str, suggested: &str) -> Option<PathBuf> {
@@ -58,6 +60,9 @@ fn pick_zenity(kind: PickKind, title: &str, suggested: &str) -> Option<PathBuf> 
                 .arg("--file-filter")
                 .arg("SQL dump | *.sql");
         }
+        PickKind::OpenAny => {
+            command.arg("--filename").arg(suggested);
+        }
     }
     let output = command.output().ok()?;
     if !output.status.success() {
@@ -85,7 +90,9 @@ fn pick_macos(kind: PickKind, title: &str, suggested: &str) -> Option<PathBuf> {
             "POSIX path of (choose file name with prompt \"{title}\" default name \"{name}\")"
         ),
         PickKind::Folder => format!("POSIX path of (choose folder with prompt \"{title}\")"),
-        PickKind::OpenFile => format!("POSIX path of (choose file with prompt \"{title}\")"),
+        PickKind::OpenFile | PickKind::OpenAny => {
+            format!("POSIX path of (choose file with prompt \"{title}\")")
+        }
     };
     let output = Command::new("osascript")
         .args(["-e", &script])

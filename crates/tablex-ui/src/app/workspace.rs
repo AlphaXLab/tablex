@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::grid;
 use crate::highlight;
 use crate::icons::{self, Icon};
-use crate::theme::{self, Palette};
+use crate::theme::{self};
 use crate::widgets;
 
 use super::scripts::{self, DdlSource};
@@ -119,7 +119,7 @@ impl TableXApp {
                 live.and_then(|live| live.tls_version.clone()),
                 object.as_deref(),
             );
-            (text, config.environment == Environment::Production)
+            (text, config.environment)
         });
 
         ui.horizontal(|ui| {
@@ -174,8 +174,14 @@ impl TableXApp {
             let right_w = 7.0 * 30.0 + 6.0 * 4.0;
             let pill_w = (ui.available_width() - right_w).max(120.0);
             let (pill_rect, _) = ui.allocate_exact_size(egui::vec2(pill_w, 26.0), Sense::hover());
-            if let Some((text, production)) = &pill {
-                paint_status_pill(ui.painter(), pill_rect, text, *production, pal);
+            if let Some((text, environment)) = &pill {
+                paint_status_pill(
+                    ui.painter(),
+                    pill_rect,
+                    text,
+                    *environment,
+                    ui.visuals().dark_mode,
+                );
             }
             if widgets::icon_button(ui, Icon::BarChart, "Metrics", false, 30.0).clicked() {
                 metrics = true;
@@ -475,7 +481,8 @@ impl TableXApp {
                     });
                 }
                 (_, Some(ItemLive::Failed(message))) => {
-                    widgets::error_banner(&mut tree_ui, message);
+                    let display = tablex_core::format_connect_error(message);
+                    widgets::connect_error_banner(&mut tree_ui, &display.title, &display.detail);
                     if tree_ui.button("Reconnect").clicked() {
                         reconnect = true;
                     }
@@ -3479,14 +3486,10 @@ fn paint_status_pill(
     painter: &egui::Painter,
     rect: Rect,
     text: &str,
-    production: bool,
-    pal: Palette,
+    environment: Environment,
+    dark: bool,
 ) {
-    let (fill, fg) = if production {
-        (pal.production_bg, pal.production_text)
-    } else {
-        (pal.elevated, pal.text)
-    };
+    let (fill, fg) = theme::tag_pill_colors(environment, dark);
     let mut painter = painter.clone();
     painter.shrink_clip_rect(rect);
     painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), fill);

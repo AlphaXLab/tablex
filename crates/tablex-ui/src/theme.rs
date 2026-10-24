@@ -118,6 +118,7 @@ pub struct Palette {
     pub danger: Color32,
     pub danger_bg: Color32,
     pub ok: Color32,
+    pub ok_bg: Color32,
 }
 
 pub fn palette(dark: bool) -> Palette {
@@ -145,6 +146,7 @@ pub fn palette(dark: bool) -> Palette {
             danger: hex(0xff8b8b),
             danger_bg: hex(0x481c1c),
             ok: hex(0x3dd68c),
+            ok_bg: hex(0x1c3a2c),
         }
     } else {
         Palette {
@@ -170,7 +172,45 @@ pub fn palette(dark: bool) -> Palette {
             danger: hex(0xb42318),
             danger_bg: hex(0xfde8e8),
             ok: hex(0x0e7a43),
+            ok_bg: hex(0xe3f6eb),
         }
+    }
+}
+
+/// RGB for a status-color swatch (independent of light/dark for the picker dots).
+pub fn status_swatch(color: tablex_core::StatusColor) -> Color32 {
+    use tablex_core::StatusColor;
+    match color {
+        StatusColor::Default => hex(0x4c8dff),
+        StatusColor::Grey => hex(0x8b93a1),
+        StatusColor::Blue => hex(0x3b82f6),
+        StatusColor::Gold => hex(0xeab308),
+        StatusColor::Green => hex(0x22c55e),
+        StatusColor::Red => hex(0xef4444),
+    }
+}
+
+/// Fill used for the toolbar connection pill from the connection's tag.
+pub fn tag_pill_colors(environment: tablex_core::Environment, dark: bool) -> (Color32, Color32) {
+    use tablex_core::Environment;
+    let pal = palette(dark);
+    match environment {
+        Environment::Production => (pal.production_bg, pal.production_text),
+        Environment::Staging => {
+            if dark {
+                (hex(0x3a3218), hex(0xf0d78c))
+            } else {
+                (hex(0xfef3c7), hex(0x92400e))
+            }
+        }
+        Environment::Development => {
+            if dark {
+                (hex(0x1c3a2c), hex(0x86efac))
+            } else {
+                (hex(0xdcfce7), hex(0x166534))
+            }
+        }
+        Environment::Local => (pal.elevated, pal.text),
     }
 }
 

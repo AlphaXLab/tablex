@@ -185,13 +185,48 @@ pub fn empty_mark(painter: &egui::Painter, center: egui::Pos2, pal: Palette) {
 }
 
 pub fn error_banner(ui: &mut egui::Ui, message: &str) {
+    connect_error_banner(ui, "Error", message);
+}
+
+/// Inline connection error: short title + readable driver detail.
+pub fn connect_error_banner(ui: &mut egui::Ui, title: &str, detail: &str) {
     let pal = colors(ui);
     Frame::new()
         .fill(pal.danger_bg)
-        .inner_margin(Margin::symmetric(10, 6))
+        .inner_margin(Margin::symmetric(10, 8))
         .corner_radius(theme::RADIUS_MD)
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(message).color(pal.danger).size(12.5));
+            ui.set_max_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(title)
+                    .color(pal.danger)
+                    .strong()
+                    .size(13.0),
+            );
+            if detail != title && !detail.is_empty() {
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(detail).color(pal.danger).size(12.0));
+            }
+        });
+}
+
+pub fn success_banner(ui: &mut egui::Ui, title: &str, detail: &str) {
+    let pal = colors(ui);
+    Frame::new()
+        .fill(pal.ok_bg)
+        .inner_margin(Margin::symmetric(10, 8))
+        .corner_radius(theme::RADIUS_MD)
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(title)
+                    .color(pal.ok)
+                    .strong()
+                    .size(13.0),
+            );
+            if !detail.is_empty() {
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(detail).color(pal.ok).size(12.0));
+            }
         });
 }
 

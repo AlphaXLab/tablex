@@ -53,8 +53,7 @@ impl EngineKind {
 /// TLS preference for PostgreSQL and MySQL.
 ///
 /// `verify-ca` and `verify-full` in a URL are stored as [`SslMode::Require`].
-/// v1 does not pin a custom CA or check hostnames beyond what the driver does
-/// for `require`.
+/// Optional key / cert / CA paths pin client and server certificates when set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SslMode {
@@ -75,6 +74,75 @@ impl SslMode {
             Self::Disable => "disable",
             Self::Prefer => "prefer",
             Self::Require => "require",
+        }
+    }
+
+    /// TablePlus-style uppercase label for the connection dialog.
+    pub fn dialog_label(self) -> &'static str {
+        match self {
+            Self::Disable => "DISABLE",
+            Self::Prefer => "PREFERRED",
+            Self::Require => "REQUIRE",
+        }
+    }
+}
+
+/// Color swatch next to a saved connection (TablePlus-style status color).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusColor {
+    #[default]
+    Default,
+    Grey,
+    Blue,
+    Gold,
+    Green,
+    Red,
+}
+
+impl StatusColor {
+    pub fn all() -> [Self; 6] {
+        [
+            Self::Default,
+            Self::Grey,
+            Self::Blue,
+            Self::Gold,
+            Self::Green,
+            Self::Red,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Grey => "grey",
+            Self::Blue => "blue",
+            Self::Gold => "gold",
+            Self::Green => "green",
+            Self::Red => "red",
+        }
+    }
+}
+
+/// How the password field is persisted. There is no OS keychain in this build —
+/// "store in config" writes the secret into `connections.json` (mode 0600).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordStorage {
+    #[default]
+    StoreInConfig,
+    AskEveryTime,
+}
+
+impl PasswordStorage {
+    pub fn all() -> [Self; 2] {
+        [Self::StoreInConfig, Self::AskEveryTime]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StoreInConfig => "Store in TableX config",
+            Self::AskEveryTime => "Ask every time",
         }
     }
 }
@@ -127,8 +195,12 @@ pub struct ConnectionConfig {
     /// Connection-manager group, such as "Local" or "Production".
     #[serde(default = "default_group")]
     pub group: String,
+    /// Tag shown in the connection list and toolbar pill (`local`, `production`, …).
     #[serde(default)]
     pub environment: Environment,
+    /// Optional status color swatch for the connection list.
+    #[serde(default)]
+    pub status_color: StatusColor,
     #[serde(default = "localhost")]
     pub host: String,
     #[serde(default)]
@@ -137,10 +209,22 @@ pub struct ConnectionConfig {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// Whether [`Self::password`] is written to the connection file.
+    #[serde(default)]
+    pub password_storage: PasswordStorage,
     #[serde(default)]
     pub database: String,
     #[serde(default)]
     pub ssl_mode: SslMode,
+    #[serde(default)]
+    pub ssl_key: String,
+    #[serde(default)]
+    pub ssl_cert: String,
+    #[serde(default)]
+    pub ssl_ca: String,
+    /// UI preference for tunneling over SSH. The tunnel itself is not wired yet.
+    #[serde(default)]
+    pub over_ssh: bool,
     #[serde(default)]
     pub file_path: String,
     /// When true, a missing SQLite file is created. Server engines ignore this.
@@ -164,15 +248,30 @@ impl ConnectionConfig {
             engine,
             group: default_group(),
             environment: Environment::Local,
+            status_color: StatusColor::Default,
             host: "localhost".to_string(),
             port: engine.default_port(),
             username: String::new(),
             password: String::new(),
+            password_storage: PasswordStorage::StoreInConfig,
             database: String::new(),
             ssl_mode: SslMode::Prefer,
+            ssl_key: String::new(),
+            ssl_cert: String::new(),
+            ssl_ca: String::new(),
+            over_ssh: false,
             file_path: String::new(),
             create_if_missing: false,
         }
+    }
+
+    /// Config written to disk. Clears the password when storage is ask-every-time.
+    pub fn for_persistence(&self) -> Self {
+        let mut config = self.clone();
+        if config.password_storage == PasswordStorage::AskEveryTime {
+            config.password.clear();
+        }
+        config
     }
 
     pub fn sqlite(name: impl Into<String>, path: impl Into<String>) -> Self {
@@ -227,12 +326,18 @@ impl fmt::Debug for ConnectionConfig {
             .field("engine", &self.engine)
             .field("group", &self.group)
             .field("environment", &self.environment)
+            .field("status_color", &self.status_color)
             .field("host", &self.host)
             .field("port", &self.port)
             .field("username", &self.username)
             .field("password", &"<redacted>")
+            .field("password_storage", &self.password_storage)
             .field("database", &self.database)
             .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_key", &self.ssl_key)
+            .field("ssl_cert", &self.ssl_cert)
+            .field("ssl_ca", &self.ssl_ca)
+            .field("over_ssh", &self.over_ssh)
             .field("file_path", &self.file_path)
             .field("create_if_missing", &self.create_if_missing)
             .finish()

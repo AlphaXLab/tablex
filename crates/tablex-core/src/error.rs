@@ -32,6 +32,141 @@ pub fn redact_secret(message: impl Into<String>, secret: &str) -> String {
     }
 }
 
+/// Short title plus one detail line for the connection dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectErrorDisplay {
+    pub title: String,
+    pub detail: String,
+}
+
+/// Turn a raw driver / sqlx error into a readable title and detail.
+///
+/// Strips internal source paths and trailing `at line N` / `of …` locations so
+/// the dialog can show something like "Password authentication failed" instead
+/// of a dump.
+pub fn format_connect_error(message: impl AsRef<str>) -> ConnectErrorDisplay {
+    let raw = message.as_ref().trim();
+    let cleaned = clean_driver_message(raw);
+    let title = connect_error_title(&cleaned);
+    let detail = cleaned;
+    ConnectErrorDisplay { title, detail }
+}
+
+fn clean_driver_message(message: &str) -> String {
+    let mut text = message.trim().to_string();
+
+    // sqlx often wraps: "error returned from database: …"
+    for prefix in [
+        "error returned from database: ",
+        "error returned from database ",
+        "Database error: ",
+        "error communicating with database: ",
+        "pool timed out while waiting for an open connection: ",
+    ] {
+        if let Some(rest) = text
+            .strip_prefix(prefix)
+            .or_else(|| text.strip_prefix(&prefix.to_ascii_lowercase()))
+        {
+            text = rest.trim().to_string();
+            break;
+        }
+        let lower = text.to_ascii_lowercase();
+        let pref = prefix.to_ascii_lowercase();
+        if let Some(idx) = lower.find(&pref) {
+            text = text[idx + prefix.len()..].trim().to_string();
+            break;
+        }
+    }
+
+    // Drop "at line N" / "at /path/…" / "of /path/file.rs:123" style noise.
+    if let Some(idx) = find_location_noise(&text) {
+        text = text[..idx].trim_end().trim_end_matches(':').trim().to_string();
+    }
+
+    // Collapse whitespace.
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        message.trim().to_string()
+    } else {
+        collapsed
+    }
+}
+
+fn find_location_noise(text: &str) -> Option<usize> {
+    let lower = text.to_ascii_lowercase();
+    let mut best: Option<usize> = None;
+    for marker in [" at line ", " at /", " of /", " in /"] {
+        if let Some(idx) = lower.find(marker) {
+            best = Some(best.map_or(idx, |b| b.min(idx)));
+        }
+    }
+    // "…rs:123:" or trailing "(/path/file.rs:45)"
+    if let Some(idx) = lower.rfind(".rs:") {
+        if idx > 0 {
+            // walk back to space or '('
+            let start = text[..idx]
+                .rfind(|c: char| c.is_whitespace() || c == '(')
+                .map(|i| i)
+                .unwrap_or(idx);
+            best = Some(best.map_or(start, |b| b.min(start)));
+        }
+    }
+    best
+}
+
+fn connect_error_title(detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("password authentication failed")
+        || lower.contains("access denied for user")
+        || lower.contains("authentication failed")
+    {
+        return "Password authentication failed".into();
+    }
+    if lower.contains("connection refused") {
+        return "Connection refused".into();
+    }
+    if lower.contains("timeout") || lower.contains("timed out") {
+        return "Connection timed out".into();
+    }
+    if lower.contains("does not exist") && lower.contains("database") {
+        return "Database does not exist".into();
+    }
+    if lower.contains("unknown database") {
+        return "Database does not exist".into();
+    }
+    if lower.contains("role") && lower.contains("does not exist") {
+        return "Role does not exist".into();
+    }
+    if lower.contains("ssl") || lower.contains("tls") {
+        return "TLS / SSL error".into();
+    }
+    if lower.contains("no such file") || lower.contains("unable to open") {
+        return "Database file not found".into();
+    }
+    if lower.contains("host is required") || lower.contains("file path is required") {
+        return "Missing connection details".into();
+    }
+
+    // First sentence, capped.
+    let first = detail
+        .split(['.', '\n'])
+        .next()
+        .unwrap_or(detail)
+        .trim();
+    let mut title = first.chars().take(72).collect::<String>();
+    if title.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+        let mut chars = title.chars();
+        if let Some(c) = chars.next() {
+            title = c.to_ascii_uppercase().to_string() + chars.as_str();
+        }
+    }
+    if title.is_empty() {
+        "Connection failed".into()
+    } else {
+        title
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,5 +176,37 @@ mod tests {
         let message = redact_secret("password hunter2 rejected", "hunter2");
         assert_eq!(message, "password ****** rejected");
         assert_eq!(redact_secret("no secret here", ""), "no secret here");
+    }
+
+    #[test]
+    fn formats_postgres_password_error() {
+        let display = format_connect_error(
+            "error returned from database: password authentication failed for user \"postgres\" at line 331",
+        );
+        assert_eq!(display.title, "Password authentication failed");
+        assert_eq!(
+            display.detail,
+            "password authentication failed for user \"postgres\""
+        );
+        assert!(!display.detail.contains("at line"));
+    }
+
+    #[test]
+    fn formats_mysql_access_denied() {
+        let display = format_connect_error(
+            "error returned from database: Access denied for user 'tablex'@'localhost' (using password: YES)",
+        );
+        assert_eq!(display.title, "Password authentication failed");
+        assert!(display.detail.to_ascii_lowercase().contains("access denied"));
+    }
+
+    #[test]
+    fn strips_source_path_noise() {
+        let display = format_connect_error(
+            "connection refused (os error 111) of /home/runner/work/tablex/crates/drivers/src/postgres.rs:44:",
+        );
+        assert_eq!(display.title, "Connection refused");
+        assert!(!display.detail.contains(".rs:"));
+        assert!(!display.detail.contains("/home/"));
     }
 }

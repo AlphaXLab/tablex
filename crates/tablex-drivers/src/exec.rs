@@ -159,7 +159,10 @@ pub fn fill_columns(outcome: &mut StatementOutcome, columns: Result<Vec<ColumnIn
 }
 
 pub fn sql_err(err: sqlx::Error, secret: &str) -> Error {
-    Error::msg(tablex_core::redact_secret(err.to_string(), secret))
+    let redacted = tablex_core::redact_secret(err.to_string(), secret);
+    let display = tablex_core::format_connect_error(&redacted);
+    // Prefer the cleaned detail for the engine event; the UI may re-split title/detail.
+    Error::msg(display.detail)
 }
 
 fn returns_rows(sql: &str) -> bool {

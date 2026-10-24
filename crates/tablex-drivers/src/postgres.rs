@@ -28,7 +28,7 @@ impl PostgresSession {
         } else {
             config.database.trim()
         };
-        let options = PgConnectOptions::new()
+        let mut options = PgConnectOptions::new()
             .host(config.host.trim())
             .port(config.port)
             .username(config.username.trim())
@@ -36,6 +36,15 @@ impl PostgresSession {
             .database(database)
             .ssl_mode(pg_ssl(config.ssl_mode))
             .application_name("tablex");
+        if !config.ssl_ca.trim().is_empty() {
+            options = options.ssl_root_cert(config.ssl_ca.trim());
+        }
+        if !config.ssl_cert.trim().is_empty() {
+            options = options.ssl_client_cert(config.ssl_cert.trim());
+        }
+        if !config.ssl_key.trim().is_empty() {
+            options = options.ssl_client_key(config.ssl_key.trim());
+        }
         let pool = PgPoolOptions::new()
             .max_connections(5)
             .acquire_timeout(Duration::from_secs(20))

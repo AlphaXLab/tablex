@@ -32,6 +32,15 @@ impl MysqlSession {
         if !config.database.trim().is_empty() {
             options = options.database(config.database.trim());
         }
+        if !config.ssl_ca.trim().is_empty() {
+            options = options.ssl_ca(config.ssl_ca.trim());
+        }
+        if !config.ssl_cert.trim().is_empty() {
+            options = options.ssl_client_cert(config.ssl_cert.trim());
+        }
+        if !config.ssl_key.trim().is_empty() {
+            options = options.ssl_client_key(config.ssl_key.trim());
+        }
         let pool = MySqlPoolOptions::new()
             .max_connections(5)
             .acquire_timeout(Duration::from_secs(20))
