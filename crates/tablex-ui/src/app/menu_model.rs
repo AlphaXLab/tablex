@@ -151,9 +151,13 @@ pub(super) fn workspace_menu(
                     items: vec![
                         item("From CSV…", None, MenuAction::ImportCsv),
                         item("From JSON…", None, MenuAction::ImportJson),
+                        item("From Excel…", None, MenuAction::ImportExcel),
                         item("From SQL Dump…", None, MenuAction::ImportSql),
                     ],
                 },
+                MenuNode::Separator,
+                item("Open Import Job…", None, MenuAction::OpenImportJob),
+                item("Save Import Job…", None, MenuAction::SaveImportJob),
                 MenuNode::Separator,
                 item("Close", None, MenuAction::Close),
             ],

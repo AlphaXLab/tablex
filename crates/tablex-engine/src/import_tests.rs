@@ -1272,3 +1272,248 @@ fn postgres_view_is_listed_and_imports() {
     exec(&live, 8, &format!("DROP VIEW {view_name}"));
     exec(&live, 9, &format!("DROP TABLE {base_name}"));
 }
+
+#[test]
+fn json_excel_xml_import_and_five_csv_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = connect_sqlite(&dir.path().join("dest.db"));
+    let mut req = 10u64;
+
+    let jsonl = dir.path().join("people.jsonl");
+    std::fs::write(
+        &jsonl,
+        "{\"name\":\"Ada\",\"city\":\"London\"}\n{\"name\":\"Grace\",\"note\":{\"role\":\"admiral\"}}\n",
+    )
+    .unwrap();
+    let people = uniq("people");
+    let spec = ImportSourceSpec {
+        label: "people".into(),
+        source: SourceRef::JsonLines {
+            path: jsonl.display().to_string(),
+        },
+        target_table: people.clone(),
+        action: ImportAction::CreateOrAppend,
+        column_map: None,
+        csv: CsvOptions::default(),
+    };
+    let document = tablex_core::ImportJobDocument {
+        version: 1,
+        source_kind: tablex_core::SourceKind::JsonLines,
+        delimiter: None,
+        has_header: true,
+        empty_as_null: false,
+        trim_fields: false,
+        infer_types: true,
+        rollback_on_error: true,
+        json_root: String::new(),
+        excel_skip_rows: 0,
+        xml_item: "row".into(),
+        target: tablex_core::SavedTarget::Database {
+            connection_id: Some(live.id),
+            schema: live.schema.clone(),
+        },
+        sources: vec![tablex_core::SavedImportSource {
+            label: spec.label.clone(),
+            target_table: spec.target_table.clone(),
+            action: spec.action,
+            included: true,
+            origin: spec.source.clone(),
+            columns: vec!["name".into(), "city".into(), "note".into()],
+            column_map: spec.column_map.clone(),
+        }],
+    };
+    let job_path = dir.path().join("people.tablex-import");
+    tablex_core::save_import_job(&job_path, &document).unwrap();
+    let loaded = tablex_core::load_import_job(&job_path).unwrap();
+    assert_eq!(loaded.sources[0].origin, spec.source);
+    assert_eq!(loaded.sources[0].column_map, spec.column_map);
+    let reports = finished_reports(&run_import(&live, req, vec![spec], true));
+    req += 1;
+    assert_eq!(reports[0].rows_written, 2, "{}", reports[0].message);
+    assert_eq!(scalar(&live, req, &count_sql(&live, &people)), "2");
+    req += 1;
+    let note = scalar(
+        &live,
+        req,
+        &format!(
+            "SELECT note FROM {} WHERE name = 'Grace'",
+            quote_table(live.kind, &live.schema, &people)
+        ),
+    );
+    req += 1;
+    assert!(note.contains("admiral"), "{note}");
+
+    let wrapped = dir.path().join("wrapped.json");
+    std::fs::write(
+        &wrapped,
+        "{\"meta\":1,\"items\":[{\"id\":1},{\"id\":2,\"city\":\"Paris\"}]}",
+    )
+    .unwrap();
+    let items = uniq("items");
+    let reports = finished_reports(&run_import(
+        &live,
+        req,
+        vec![ImportSourceSpec {
+            label: "items".into(),
+            source: SourceRef::Json {
+                path: wrapped.display().to_string(),
+                root: "items".into(),
+            },
+            target_table: items.clone(),
+            action: ImportAction::CreateOrAppend,
+            column_map: None,
+            csv: CsvOptions::default(),
+        }],
+        true,
+    ));
+    req += 1;
+    assert_eq!(reports[0].rows_written, 2, "{}", reports[0].message);
+
+    let xml = dir.path().join("rows.xml");
+    std::fs::write(
+        &xml,
+        "<root><row><name>Ada</name></row><row><name>Grace</name><city>NY</city></row></root>",
+    )
+    .unwrap();
+    let xml_table = uniq("xml_people");
+    let reports = finished_reports(&run_import(
+        &live,
+        req,
+        vec![ImportSourceSpec {
+            label: "rows".into(),
+            source: SourceRef::Xml {
+                path: xml.display().to_string(),
+                item: "row".into(),
+            },
+            target_table: xml_table.clone(),
+            action: ImportAction::CreateOrAppend,
+            column_map: None,
+            csv: CsvOptions::default(),
+        }],
+        true,
+    ));
+    req += 1;
+    assert_eq!(reports[0].rows_written, 2, "{}", reports[0].message);
+
+    let book_path = dir.path().join("book.xlsx");
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let counts = [("Jan", 2u32), ("Feb", 3u32), ("Mar", 1u32)];
+    for (name, count) in counts {
+        let sheet = book.add_worksheet().set_name(name).unwrap();
+        sheet.write_string(0, 0, "skip").unwrap();
+        sheet.write_string(1, 0, "name").unwrap();
+        sheet.write_string(1, 1, "qty").unwrap();
+        for row in 0..count {
+            sheet.write_string(2 + row, 0, &format!("n{row}")).unwrap();
+            sheet.write_number(2 + row, 1, f64::from(row + 1)).unwrap();
+        }
+    }
+    book.save(&book_path).unwrap();
+    let mut sources = Vec::new();
+    let mut tables = Vec::new();
+    for (name, count) in counts {
+        let table = uniq(&name.to_ascii_lowercase());
+        tables.push((table.clone(), count));
+        sources.push(ImportSourceSpec {
+            label: name.into(),
+            source: SourceRef::Excel {
+                path: book_path.display().to_string(),
+                sheet: name.into(),
+                skip_rows: 1,
+            },
+            target_table: table,
+            action: ImportAction::CreateOrAppend,
+            column_map: None,
+            csv: CsvOptions::default(),
+        });
+    }
+    let reports = finished_reports(&run_import(&live, req, sources, true));
+    req += 1;
+    assert_eq!(reports.len(), 3);
+    for (report, (_, count)) in reports.iter().zip(tables.iter()) {
+        assert_eq!(report.rows_written, u64::from(*count), "{}", report.message);
+    }
+    for (table, count) in &tables {
+        assert_eq!(
+            scalar(&live, req, &count_sql(&live, table)),
+            count.to_string()
+        );
+        req += 1;
+    }
+
+    let mut export_sources = Vec::new();
+    let mut expected = Vec::new();
+    for index in 1u32..=5 {
+        let table = uniq(&format!("out{index}"));
+        let quoted = quote_table(live.kind, &live.schema, &table);
+        exec(
+            &live,
+            req,
+            &format!("CREATE TABLE {quoted} (id INTEGER, name TEXT)"),
+        );
+        req += 1;
+        for row in 1..=index {
+            exec(
+                &live,
+                req,
+                &format!("INSERT INTO {quoted} (id, name) VALUES ({row}, 'n{row}')"),
+            );
+            req += 1;
+        }
+        expected.push((format!("{table}.csv"), index));
+        export_sources.push(ImportSourceSpec {
+            label: table.clone(),
+            source: SourceRef::Table {
+                connection_id: live.id,
+                schema: live.schema.clone(),
+                name: table.clone(),
+            },
+            target_table: format!("{table}.csv"),
+            action: ImportAction::CreateOrAppend,
+            column_map: None,
+            csv: CsvOptions::default(),
+        });
+    }
+    let folder = dir.path().join("csv-out");
+    live.engine.run_export_files(
+        req,
+        tablex_core::OutputFormat::Csv,
+        folder.display().to_string(),
+        EngineKind::Sqlite,
+        export_sources,
+    );
+    let finished = run_import_wait(&live, req);
+    let reports = finished_reports(&finished);
+    assert_eq!(reports.len(), 5);
+    for (report, (file, count)) in reports.iter().zip(expected.iter()) {
+        assert_eq!(report.status, ImportRunStatus::Done, "{}", report.message);
+        assert_eq!(report.rows_written, u64::from(*count), "{}", report.message);
+        let text = std::fs::read_to_string(folder.join(file)).unwrap();
+        let lines = text.lines().filter(|line| !line.is_empty()).count();
+        assert_eq!(lines, *count as usize + 1, "{file}");
+    }
+}
+
+fn run_import_wait(live: &Live, request_id: u64) -> Finished {
+    let started = Instant::now();
+    let mut events = Vec::new();
+    loop {
+        for event in live.engine.drain() {
+            let done = matches!(
+                &event,
+                EngineEvent::ImportFinished { request_id: id, .. } if *id == request_id
+            ) || matches!(
+                &event,
+                EngineEvent::ImportFailed { request_id: id, .. } if *id == request_id
+            );
+            events.push(event);
+            if done {
+                return Finished { events };
+            }
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            panic!("import timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

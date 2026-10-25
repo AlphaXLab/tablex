@@ -182,6 +182,8 @@ impl TableXApp {
         let mut edit: Option<Uuid> = None;
         let mut disconnect: Option<Uuid> = None;
         let mut delete: Option<Uuid> = None;
+        let mut import_into: Option<Uuid> = None;
+        let mut export_from: Option<Uuid> = None;
         let mut toggle_group: Option<String> = None;
 
         egui::ScrollArea::vertical()
@@ -237,6 +239,16 @@ impl TableXApp {
                                 delete = Some(row.id);
                                 ui.close();
                             }
+                            if !row.engine.is_redis() {
+                                if ui.button("Import…").clicked() {
+                                    import_into = Some(row.id);
+                                    ui.close();
+                                }
+                                if ui.button("Export…").clicked() {
+                                    export_from = Some(row.id);
+                                    ui.close();
+                                }
+                            }
                         });
                     }
                     ui.add_space(8.0);
@@ -253,6 +265,12 @@ impl TableXApp {
             if !self.collapsed_groups.remove(&group) {
                 self.collapsed_groups.insert(group);
             }
+        }
+        if let Some(id) = import_into {
+            self.open_connection_import(id);
+        }
+        if let Some(id) = export_from {
+            self.open_connection_export(id);
         }
         if let Some(id) = edit {
             self.selected = Some(id);

@@ -4,6 +4,7 @@
 //! four actions, the dialect limit clause, and the column intersection stay in
 //! one place. Nothing here opens a database.
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::EngineKind;
@@ -15,7 +16,7 @@ use crate::{Error, Result};
 ///
 /// Empty cells stay empty strings unless `empty_as_null` is set. Trim is off
 /// unless requested. Type inference is on so a created table is not all text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsvOptions {
     pub delimiter: Option<u8>,
     pub has_header: bool,
@@ -40,10 +41,29 @@ impl Default for CsvOptions {
 }
 
 /// Where one import source reads from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceRef {
     Csv {
         path: String,
+    },
+    JsonLines {
+        path: String,
+    },
+    Json {
+        path: String,
+        /// Object key whose value is the array to read. Empty means the file itself is an array.
+        root: String,
+    },
+    Excel {
+        path: String,
+        sheet: String,
+        /// Rows skipped before the header row.
+        skip_rows: u32,
+    },
+    Xml {
+        path: String,
+        /// Element that wraps one record. Child elements are the columns.
+        item: String,
     },
     Table {
         connection_id: Uuid,
@@ -54,6 +74,19 @@ pub enum SourceRef {
         connection_id: Uuid,
         sql: String,
     },
+}
+
+impl SourceRef {
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Csv { path }
+            | Self::JsonLines { path }
+            | Self::Json { path, .. }
+            | Self::Excel { path, .. }
+            | Self::Xml { path, .. } => Some(path),
+            Self::Table { .. } | Self::Query { .. } => None,
+        }
+    }
 }
 
 /// One source in a streaming import job.
@@ -81,7 +114,7 @@ pub const IMPORT_BATCH_ROWS: usize = 500;
 /// What to do with one source when it reaches the target.
 ///
 /// Names follow DbGate: create-or-append, append, truncate-and-import, drop-and-create.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImportAction {
     /// Create the table when it is missing; otherwise append.
     CreateOrAppend,
@@ -119,7 +152,7 @@ impl ImportAction {
 }
 
 /// One explicit source-to-target column pair. `include` false skips the source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnMapEntry {
     pub source: String,
     pub target: String,

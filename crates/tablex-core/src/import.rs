@@ -6,6 +6,8 @@
 
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::EngineKind;
 use crate::import_csv::{parse_csv_text, CsvReader};
 use crate::import_plan::CsvOptions;
@@ -19,10 +21,9 @@ pub use crate::import_plan::ImportAction;
 
 /// Sources shown in the import wizard.
 ///
-/// CSV files and another database are implemented. The other kinds stay in the
-/// menu so the wizard matches the full flow, and the UI says they are not in
-/// this version yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// CSV, JSON, Excel, XML, and another database can run. Query and Archive stay
+/// in the menu so the wizard matches the full flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceKind {
     Database,
     JsonLines,
@@ -63,7 +64,27 @@ impl SourceKind {
 
     /// Kinds that can preview and run in this version.
     pub fn enabled(self) -> bool {
-        matches!(self, Self::Database | Self::Csv)
+        matches!(
+            self,
+            Self::Database
+                | Self::Csv
+                | Self::JsonLines
+                | Self::Json
+                | Self::Excel
+                | Self::Xml
+        )
+    }
+
+    /// Extensions the file picker offers for this kind.
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Csv => &["csv", "tsv", "txt"],
+            Self::JsonLines => &["jsonl", "ndjson"],
+            Self::Json => &["json"],
+            Self::Excel => &["xlsx", "xlsm"],
+            Self::Xml => &["xml"],
+            Self::Database | Self::Query | Self::Archive => &[],
+        }
     }
 }
 
@@ -257,6 +278,8 @@ pub struct TableMapping {
     pub rows: Vec<Vec<Option<String>>>,
     /// When false, generated CREATE uses the dialect text type for every column.
     pub infer_types: bool,
+    /// True when `rows` stopped at the preview cap and the source has more.
+    pub truncated: bool,
 }
 
 /// CREATE TABLE / INSERT statements, plus the script text shown in the wizard.
@@ -285,6 +308,12 @@ pub fn script_for(
                 "{} has no columns",
                 mapping.source_label
             )));
+        }
+        if mapping.truncated {
+            statements.push(format!(
+                "-- {} preview is truncated to the first {IMPORT_PREVIEW_ROWS} rows",
+                mapping.source_label
+            ));
         }
         // Created tables are sanitized. Append and truncate keep the typed name
         // so a mixed-case table such as "Users" is not rewritten to "users".
@@ -677,6 +706,7 @@ mod tests {
             columns: sheet.columns,
             rows: sheet.rows,
             infer_types: true,
+            truncated: false,
         };
         let script = script_for(EngineKind::Sqlite, "main", &[mapping]).unwrap();
         assert!(script.text.contains("CREATE TABLE IF NOT EXISTS \"people\""));
@@ -694,6 +724,7 @@ mod tests {
                 columns: vec!["name".into()],
                 rows: vec![vec![Some("Ada".into())]],
                 infer_types: true,
+                truncated: false,
             }],
         )
         .unwrap();
@@ -717,6 +748,7 @@ mod tests {
             columns: sheet.columns,
             rows: sheet.rows,
             infer_types: true,
+            truncated: false,
         };
         let script = script_for(EngineKind::Postgres, "public", &[mapping]).unwrap();
         assert!(script.text.contains("\"count\" BIGINT"));
