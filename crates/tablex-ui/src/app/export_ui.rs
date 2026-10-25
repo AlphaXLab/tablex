@@ -286,7 +286,9 @@ impl TableXApp {
                             egui::TextEdit::singleline(&mut dialog.delimiter).desired_width(48.0),
                         );
                         ui.label("NULL as");
-                        ui.add(egui::TextEdit::singleline(&mut dialog.null_as).desired_width(80.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.null_as).desired_width(80.0),
+                        );
                     });
                     ui.checkbox(&mut dialog.include_structure, "Include structure");
                     ui.checkbox(&mut dialog.include_data, "Include data");
@@ -517,10 +519,7 @@ impl TableXApp {
             .as_ref()
             .map(scripts::parse_columns)
             .unwrap_or_default();
-        dialog.columns = columns
-            .into_iter()
-            .map(|column| (column.name, true))
-            .collect();
+        dialog.columns = columns.into_iter().map(|column| (column.name, true)).collect();
         dialog.columns_ready = true;
         if dialog.status == "Reading columns…" {
             dialog.status.clear();
@@ -574,7 +573,10 @@ impl TableXApp {
     }
 
     fn finish_export_if_ready(&mut self) {
-        let ready = self.export_run.as_ref().is_some_and(|run| run.pending == 0);
+        let ready = self
+            .export_run
+            .as_ref()
+            .is_some_and(|run| run.pending == 0);
         if !ready {
             return;
         }
@@ -756,10 +758,9 @@ impl TableXApp {
             }
         }
         if !open
-            && self
-                .dump_import
-                .as_ref()
-                .is_some_and(|dump| dump.phase == DumpPhase::Failed || dump.error.is_some())
+            && self.dump_import.as_ref().is_some_and(|dump| {
+                dump.phase == DumpPhase::Failed || dump.error.is_some()
+            })
         {
             self.dump_import = None;
         }
@@ -787,13 +788,7 @@ impl TableXApp {
                 .as_ref()
                 .filter(|_| phase == DumpPhase::Body)
                 .and_then(|dump| dump.pieces.get(dump.index))
-                .map(|piece| {
-                    format!(
-                        "Stopped at line {}:\n{}\n\n{err}",
-                        piece.line,
-                        clip(&piece.sql)
-                    )
-                })
+                .map(|piece| format!("Stopped at line {}:\n{}\n\n{err}", piece.line, clip(&piece.sql)))
                 .unwrap_or(fallback);
             self.log_on_connection(connection_id, &format!("-- {detail}"));
             if phase == DumpPhase::Rollback {
@@ -861,8 +856,8 @@ impl TableXApp {
                     let cancel = dump.cancel;
                     let done = dump.index >= dump.pieces.len();
                     let next = dump.pieces.get(dump.index).map(|piece| piece.sql.clone());
-                    let progress =
-                        (!done && dump.index % 50 == 0).then_some((dump.index, dump.pieces.len()));
+                    let progress = (!done && dump.index % 50 == 0)
+                        .then_some((dump.index, dump.pieces.len()));
                     (cancel, done, next, dump.wrapped, progress)
                 };
                 if let Some((done_count, total)) = progress {
@@ -938,8 +933,7 @@ impl TableXApp {
         if let Some(dump) = &mut self.dump_import {
             dump.in_flight = request;
         }
-        self.engine
-            .execute(request, connection_id, sql.to_string(), 1);
+        self.engine.execute(request, connection_id, sql.to_string(), 1);
         self.request_tick();
     }
 
@@ -1002,10 +996,7 @@ impl Clone for ExportPick {
 
 fn render_export(run: &ExportRun, target: &ExportTarget) -> Result<String, String> {
     let columns: Vec<String> = if let Some(set) = &target.data {
-        set.columns
-            .iter()
-            .map(|column| column.name.clone())
-            .collect()
+        set.columns.iter().map(|column| column.name.clone()).collect()
     } else if let Some(columns) = &target.columns {
         columns.clone()
     } else if let Some(defs) = &target.defs {

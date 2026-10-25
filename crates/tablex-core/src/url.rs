@@ -92,8 +92,10 @@ fn apply_mssql_ssl_flags(config: &mut ConnectionConfig, parsed: &Url) {
         if key.eq_ignore_ascii_case("trustservercertificate")
             || key.eq_ignore_ascii_case("trust_server_certificate")
         {
-            config.trust_server_certificate =
-                matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+            config.trust_server_certificate = matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes"
+            );
         }
     }
     match config.ssl_mode {

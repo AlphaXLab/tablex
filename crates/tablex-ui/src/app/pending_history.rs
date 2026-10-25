@@ -56,7 +56,10 @@ impl PendingHistory {
         self.redo.clear();
     }
 
-    pub fn undo(&mut self, pending: &mut HashMap<usize, HashMap<String, PendingValue>>) -> bool {
+    pub fn undo(
+        &mut self,
+        pending: &mut HashMap<usize, HashMap<String, PendingValue>>,
+    ) -> bool {
         let Some(edit) = self.undo.pop() else {
             return false;
         };
@@ -65,7 +68,10 @@ impl PendingHistory {
         true
     }
 
-    pub fn redo(&mut self, pending: &mut HashMap<usize, HashMap<String, PendingValue>>) -> bool {
+    pub fn redo(
+        &mut self,
+        pending: &mut HashMap<usize, HashMap<String, PendingValue>>,
+    ) -> bool {
         let Some(edit) = self.redo.pop() else {
             return false;
         };
@@ -138,7 +144,10 @@ mod tests {
             after: vec![(0, "title".into(), Some(text("beta")))],
         });
 
-        apply_snapshot(&mut pending, &[(0, "title".into(), Some(text("beta")))]);
+        apply_snapshot(
+            &mut pending,
+            &[(0, "title".into(), Some(text("beta")))],
+        );
         assert_eq!(
             pending.get(&0).and_then(|m| m.get("title")),
             Some(&text("beta"))
@@ -168,7 +177,10 @@ mod tests {
             before: vec![(1, "notes".into(), None)],
             after: vec![(1, "notes".into(), Some(text("hello")))],
         });
-        apply_snapshot(&mut pending, &[(1, "notes".into(), Some(text("hello")))]);
+        apply_snapshot(
+            &mut pending,
+            &[(1, "notes".into(), Some(text("hello")))],
+        );
         assert!(history.undo(&mut pending));
         assert!(pending.is_empty());
     }
@@ -181,7 +193,10 @@ mod tests {
             after: vec![(0, "a".into(), Some(text("1")))],
         });
         let mut pending = HashMap::new();
-        apply_snapshot(&mut pending, &[(0, "a".into(), Some(text("1")))]);
+        apply_snapshot(
+            &mut pending,
+            &[(0, "a".into(), Some(text("1")))],
+        );
         assert!(history.undo(&mut pending));
         assert!(history.can_redo());
         history.push(PendingEdit {
@@ -217,7 +232,8 @@ mod tests {
         cfg.host = "127.0.0.1".into();
         cfg.port = 5432;
         cfg.username = "postgres".into();
-        cfg.password = std::env::var("TABLEX_PG_PASSWORD").unwrap_or_else(|_| "postgres".into());
+        cfg.password =
+            std::env::var("TABLEX_PG_PASSWORD").unwrap_or_else(|_| "postgres".into());
         cfg.database = "tablex_test".into();
         cfg.ssl_mode = SslMode::Disable;
 

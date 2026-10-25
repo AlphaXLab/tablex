@@ -36,9 +36,7 @@ pub(super) fn file_stem_label(path: &Path) -> String {
 }
 
 /// Split a drop or a multi-select into files to add and files to reject.
-pub(super) fn partition_dropped(
-    paths: &[std::path::PathBuf],
-) -> (Vec<std::path::PathBuf>, Vec<String>) {
+pub(super) fn partition_dropped(paths: &[std::path::PathBuf]) -> (Vec<std::path::PathBuf>, Vec<String>) {
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     for path in paths {
@@ -114,14 +112,10 @@ pub(super) fn validate_column_map(rows: &[ColumnMapRow]) -> Result<(), String> {
     }
     for (index, row) in included.iter().enumerate() {
         let target = row.target.trim();
-        if included
-            .iter()
-            .skip(index + 1)
-            .any(|other| other.target.trim().eq_ignore_ascii_case(target))
-        {
-            return Err(format!(
-                "Target column \"{target}\" is used more than once."
-            ));
+        if included.iter().skip(index + 1).any(|other| {
+            other.target.trim().eq_ignore_ascii_case(target)
+        }) {
+            return Err(format!("Target column \"{target}\" is used more than once."));
         }
     }
     Ok(())
@@ -278,24 +272,16 @@ mod tests {
 
     #[test]
     fn column_map_blocks_duplicates_and_empty_cells() {
-        let mut rows = default_column_map(
-            &["id".into(), "name".into()],
-            &["BIGINT".into(), "TEXT".into()],
-            None,
-        );
+        let mut rows = default_column_map(&["id".into(), "name".into()], &["BIGINT".into(), "TEXT".into()], None);
         rows[1].target = "id".into();
         assert!(validate_column_map(&rows)
             .unwrap_err()
             .contains("more than once"));
         rows[1].target.clear();
-        assert!(validate_column_map(&rows)
-            .unwrap_err()
-            .contains("source and a target"));
+        assert!(validate_column_map(&rows).unwrap_err().contains("source and a target"));
         rows[0].include = false;
         rows[1].include = false;
-        assert!(validate_column_map(&rows)
-            .unwrap_err()
-            .contains("at least one"));
+        assert!(validate_column_map(&rows).unwrap_err().contains("at least one"));
         rows[1].include = true;
         rows[1].target = "name".into();
         assert!(validate_column_map(&rows).is_ok());

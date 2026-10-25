@@ -66,7 +66,12 @@ impl SourceKind {
     pub fn enabled(self) -> bool {
         matches!(
             self,
-            Self::Database | Self::Csv | Self::JsonLines | Self::Json | Self::Excel | Self::Xml
+            Self::Database
+                | Self::Csv
+                | Self::JsonLines
+                | Self::Json
+                | Self::Excel
+                | Self::Xml
         )
     }
 
@@ -662,6 +667,7 @@ pub fn split_statements(script: &str) -> Vec<String> {
     statements
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,9 +709,7 @@ mod tests {
             truncated: false,
         };
         let script = script_for(EngineKind::Sqlite, "main", &[mapping]).unwrap();
-        assert!(script
-            .text
-            .contains("CREATE TABLE IF NOT EXISTS \"people\""));
+        assert!(script.text.contains("CREATE TABLE IF NOT EXISTS \"people\""));
         assert!(script.text.contains("\"name\" TEXT"));
         assert!(script.text.contains("INSERT INTO \"people\""));
         assert!(script.text.contains("'New York'"));
@@ -784,18 +788,10 @@ SELECT 3;
         assert_eq!(parts[0].line, 2);
         assert!(parts[1].sql.contains("SELECT 1"), "{}", parts[1].sql);
         assert!(parts[2].sql.contains("SELECT 2"), "{}", parts[2].sql);
-        assert!(
-            parts[3].sql.contains("$$ body; still $$"),
-            "{}",
-            parts[3].sql
-        );
+        assert!(parts[3].sql.contains("$$ body; still $$"), "{}", parts[3].sql);
         assert!(parts[4].sql.contains("RETURN 'x;y'"), "{}", parts[4].sql);
         assert!(parts[4].sql.contains("END;"), "{}", parts[4].sql);
-        assert!(
-            parts[5].sql.contains("it\\'s; fine") || parts[5].sql.contains("it's; fine"),
-            "{}",
-            parts[5].sql
-        );
+        assert!(parts[5].sql.contains("it\\'s; fine") || parts[5].sql.contains("it's; fine"), "{}", parts[5].sql);
         assert!(parts[6].sql.contains("SELECT 3"), "{}", parts[6].sql);
         assert!(parts[6].line > parts[4].line);
     }

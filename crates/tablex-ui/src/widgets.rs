@@ -46,7 +46,12 @@ pub fn icon_button(
 }
 
 /// TablePlus-style toolbar glyph: ~17 pt Lucide in a ~28 pt hit target, muted, no chip.
-pub fn toolbar_icon(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> egui::Response {
+pub fn toolbar_icon(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tip: &str,
+    active: bool,
+) -> egui::Response {
     let size = theme::TOOLBAR_ICON;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     let pal = colors(ui);
@@ -190,7 +195,11 @@ fn brand_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
         Ok(icon) => egui::ColorImage::from(&icon),
         Err(_) => egui::ColorImage::new([1, 1], vec![theme::hex(0x2dd4bf)]),
     };
-    let tex = ctx.load_texture("tablex-brand-logo", image, egui::TextureOptions::LINEAR);
+    let tex = ctx.load_texture(
+        "tablex-brand-logo",
+        image,
+        egui::TextureOptions::LINEAR,
+    );
     ctx.data_mut(|data| data.insert_temp(key, tex.clone()));
     tex
 }
@@ -262,8 +271,13 @@ pub fn success_banner(ui: &mut egui::Ui, title: &str, detail: &str) {
         .show(ui, |ui| {
             ui.set_max_width(max_w);
             ui.add(
-                egui::Label::new(egui::RichText::new(title).color(pal.ok).strong().size(13.0))
-                    .wrap(),
+                egui::Label::new(
+                    egui::RichText::new(title)
+                        .color(pal.ok)
+                        .strong()
+                        .size(13.0),
+                )
+                .wrap(),
             );
             if !detail.is_empty() {
                 ui.add_space(2.0);

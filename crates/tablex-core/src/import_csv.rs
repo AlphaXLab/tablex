@@ -139,8 +139,7 @@ impl CsvReader {
         for index in 0..width {
             let field = record.get(index).unwrap_or("");
             let cell = normalize_cell(field, &self.options);
-            if cell.as_ref().is_some_and(|text| !text.is_empty())
-                || cell.is_none() && !field.is_empty()
+            if cell.as_ref().is_some_and(|text| !text.is_empty()) || cell.is_none() && !field.is_empty()
             {
                 any = true;
             }
@@ -394,9 +393,7 @@ pub fn parse_csv_text(
             }
             if !any && !options.empty_as_null {
                 None
-            } else if !any
-                && record.len() <= 1
-                && record.iter().all(|field| field.trim().is_empty())
+            } else if !any && record.len() <= 1 && record.iter().all(|field| field.trim().is_empty())
             {
                 None
             } else {
@@ -451,7 +448,11 @@ mod tests {
     #[test]
     fn auto_detects_semicolon_and_trims_when_asked() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write_file(dir.path(), "semi.csv", b"name;city\n Ada ; London \n");
+        let path = write_file(
+            dir.path(),
+            "semi.csv",
+            b"name;city\n Ada ; London \n",
+        );
         let mut options = CsvOptions::default();
         options.trim = true;
         let mut reader = CsvReader::open(&path, &options).unwrap();

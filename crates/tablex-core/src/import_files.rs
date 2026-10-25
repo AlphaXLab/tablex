@@ -13,9 +13,7 @@ use calamine::Reader;
 use serde_json::Value;
 
 use crate::import_csv::CsvReader;
-use crate::import_plan::{
-    sanitize_ident, CsvOptions, SourceRef, IMPORT_INFER_ROWS, IMPORT_PREVIEW_ROWS,
-};
+use crate::import_plan::{sanitize_ident, CsvOptions, SourceRef, IMPORT_INFER_ROWS, IMPORT_PREVIEW_ROWS};
 use crate::{Error, ParsedSheet, Result};
 
 /// A file source opened for batched reads.
@@ -45,10 +43,9 @@ impl FileCursor {
                 sheet,
                 *skip_rows,
             )?)),
-            SourceRef::Xml { path, item } => Ok(Self::Records(RecordCursor::xml_items(
-                Path::new(path),
-                item,
-            )?)),
+            SourceRef::Xml { path, item } => {
+                Ok(Self::Records(RecordCursor::xml_items(Path::new(path), item)?))
+            }
             SourceRef::Table { .. } | SourceRef::Query { .. } => {
                 Err(Error::msg("That source is not a file"))
             }
@@ -85,7 +82,10 @@ pub fn excel_sheet_names(path: &Path) -> Result<Vec<String>> {
         .map_err(|err| Error::msg(format!("Could not open the workbook: {err}")))?;
     let names = workbook.sheet_names();
     if names.is_empty() {
-        return Err(Error::msg(format!("{} has no sheets", path.display())));
+        return Err(Error::msg(format!(
+            "{} has no sheets",
+            path.display()
+        )));
     }
     Ok(names)
 }
@@ -155,10 +155,7 @@ enum RecordIncoming {
 impl RecordCursor {
     pub fn json_lines(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
-        let mut cursor = Self::new(
-            RecordIncoming::Lines(BufReader::new(file)),
-            IMPORT_INFER_ROWS,
-        );
+        let mut cursor = Self::new(RecordIncoming::Lines(BufReader::new(file)), IMPORT_INFER_ROWS);
         cursor.preload()?;
         Ok(cursor)
     }
@@ -298,7 +295,9 @@ fn next_jsonl(
 
 fn object_fields(value: Value, row_number: u64) -> Result<Vec<(String, Option<String>)>> {
     let Value::Object(map) = value else {
-        return Err(Error::msg(format!("Row {row_number} is not a JSON object")));
+        return Err(Error::msg(format!(
+            "Row {row_number} is not a JSON object"
+        )));
     };
     Ok(map
         .into_iter()
@@ -731,9 +730,9 @@ impl ExcelCursor {
     pub fn open(path: &Path, sheet: &str, skip_rows: u32) -> Result<Self> {
         let mut workbook = calamine::open_workbook_auto(path)
             .map_err(|err| Error::msg(format!("Could not open the workbook: {err}")))?;
-        let range = workbook
-            .worksheet_range(sheet)
-            .map_err(|err| Error::msg(format!("Sheet \"{sheet}\" could not be read: {err}")))?;
+        let range = workbook.worksheet_range(sheet).map_err(|err| {
+            Error::msg(format!("Sheet \"{sheet}\" could not be read: {err}"))
+        })?;
         let mut raw = range.rows();
         for _ in 0..skip_rows {
             if raw.next().is_none() {
@@ -758,7 +757,10 @@ impl ExcelCursor {
             columns.push(name);
         }
         while columns.last().is_some_and(|name| name.starts_with("col_"))
-            && header.get(columns.len() - 1).and_then(excel_cell).is_none()
+            && header
+                .get(columns.len() - 1)
+                .and_then(excel_cell)
+                .is_none()
         {
             columns.pop();
         }
@@ -818,7 +820,9 @@ fn excel_cell(cell: &calamine::Data) -> Option<String> {
         calamine::Data::Int(value) => Some(value.to_string()),
         calamine::Data::Bool(value) => Some(value.to_string()),
         calamine::Data::DateTime(value) => Some(format_excel_date(value)),
-        calamine::Data::DateTimeIso(text) | calamine::Data::DurationIso(text) => Some(text.clone()),
+        calamine::Data::DateTimeIso(text) | calamine::Data::DurationIso(text) => {
+            Some(text.clone())
+        }
         calamine::Data::Error(err) => Some(format!("{err:?}")),
     }
 }
@@ -953,7 +957,9 @@ mod tests {
             sheet.write_string(1, 0, "name").unwrap();
             sheet.write_string(1, 1, "qty").unwrap();
             for row in 0..count {
-                sheet.write_string(2 + row, 0, &format!("n{row}")).unwrap();
+                sheet
+                    .write_string(2 + row, 0, &format!("n{row}"))
+                    .unwrap();
                 sheet.write_number(2 + row, 1, f64::from(row + 1)).unwrap();
             }
         }

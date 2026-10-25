@@ -1,5 +1,7 @@
 use eframe::egui::{self, Align, Layout, RichText};
-use tablex_core::{EngineKind, Environment, PasswordStorage, SshAuthMethod, SslMode, StatusColor};
+use tablex_core::{
+    EngineKind, Environment, PasswordStorage, SshAuthMethod, SslMode, StatusColor,
+};
 
 use crate::theme;
 use crate::widgets;
@@ -133,8 +135,7 @@ impl TableXApp {
                     let swatch = theme::status_swatch(color);
                     let (rect, response) =
                         ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                    ui.painter()
-                        .rect_filled(rect, egui::CornerRadius::same(4), swatch);
+                    ui.painter().rect_filled(rect, egui::CornerRadius::same(4), swatch);
                     if selected {
                         ui.painter().rect_stroke(
                             rect,
@@ -224,11 +225,9 @@ impl TableXApp {
                                 .desired_width((field_w - 72.0).max(160.0)),
                         );
                         if ui.button("Browse…").clicked() {
-                            if let Some(path) = files::pick_path(
-                                PickKind::OpenAny,
-                                "SQLite database",
-                                &self.form.file_path,
-                            ) {
+                            if let Some(path) =
+                                files::pick_path(PickKind::OpenAny, "SQLite database", &self.form.file_path)
+                            {
                                 self.form.file_path = path.display().to_string();
                             }
                         }
@@ -595,10 +594,7 @@ fn form_row(ui: &mut egui::Ui, label_w: f32, label: &str, add: impl FnOnce(&mut 
 pub(super) fn layout_trace(name: &str, width: f32, height: f32) {
     use std::sync::OnceLock;
     static PATH: OnceLock<Option<String>> = OnceLock::new();
-    let Some(path) = PATH
-        .get_or_init(|| std::env::var("TABLEX_LAYOUT_LOG").ok())
-        .as_ref()
-    else {
+    let Some(path) = PATH.get_or_init(|| std::env::var("TABLEX_LAYOUT_LOG").ok()).as_ref() else {
         return;
     };
     use std::io::Write;
@@ -628,11 +624,13 @@ fn ssl_pick_button(ui: &mut egui::Ui, label: &str, path: &mut String) {
             .unwrap_or(label)
             .to_string()
     };
-    let response = ui.button(text).on_hover_text(if path.is_empty() {
-        label.to_string()
-    } else {
-        path.clone()
-    });
+    let response = ui
+        .button(text)
+        .on_hover_text(if path.is_empty() {
+            label.to_string()
+        } else {
+            path.clone()
+        });
     if response.clicked() {
         if let Some(picked) = files::pick_path(PickKind::OpenAny, label, path) {
             *path = picked.display().to_string();
