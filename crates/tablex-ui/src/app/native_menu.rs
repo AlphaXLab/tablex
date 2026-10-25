@@ -65,7 +65,15 @@ mod macos {
     fn build(model: &[MenuBar]) -> Menu {
         let menu = Menu::new();
         for bar in model {
-            let submenu = Submenu::new(&bar.title, true);
+            // App menu title must be "TableX" (not the binary name "tablex").
+            // AppKit may still rewrite the visible label from NSProcessInfo /
+            // CFBundleName — main.rs sets the process name for `cargo run`.
+            let title = if bar.system && bar.title == "TableX" {
+                "TableX"
+            } else {
+                bar.title.as_str()
+            };
+            let submenu = Submenu::new(title, true);
             append_nodes(&submenu, &bar.items);
             if bar.title == "Window" {
                 submenu.set_as_windows_menu_for_nsapp();

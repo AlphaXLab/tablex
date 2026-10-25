@@ -24,17 +24,44 @@ pub const RADIUS_PILL: u8 = 12;
 pub const ROW_H: f32 = 28.0;
 pub const HEADER_H: f32 = 28.0;
 
-/// Compact TablePlus-like toolbar chrome (~37 pt tall with margins).
-/// Hit target ~24×24; glyphs stay small/muted inside.
-pub const TOOLBAR_ICON: f32 = 24.0;
-pub const TOOLBAR_GLYPH: f32 = 14.0;
-/// Item spacing so center-to-center pitch is ~26–28 pt (TablePlus ~24–28).
-pub const TOOLBAR_ICON_GAP: f32 = 4.0;
-/// Clear air between the SQL label / right cluster and the connection pill.
-pub const TOOLBAR_PILL_GAP: f32 = 12.0;
-pub const TOOLBAR_PILL_H: f32 = 28.0;
+/// TablePlus-matched toolbar chrome: ~40 pt tall, pill ~26 pt, icons ~17 pt.
+pub const TOOLBAR_H: f32 = 40.0;
+/// Hit target for toolbar glyphs (~28×28).
+pub const TOOLBAR_ICON: f32 = 28.0;
+/// Lucide optical size inside the hit target (16–18 pt).
+pub const TOOLBAR_GLYPH: f32 = 17.0;
+/// Item spacing so center-to-center pitch is ~24 pt (TablePlus).
+pub const TOOLBAR_ICON_GAP: f32 = -4.0;
+/// Clear air between the icon clusters and the connection pill.
+pub const TOOLBAR_PILL_GAP: f32 = 20.0;
+pub const TOOLBAR_PILL_H: f32 = 26.0;
+/// Horizontal padding inside the toolbar frame (window edges / after lights).
+pub const TOOLBAR_EDGE_PAD: f32 = 14.0;
+/// Vertical padding so the pill is centered in [`TOOLBAR_H`].
+pub const TOOLBAR_VERT_PAD: f32 = (TOOLBAR_H - TOOLBAR_PILL_H) / 2.0;
 /// macOS traffic-light cluster width when lights sit in the toolbar row.
-pub const TOOLBAR_TRAFFIC_LIGHTS: f32 = 68.0;
+pub const TOOLBAR_TRAFFIC_LIGHTS: f32 = 78.0;
+/// Left margin for centering traffic lights (close button from window edge).
+pub const TOOLBAR_TRAFFIC_LEFT: f32 = 14.0;
+
+#[cfg(test)]
+mod toolbar_layout_tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_matches_tableplus_chrome() {
+        assert!((38.0..41.0).contains(&TOOLBAR_H));
+        assert!((24.0..27.0).contains(&TOOLBAR_PILL_H));
+        assert!((16.0..18.5).contains(&TOOLBAR_GLYPH));
+        assert!((27.0..29.0).contains(&TOOLBAR_ICON));
+        assert!((12.0..16.5).contains(&TOOLBAR_EDGE_PAD));
+        assert!((16.0..24.5).contains(&TOOLBAR_PILL_GAP));
+        // Pitch ≈ 24 pt with 28 pt hit targets → slightly negative item spacing.
+        assert!((TOOLBAR_ICON + TOOLBAR_ICON_GAP - 24.0).abs() < 0.5);
+        assert!((TOOLBAR_VERT_PAD * 2.0 + TOOLBAR_PILL_H - TOOLBAR_H).abs() < 0.5);
+        assert!((70.0..80.0).contains(&TOOLBAR_TRAFFIC_LIGHTS));
+    }
+}
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();

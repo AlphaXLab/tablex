@@ -2631,7 +2631,7 @@ impl TableXApp {
 }
 
 impl eframe::App for TableXApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.ctx = ui.ctx().clone();
         self.sample_frame_time();
         self.poll();
@@ -2652,7 +2652,33 @@ impl eframe::App for TableXApp {
         self.overlays();
         self.paint_toast();
         self.paint_frame_time(ui);
+        self.position_macos_traffic_lights(frame);
     }
+}
+
+impl TableXApp {
+    /// Keep traffic lights vertically centered in the unified toolbar row.
+    /// AppKit resets their position on layout passes, so this runs every frame.
+    #[cfg(target_os = "macos")]
+    fn position_macos_traffic_lights(&self, frame: &mut eframe::Frame) {
+        if self.screen != Screen::Workspace && self.screen != Screen::Welcome {
+            return;
+        }
+        let fullscreen = self
+            .ctx
+            .input(|input| input.viewport().fullscreen.unwrap_or(false));
+        if fullscreen {
+            return;
+        }
+        frame.set_traffic_lights_position(
+            &self.ctx,
+            egui::Rangef::new(0.0, crate::theme::TOOLBAR_H),
+            crate::theme::TOOLBAR_TRAFFIC_LEFT,
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn position_macos_traffic_lights(&self, _frame: &mut eframe::Frame) {}
 }
 
 /// Statement that contains the caret, or the nearest one when the caret sits in a gap.
