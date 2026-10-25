@@ -1394,11 +1394,11 @@ impl TableXApp {
 
     fn history_tab(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
-        let entries: Vec<(String, String)> = self
+        let entries: Vec<(String, String, bool)> = self
             .console
             .iter()
             .rev()
-            .map(|entry| (entry.at.clone(), entry.sql.clone()))
+            .map(|entry| (entry.at.clone(), entry.sql.clone(), entry.failed))
             .collect();
         let mut open_sql = None;
         egui::ScrollArea::vertical()
@@ -1408,7 +1408,7 @@ impl TableXApp {
                 if entries.is_empty() {
                     ui.label(widgets::faint("Statements you run are listed here.", pal));
                 }
-                for (at, sql) in &entries {
+                for (at, sql, failed) in &entries {
                     let first = sql.lines().next().unwrap_or(sql);
                     let label = format!("{at}  {first}");
                     let width = ui.available_width();
@@ -1418,6 +1418,7 @@ impl TableXApp {
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(4), pal.hover);
                     }
+                    let color = if *failed { pal.danger } else { pal.text };
                     let mut painter = ui.painter().clone();
                     painter.shrink_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0)));
                     painter.text(
@@ -1425,7 +1426,7 @@ impl TableXApp {
                         Align2::LEFT_CENTER,
                         label,
                         theme::ui(12.0),
-                        pal.text,
+                        color,
                     );
                     if response.clicked() {
                         open_sql = Some(sql.clone());
@@ -1459,20 +1460,20 @@ impl TableXApp {
         );
 
         let connection_id = self.tabs.get(index).and_then(|tab| tab.connection_id);
-        let mut blocks = Vec::new();
+        // (text, failed) — failed blocks render in the error color.
+        let mut blocks: Vec<(String, bool)> = Vec::new();
         if let Some(id) = connection_id {
             if let Some(live) = self.live.get(&id) {
                 for entry in &live.startup {
-                    blocks.push(format_log_block(&entry.at, &entry.sql));
+                    blocks.push((format_log_block(&entry.at, &entry.sql), entry.failed));
                 }
             }
         }
         if let Some(tab) = self.tabs.get(index) {
             for entry in &tab.log {
-                blocks.push(format_log_block(&entry.at, &entry.sql));
+                blocks.push((format_log_block(&entry.at, &entry.sql), entry.failed));
             }
         }
-        let text = blocks.join("\n\n");
         let highlight = self.highlight_sql;
         let dark = ui.visuals().dark_mode;
         let tab_id = self.tabs.get(index).map(|tab| tab.id).unwrap_or(0);
@@ -1486,27 +1487,44 @@ impl TableXApp {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(&mut body_ui, |ui| {
-                if text.is_empty() {
+                if blocks.is_empty() {
                     let hint = match self.tabs.get(index).map(|tab| tab.kind) {
                         Some(TabKind::Table) => "SQL that loaded this table shows up here.",
                         _ => "Statements from this query show up here.",
                     };
                     ui.label(widgets::faint(hint, pal));
-                } else if highlight {
-                    let mut job = highlight::job(&text, dark);
-                    job.wrap.max_width = ui.available_width();
-                    ui.add(egui::Label::new(job).wrap().selectable(true));
                 } else {
                     ui.set_max_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(text)
-                                .font(theme::mono(13.0))
-                                .color(pal.text),
-                        )
-                        .wrap()
-                        .selectable(true),
-                    );
+                    for (i, (text, failed)) in blocks.iter().enumerate() {
+                        if i > 0 {
+                            ui.add_space(10.0);
+                        }
+                        if *failed {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(text)
+                                        .font(theme::mono(13.0))
+                                        .color(pal.danger),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        } else if highlight {
+                            let mut job = highlight::job(text, dark);
+                            job.wrap.max_width = ui.available_width();
+                            ui.add(egui::Label::new(job).wrap().selectable(true));
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(text)
+                                        .font(theme::mono(13.0))
+                                        .color(pal.text),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
+                    }
                 }
             });
 
@@ -4331,7 +4349,9 @@ fn paint_status_pill(
     let (fill, fg) = theme::tag_pill_colors(environment, dark);
     let mut painter = painter.clone();
     painter.shrink_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), fill);
+    // Fully-rounded ends for the ~26 pt toolbar status chip.
+    let radius = CornerRadius::same((rect.height() * 0.5).round() as u8);
+    painter.rect_filled(rect, radius, fill);
     painter.shrink_clip_rect(rect.shrink2(egui::vec2(10.0, 2.0)));
     painter.text(
         rect.center(),

@@ -32,7 +32,6 @@ pub enum Icon {
     Moon,
     Close,
     Home,
-    History,
     Query,
     Import,
     Sliders,

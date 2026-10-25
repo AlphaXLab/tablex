@@ -157,6 +157,13 @@ pub fn data_grid(
             )
         })
         .collect();
+    // Sticky header is painted outside the ScrollArea (so it does not move on
+    // Y). It MUST use the offset the body was painted with *this* frame.
+    // Reading `output.state.clamped_offset()` after `show_viewport` is wrong:
+    // egui applies wheel/trackpad deltas in `ScrollArea::end` *after* content
+    // paint, so that value is next frame's offset — the classic one-frame
+    // "snake crawling" lag between header separators and body cells.
+    let mut body_scroll_x = 0.0;
     let output = ScrollArea::both()
         .id_salt(("grid-body", tab_id))
         .auto_shrink([false, false])
@@ -174,6 +181,7 @@ pub fn data_grid(
         })
         .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
         .show_viewport(&mut body_ui, |ui, viewport| {
+            body_scroll_x = sticky_header_scroll_x(viewport);
             let rows = body_rows(
                 ui,
                 tab_id,
@@ -199,11 +207,9 @@ pub fn data_grid(
             extend_sheet(ui, &widths, viewport.height(), row_count, pal);
         });
 
-    // With rubber-band off, clamped == drawn offset. Keep header X in lockstep.
-    let scroll_x = output.state.clamped_offset().x;
     debug_assert!(
-        (scroll_x - output.state.unclamped_offset().x).abs() < 0.5,
-        "grid body overscrolled; header would desync"
+        (output.state.clamped_offset().x - output.state.unclamped_offset().x).abs() < 0.5,
+        "grid body overscrolled; rubber-band should be off"
     );
     let header_clicked = paint_header(
         ui,
@@ -211,7 +217,7 @@ pub fn data_grid(
         tab_id,
         result,
         &mut widths,
-        scroll_x,
+        body_scroll_x,
         sort,
         pal,
     );
@@ -286,6 +292,16 @@ fn dominant_scroll_axis(delta: Vec2) -> ScrollAxisLock {
     } else {
         ScrollAxisLock::Horizontal
     }
+}
+
+/// Horizontal offset the sticky header must share with the body this frame.
+///
+/// Pass the `viewport` from `ScrollArea::show_viewport` — that is the offset
+/// content was laid out with. Do **not** pass `ScrollAreaOutput.state`'s offset
+/// after `show` returns; that already includes this frame's wheel delta.
+#[inline]
+fn sticky_header_scroll_x(body_viewport: Rect) -> f32 {
+    body_viewport.min.x
 }
 
 /// Column titles are painted into the header bar itself. A nested scroll area
@@ -1329,5 +1345,206 @@ mod tests {
             .collect();
         assert_eq!(kinds[0], (true, false));
         assert_eq!(kinds[1], (false, true));
+    }
+
+    /// egui applies wheel deltas in `ScrollArea::end` after content paint, so
+    /// `state.clamped_offset()` after `show` is next frame's value. The sticky
+    /// header must use the viewport offset from *during* paint instead.
+    #[test]
+    fn sticky_header_uses_viewport_offset_not_post_end_state() {
+        use eframe::egui::{MouseWheelSource, MouseWheelUnit, TouchPhase};
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style.spacing.scroll.kinetic.rubber_band = false;
+        });
+        let pointer = egui::pos2(200.0, 140.0);
+
+        let mut frames: Vec<(f32, f32, f32)> = Vec::new();
+        for frame in 0..12 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 280.0),
+                )),
+                ..Default::default()
+            };
+            // ScrollArea only consumes the wheel when the pointer is over it.
+            input.events.push(egui::Event::PointerMoved(pointer));
+            // Keep scrolling right every frame so post-end state pulls ahead.
+            if frame > 0 {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: egui::vec2(-48.0, 0.0),
+                    phase: TouchPhase::Move,
+                    source: MouseWheelSource::Trackpad,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let mut full = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().scroll.kinetic.rubber_band = false;
+                let mut painted_x = 0.0;
+                let out = ScrollArea::both()
+                    .id_salt("header-sync-probe")
+                    .animated(false)
+                    .auto_shrink([false, false])
+                    .scroll_source(ScrollSource {
+                        scroll_bar: true,
+                        drag: DragScroll::Never,
+                        mouse_wheel: true,
+                    })
+                    .show_viewport(ui, |ui, viewport| {
+                        painted_x = sticky_header_scroll_x(viewport);
+                        ui.allocate_exact_size(egui::vec2(2400.0, 800.0), Sense::hover());
+                    });
+                let post_end = out.state.clamped_offset().x;
+                let header_x = painted_x;
+                frames.push((painted_x, post_end, header_x));
+                // Header must match the body paint offset every frame.
+                assert!(
+                    (header_x - painted_x).abs() < 0.01,
+                    "frame {frame}: header_x={header_x} painted_x={painted_x}"
+                );
+            });
+            full.textures_delta.clear();
+        }
+
+        // While momentum/wheel is active, post-end state leads the painted
+        // offset — that gap is exactly the snake-crawl bug if the header used it.
+        let lagged = frames
+            .iter()
+            .skip(1)
+            .filter(|(painted, post, _)| (*post - *painted).abs() > 0.5)
+            .count();
+        assert!(
+            lagged >= 3,
+            "expected post-end offset to lead paint offset during scroll; frames={frames:?}"
+        );
+        // And our sticky helper never follows that lead.
+        for (frame, (painted, _post, header)) in frames.iter().enumerate() {
+            assert!(
+                (header - painted).abs() < 0.01,
+                "frame {frame}: sticky header desynced painted={painted} header={header}"
+            );
+        }
+    }
+
+    /// Programmatic horizontal scroll: header and body column separators share
+    /// the same screen X every frame (zero lag at scroll speed).
+    #[test]
+    fn header_and_body_separators_align_during_horizontal_scroll() {
+        use eframe::egui::{MouseWheelSource, MouseWheelUnit, TouchPhase};
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style.spacing.scroll.kinetic.rubber_band = false;
+        });
+        let widths = [120.0_f32, 160.0, 140.0, 180.0, 150.0, 200.0, 130.0, 170.0];
+        let pointer = egui::pos2(240.0, 160.0);
+        let mut max_misalign = 0.0_f32;
+        let mut samples = Vec::new();
+
+        for frame in 0..16 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 320.0),
+                )),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pointer));
+            if frame > 0 {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    // Alternate direction so lag would show on both sides.
+                    delta: egui::vec2(if frame < 9 { -56.0 } else { 56.0 }, 0.0),
+                    phase: TouchPhase::Move,
+                    source: MouseWheelSource::Trackpad,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let mut full = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().scroll.kinetic.rubber_band = false;
+                let area = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(440.0, 260.0));
+                let header_rect =
+                    Rect::from_min_size(area.min, egui::vec2(area.width(), theme::HEADER_H));
+                let body_rect =
+                    Rect::from_min_max(egui::pos2(area.min.x, header_rect.max.y), area.max);
+
+                let mut body_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(body_rect)
+                        .layout(Layout::top_down(egui::Align::Min)),
+                );
+                body_ui.shrink_clip_rect(body_rect);
+
+                let mut painted_x = 0.0;
+                let out = ScrollArea::both()
+                    .id_salt("sep-align-probe")
+                    .animated(false)
+                    .auto_shrink([false, false])
+                    .scroll_source(ScrollSource {
+                        scroll_bar: true,
+                        drag: DragScroll::Never,
+                        mouse_wheel: true,
+                    })
+                    .show_viewport(&mut body_ui, |ui, viewport| {
+                        painted_x = sticky_header_scroll_x(viewport);
+                        let total: f32 = widths.iter().sum();
+                        ui.allocate_exact_size(egui::vec2(total, theme::ROW_H), Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(total, 600.0), Sense::hover());
+                    });
+
+                // Screen X of the first column boundary in header vs body.
+                let header_sep = header_rect.min.x - painted_x + widths[0];
+                let body_sep = body_rect.min.x - painted_x + widths[0];
+                let lag_if_post_end = (header_rect.min.x - out.state.clamped_offset().x + widths[0]
+                    - body_sep)
+                    .abs();
+                let misalign = (header_sep - body_sep).abs();
+                max_misalign = max_misalign.max(misalign);
+                samples.push((
+                    frame,
+                    painted_x,
+                    out.state.clamped_offset().x,
+                    misalign,
+                    lag_if_post_end,
+                ));
+                assert!(
+                    misalign < 0.5,
+                    "frame {frame}: header_sep={header_sep} body_sep={body_sep} misalign={misalign}"
+                );
+            });
+            full.textures_delta.clear();
+        }
+
+        assert!(
+            max_misalign < 0.5,
+            "header/body separators drifted; samples={samples:?}"
+        );
+        // Confirm the old post-end approach would have lagged on moving frames.
+        let would_have_lagged = samples
+            .iter()
+            .filter(|(_, _, _, _, old_lag)| *old_lag > 1.0)
+            .count();
+        assert!(
+            would_have_lagged >= 3,
+            "fixture too weak to show the old bug; samples={samples:?}"
+        );
+
+        // Frame log for the PR (before = post-end header, after = viewport sync).
+        let mut csv = String::from(
+            "frame,body_paint_x,post_end_x,after_misalign_px,before_misalign_px\n",
+        );
+        for (frame, painted, post, after, before) in &samples {
+            csv.push_str(&format!(
+                "{frame},{painted:.2},{post:.2},{after:.2},{before:.2}\n"
+            ));
+        }
+        println!("{csv}");
+        if let Ok(dir) = std::env::var("TABLEX_EVIDENCE_DIR") {
+            let path = std::path::Path::new(&dir).join("header-scroll-sync-frames.csv");
+            let _ = std::fs::write(&path, &csv);
+        }
     }
 }

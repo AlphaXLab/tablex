@@ -112,8 +112,6 @@ const HOME: &[Mark] = &[
     Mark::D("M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"),
 ];
 
-const HISTORY: &[Mark] = &[Mark::Circle(12, 12, 10), Mark::D("M12 6v6h4")];
-
 const QUERY: &[Mark] = &[Mark::D("m16 18 6-6-6-6"), Mark::D("m8 6-6 6 6 6")];
 
 const IMPORT: &[Mark] = &[
@@ -209,7 +207,6 @@ pub(super) fn marks(icon: Icon) -> &'static [Mark] {
         Icon::Moon => MOON,
         Icon::Close => CLOSE,
         Icon::Home => HOME,
-        Icon::History => HISTORY,
         Icon::Query => QUERY,
         Icon::Import => IMPORT,
         Icon::Sliders => SLIDERS,

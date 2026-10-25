@@ -19,7 +19,6 @@ pub const SPACE_5: f32 = 24.0;
 pub const RADIUS_SM: u8 = 4;
 pub const RADIUS_MD: u8 = 8;
 pub const RADIUS_LG: u8 = 10;
-pub const RADIUS_PILL: u8 = 12;
 
 pub const ROW_H: f32 = 28.0;
 pub const HEADER_H: f32 = 28.0;
