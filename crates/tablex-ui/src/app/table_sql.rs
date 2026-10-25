@@ -508,6 +508,72 @@ pub(super) fn update_sql(
             quote_ident(engine, name).map_err(|_| UpdateError::MissingKey(name.clone()))?;
         assignments.push(format!("{quoted} = {}", pending_literal(value, engine)));
     }
+    let keys = pk_predicate(engine, pk_columns, columns, original)?;
+    Ok(format!(
+        "UPDATE {target} SET {} WHERE {keys}",
+        assignments.join(", ")
+    ))
+}
+
+/// `DELETE` for one loaded row. `WHERE` uses the original primary-key cells.
+pub(super) fn delete_sql(
+    engine: EngineKind,
+    schema: &str,
+    table: &str,
+    pk_columns: &[String],
+    columns: &[String],
+    original: &[CellValue],
+) -> Result<String, UpdateError> {
+    if pk_columns.is_empty() {
+        return Err(UpdateError::NoPrimaryKey);
+    }
+    let target = qualified_name(engine, schema, table).map_err(|_| UpdateError::NoPrimaryKey)?;
+    let keys = pk_predicate(engine, pk_columns, columns, original)?;
+    Ok(format!("DELETE FROM {target} WHERE {keys}"))
+}
+
+/// `INSERT` for one staged row. An empty map uses the engine's default-values form.
+pub(super) fn insert_row_sql(
+    engine: EngineKind,
+    schema: &str,
+    table: &str,
+    values: &std::collections::HashMap<String, PendingValue>,
+) -> Option<String> {
+    if engine == EngineKind::Redis {
+        return None;
+    }
+    let target = qualified_name(engine, schema, table).ok()?;
+    if values.is_empty() {
+        return Some(match engine {
+            EngineKind::Mysql => format!("INSERT INTO {target} () VALUES ()"),
+            EngineKind::Postgres | EngineKind::Sqlite | EngineKind::SqlServer => {
+                format!("INSERT INTO {target} DEFAULT VALUES")
+            }
+            EngineKind::Redis => return None,
+        });
+    }
+    let mut names: Vec<&String> = values.keys().collect();
+    names.sort();
+    let mut columns = Vec::new();
+    let mut literals = Vec::new();
+    for name in names {
+        let quoted = quote_ident(engine, name).ok()?;
+        columns.push(quoted);
+        literals.push(pending_literal(&values[name], engine));
+    }
+    Some(format!(
+        "INSERT INTO {target} ({}) VALUES ({})",
+        columns.join(", "),
+        literals.join(", ")
+    ))
+}
+
+fn pk_predicate(
+    engine: EngineKind,
+    pk_columns: &[String],
+    columns: &[String],
+    original: &[CellValue],
+) -> Result<String, UpdateError> {
     let mut keys = Vec::new();
     for name in pk_columns {
         let quoted =
@@ -521,11 +587,7 @@ pub(super) fn update_sql(
             CellValue::Text(text) => format!("{quoted} = {}", sql_literal(text)),
         });
     }
-    Ok(format!(
-        "UPDATE {target} SET {} WHERE {}",
-        assignments.join(", "),
-        keys.join(" AND ")
-    ))
+    Ok(keys.join(" AND "))
 }
 
 fn pending_literal(value: &PendingValue, engine: EngineKind) -> String {
@@ -988,5 +1050,53 @@ mod tests {
             &[("body".into(), PendingValue::Text("y".into()))],
         );
         assert!(matches!(refused, Err(UpdateError::NoPrimaryKey)));
+    }
+
+    #[test]
+    fn delete_and_insert_sql_cover_staged_rows() {
+        let delete = delete_sql(
+            EngineKind::Postgres,
+            "billing",
+            "orders",
+            &["id".into()],
+            &["id".into(), "note".into()],
+            &[CellValue::Text("7".into()), CellValue::Null],
+        )
+        .unwrap();
+        assert_eq!(delete, "DELETE FROM \"billing\".\"orders\" WHERE \"id\" = '7'");
+
+        let empty = insert_row_sql(
+            EngineKind::Postgres,
+            "billing",
+            "orders",
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(empty, "INSERT INTO \"billing\".\"orders\" DEFAULT VALUES");
+
+        let mysql = insert_row_sql(
+            EngineKind::Mysql,
+            "shop",
+            "orders",
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        assert!(mysql.contains("() VALUES ()"), "{mysql}");
+
+        let mut values = std::collections::HashMap::new();
+        values.insert("note".into(), PendingValue::Text("hi".into()));
+        values.insert("paid".into(), PendingValue::Null);
+        let insert = insert_row_sql(EngineKind::Postgres, "billing", "orders", &values).unwrap();
+        assert!(insert.contains("\"note\""));
+        assert!(insert.contains("\"paid\""));
+        assert!(insert.contains("NULL"));
+        assert!(insert.contains("'hi'"));
+        assert!(insert_row_sql(
+            EngineKind::Redis,
+            "",
+            "orders",
+            &std::collections::HashMap::new()
+        )
+        .is_none());
     }
 }

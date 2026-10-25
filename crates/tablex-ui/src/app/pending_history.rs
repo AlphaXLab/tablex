@@ -4,27 +4,73 @@
 //! pending values for the touched cells so Undo restores the map without
 //! changing how Commit / Discard / dirty highlighting work.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::table_sql::PendingValue;
 
-/// Snapshot of one undoable batch of pending-map mutations.
+/// Staged row deletes (indexes into the loaded page) and appended insert rows.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(super) struct RowStage {
+    pub deletes: Vec<usize>,
+    pub inserts: Vec<HashMap<String, PendingValue>>,
+}
+
+/// Snapshot of one undoable batch of pending-map and staged-row mutations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PendingEdit {
     /// `(row, column, previous)` — `None` means the cell was not pending.
     pub before: Vec<(usize, String, Option<PendingValue>)>,
     /// `(row, column, next)` — `None` means the cell was cleared from pending.
     pub after: Vec<(usize, String, Option<PendingValue>)>,
+    /// Row stage before the gesture. Cell edits copy the same stage on both sides
+    /// so undo does not drop an unrelated staged delete.
+    pub rows_before: RowStage,
+    pub rows_after: RowStage,
 }
 
 impl PendingEdit {
+    #[cfg(test)]
+    pub fn cells(
+        before: Vec<(usize, String, Option<PendingValue>)>,
+        after: Vec<(usize, String, Option<PendingValue>)>,
+    ) -> Self {
+        Self {
+            before,
+            after,
+            rows_before: RowStage::default(),
+            rows_after: RowStage::default(),
+        }
+    }
+
+    /// No cell diff and no row-stage diff. A row-only edit is not empty.
     pub fn is_empty(&self) -> bool {
-        self.before.is_empty() && self.after.is_empty()
+        self.before.is_empty() && self.after.is_empty() && self.rows_before == self.rows_after
     }
 
     pub fn is_noop(&self) -> bool {
-        self.before == self.after
+        self.before == self.after && self.rows_before == self.rows_after
     }
+}
+
+pub(super) fn capture_rows(
+    deletes: &HashSet<usize>,
+    inserts: &[HashMap<String, PendingValue>],
+) -> RowStage {
+    let mut deletes: Vec<usize> = deletes.iter().copied().collect();
+    deletes.sort_unstable();
+    RowStage {
+        deletes,
+        inserts: inserts.to_vec(),
+    }
+}
+
+pub(super) fn apply_rows(
+    deletes: &mut HashSet<usize>,
+    inserts: &mut Vec<HashMap<String, PendingValue>>,
+    stage: RowStage,
+) {
+    *deletes = stage.deletes.into_iter().collect();
+    *inserts = stage.inserts;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,11 +105,13 @@ impl PendingHistory {
     pub fn undo(
         &mut self,
         pending: &mut HashMap<usize, HashMap<String, PendingValue>>,
+        rows: &mut RowStage,
     ) -> bool {
         let Some(edit) = self.undo.pop() else {
             return false;
         };
         apply_snapshot(pending, &edit.before);
+        *rows = edit.rows_before.clone();
         self.redo.push(edit);
         true
     }
@@ -71,11 +119,13 @@ impl PendingHistory {
     pub fn redo(
         &mut self,
         pending: &mut HashMap<usize, HashMap<String, PendingValue>>,
+        rows: &mut RowStage,
     ) -> bool {
         let Some(edit) = self.redo.pop() else {
             return false;
         };
         apply_snapshot(pending, &edit.after);
+        *rows = edit.rows_after.clone();
         self.undo.push(edit);
         true
     }
@@ -139,10 +189,10 @@ mod tests {
             .insert("title".into(), text("alpha"));
 
         let mut history = PendingHistory::default();
-        history.push(PendingEdit {
-            before: vec![(0, "title".into(), Some(text("alpha")))],
-            after: vec![(0, "title".into(), Some(text("beta")))],
-        });
+        history.push(PendingEdit::cells(
+            vec![(0, "title".into(), Some(text("alpha")))],
+            vec![(0, "title".into(), Some(text("beta")))],
+        ));
 
         apply_snapshot(
             &mut pending,
@@ -153,14 +203,15 @@ mod tests {
             Some(&text("beta"))
         );
 
-        assert!(history.undo(&mut pending));
+        let mut rows = RowStage::default();
+        assert!(history.undo(&mut pending, &mut rows));
         assert_eq!(
             pending.get(&0).and_then(|m| m.get("title")),
             Some(&text("alpha"))
         );
         assert!(history.can_redo());
 
-        assert!(history.redo(&mut pending));
+        assert!(history.redo(&mut pending, &mut rows));
         assert_eq!(
             pending.get(&0).and_then(|m| m.get("title")),
             Some(&text("beta"))
@@ -173,37 +224,69 @@ mod tests {
     fn undo_clears_a_newly_pending_cell() {
         let mut pending = HashMap::new();
         let mut history = PendingHistory::default();
-        history.push(PendingEdit {
-            before: vec![(1, "notes".into(), None)],
-            after: vec![(1, "notes".into(), Some(text("hello")))],
-        });
+        history.push(PendingEdit::cells(
+            vec![(1, "notes".into(), None)],
+            vec![(1, "notes".into(), Some(text("hello")))],
+        ));
         apply_snapshot(
             &mut pending,
             &[(1, "notes".into(), Some(text("hello")))],
         );
-        assert!(history.undo(&mut pending));
+        let mut rows = RowStage::default();
+        assert!(history.undo(&mut pending, &mut rows));
         assert!(pending.is_empty());
     }
 
     #[test]
     fn push_clears_redo_branch() {
         let mut history = PendingHistory::default();
-        history.push(PendingEdit {
-            before: vec![(0, "a".into(), None)],
-            after: vec![(0, "a".into(), Some(text("1")))],
-        });
+        history.push(PendingEdit::cells(
+            vec![(0, "a".into(), None)],
+            vec![(0, "a".into(), Some(text("1")))],
+        ));
         let mut pending = HashMap::new();
         apply_snapshot(
             &mut pending,
             &[(0, "a".into(), Some(text("1")))],
         );
-        assert!(history.undo(&mut pending));
+        let mut rows = RowStage::default();
+        assert!(history.undo(&mut pending, &mut rows));
         assert!(history.can_redo());
-        history.push(PendingEdit {
-            before: vec![(0, "a".into(), None)],
-            after: vec![(0, "a".into(), Some(text("2")))],
-        });
+        history.push(PendingEdit::cells(
+            vec![(0, "a".into(), None)],
+            vec![(0, "a".into(), Some(text("2")))],
+        ));
         assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn undo_restores_a_staged_row_delete() {
+        let mut pending = HashMap::new();
+        let mut deletes = HashSet::new();
+        let mut inserts = Vec::new();
+        let before = capture_rows(&deletes, &inserts);
+        deletes.insert(2);
+        inserts.push(HashMap::from([(
+            "title".to_string(),
+            PendingValue::Text("new".into()),
+        )]));
+        let after = capture_rows(&deletes, &inserts);
+        let mut history = PendingHistory::default();
+        history.push(PendingEdit {
+            before: Vec::new(),
+            after: Vec::new(),
+            rows_before: before,
+            rows_after: after,
+        });
+        let mut rows = capture_rows(&deletes, &inserts);
+        assert!(history.undo(&mut pending, &mut rows));
+        apply_rows(&mut deletes, &mut inserts, rows);
+        assert!(deletes.is_empty());
+        assert!(inserts.is_empty());
+        let mut rows = RowStage::default();
+        assert!(history.redo(&mut pending, &mut rows));
+        assert_eq!(rows.deletes, vec![2]);
+        assert_eq!(rows.inserts.len(), 1);
     }
 
     fn server_up(message: &str) -> bool {
@@ -310,7 +393,7 @@ mod tests {
                     .insert(column.to_string(), value);
             }
             let after = snapshot_cells(pending, &[row], column);
-            history.push(PendingEdit { before, after });
+            history.push(PendingEdit::cells(before, after));
         };
 
         stage(
@@ -331,11 +414,12 @@ mod tests {
         );
         assert_eq!(pending.len(), 2);
 
-        assert!(history.undo(&mut pending));
+        let mut rows = RowStage::default();
+        assert!(history.undo(&mut pending, &mut rows));
         assert!(!pending.contains_key(&1));
         assert!(history.can_redo());
 
-        assert!(history.redo(&mut pending));
+        assert!(history.redo(&mut pending, &mut rows));
         assert_eq!(
             pending.get(&1).and_then(|m| m.get("notes")),
             Some(&PendingValue::Text("second".into()))

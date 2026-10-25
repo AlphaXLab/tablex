@@ -83,9 +83,11 @@ pub fn data_grid(
     editable: bool,
     column_meta: &[crate::value_menu::ColumnMeta],
     value_menus: bool,
+    trailing: &[Vec<CellValue>],
+    deleted: &HashSet<usize>,
 ) -> GridOutput {
     let pal = theme::palette(ui.visuals().dark_mode);
-    if result.columns.is_empty() && result.rows.is_empty() {
+    if result.columns.is_empty() && result.rows.is_empty() && trailing.is_empty() {
         ui.label(
             egui::RichText::new("No rows")
                 .color(pal.text_faint)
@@ -148,7 +150,7 @@ pub fn data_grid(
     // Lock mostly-vertical trackpad flicks to Y so the sheet doesn't drift sideways.
     let pointer_in_grid = ui.rect_contains_pointer(area);
     apply_scroll_axis_lock(&mut body_ui, tab_id, pointer_in_grid);
-    let row_count = result.rows.len();
+    let row_count = result.rows.len() + trailing.len();
     // Column type flags once per frame (not per cell) — avoids to_ascii_lowercase allocs.
     let col_kind: Vec<(bool, bool)> = result
         .columns
@@ -200,6 +202,8 @@ pub fn data_grid(
                 editable,
                 column_meta,
                 value_menus,
+                trailing,
+                deleted,
                 pal,
             );
             selection = rows.selected;
@@ -541,6 +545,8 @@ fn body_rows(
     editable: bool,
     column_meta: &[crate::value_menu::ColumnMeta],
     value_menus: bool,
+    trailing: &[Vec<CellValue>],
+    deleted: &HashSet<usize>,
     pal: Palette,
 ) -> RowPick {
     let total = widths.iter().sum::<f32>();
@@ -552,7 +558,9 @@ fn body_rows(
         edit_cancel: false,
         value_action: None,
     };
-    if result.rows.is_empty() {
+    let base_len = result.rows.len();
+    let n_rows = base_len + trailing.len();
+    if n_rows == 0 {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total.max(160.0), 36.0), Sense::hover());
         ui.painter().text(
             rect.left_center() + egui::vec2(12.0, 0.0),
@@ -566,7 +574,6 @@ fn body_rows(
 
     // Visible row range in content coordinates (viewport is already scrolled).
     let row_h = theme::ROW_H;
-    let n_rows = result.rows.len();
     let mut first_row = ((viewport.min.y / row_h).floor() as isize).max(0) as usize;
     let mut last_row = (((viewport.max.y / row_h).ceil() as isize) as usize)
         .saturating_add(1)
@@ -607,7 +614,15 @@ fn body_rows(
     let pointer = ui.input(|input| input.pointer.interact_pos());
     let selected_set: HashSet<usize> = selected.iter().copied().collect();
     for row_index in first_row..last_row {
-        let row = &result.rows[row_index];
+        let inserted = row_index >= base_len;
+        let row: &[CellValue] = if inserted {
+            trailing
+                .get(row_index - base_len)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        } else {
+            result.rows[row_index].as_slice()
+        };
         // One interact per row — per-cell Sense::click was the main hover/scroll cost
         // on tiny tables (N_cols widgets × every frame while the pointer moves).
         let (rect, response) = ui.allocate_exact_size(egui::vec2(total, row_h), Sense::click());
@@ -629,6 +644,13 @@ fn body_rows(
             pal.canvas
         };
         ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+        if inserted {
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+                CornerRadius::ZERO,
+                pal.ok,
+            );
+        }
         ui.painter().hline(
             Rangef::new(rect.left(), rect.right()),
             rect.bottom() - 0.5,
@@ -674,17 +696,15 @@ fn body_rows(
                     let mut child = ui.new_child(
                         UiBuilder::new().max_rect(cell_rect.shrink2(egui::vec2(4.0, 3.0))),
                     );
+                    let edit_id = child.make_persistent_id(("grid-edit", tab_id, row_index, col_index));
+                    let punched = crate::edit_keys::punch(child.ctx(), edit_id, &mut edit.text);
                     let field = child.add(
                         egui::TextEdit::singleline(&mut edit.text)
                             .font(egui::FontId::monospace(12.0))
                             .desired_width(cell_rect.width() - 8.0)
-                            .id(child.make_persistent_id((
-                                "grid-edit",
-                                tab_id,
-                                row_index,
-                                col_index,
-                            ))),
+                            .id(edit_id),
                     );
+                    crate::edit_keys::finish(child.ctx(), edit_id, field.has_focus(), punched);
                     if edit.focus {
                         field.request_focus();
                         edit.focus = false;
@@ -772,6 +792,13 @@ fn body_rows(
                 }
             }
             x += width;
+        }
+        if deleted.contains(&row_index) {
+            ui.painter().hline(
+                Rangef::new(rect.left() + 8.0, rect.right() - 8.0),
+                rect.center().y,
+                Stroke::new(1.0, pal.text_muted),
+            );
         }
 
         // Chevron / menu clicks must not replace the current row selection.
@@ -1330,6 +1357,12 @@ mod tests {
     /// egui applies wheel deltas in `ScrollArea::end` after content paint, so
     /// `state.clamped_offset()` after `show` is next frame's value. The sticky
     /// header must use the viewport offset from *during* paint instead.
+    #[test]
+    fn sticky_header_scroll_x_matches_the_viewport() {
+        let viewport = Rect::from_min_max(egui::pos2(40.0, 12.0), egui::pos2(200.0, 80.0));
+        assert_eq!(sticky_header_scroll_x(viewport), viewport.min.x);
+    }
+
     #[test]
     fn sticky_header_uses_viewport_offset_not_post_end_state() {
         use eframe::egui::{MouseWheelSource, MouseWheelUnit, TouchPhase};

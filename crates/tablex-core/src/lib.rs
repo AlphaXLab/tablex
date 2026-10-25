@@ -15,6 +15,7 @@ mod import_out;
 mod import_plan;
 mod quote;
 mod result;
+mod secrets;
 mod store;
 mod url;
 
@@ -44,6 +45,7 @@ pub use import_plan::{
     IMPORT_PREVIEW_ROWS,
 };
 pub use quote::{qualified_name, quote_ident, select_page_sql, session_schema_sql};
+pub use secrets::{delete_connection_secrets, hydrate_connection, sync_keychain};
 pub use result::{
     CellValue, ColumnInfo, RelationInfo, RelationKind, ResultSet, SchemaInfo, StatementOutcome,
 };

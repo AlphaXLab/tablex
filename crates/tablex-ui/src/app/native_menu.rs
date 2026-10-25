@@ -193,7 +193,11 @@ mod macos {
             Key::Num9 => Code::Digit9,
             Key::Space => Code::Space,
             Key::Enter => Code::Enter,
-            Key::Delete => Code::Delete,
+            // AppKit's ⌫ key is U+007F (`Code::Delete`). `Code::Backspace` is U+0008
+            // and does not match the Mac delete key, so both egui names map here.
+            // Edit → Delete uses Backspace; Discard keeps Shift+Delete. The action
+            // stages a row delete or deletes to the line start — it does not DROP.
+            Key::Backspace | Key::Delete => Code::Delete,
             Key::ArrowLeft => Code::ArrowLeft,
             Key::ArrowRight => Code::ArrowRight,
             Key::Minus => Code::Minus,
