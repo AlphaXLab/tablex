@@ -61,6 +61,20 @@ cargo run
 
 Linux desktop builds need a C compiler and the usual X11/Wayland client libraries (`libxkbcommon`, `libxcb`). The default renderer is wgpu (Vulkan). A software Vulkan driver such as lavapipe is enough to open the window.
 
+### macOS title bar and menu name
+
+On macOS the window uses a unified title bar (traffic lights in the 40pt toolbar). Launch the bundled app so the menu bar reads **TableX**:
+
+```bash
+./scripts/run-mac.sh
+```
+
+A bare `cargo run` / `./target/release/tablex` still shows lowercase **tablex** in the menu bar (AppKit uses the executable name when there is no `CFBundleName`). See `docs/macos-chrome.md`. To capture before/after screenshots on a Mac:
+
+```bash
+./scripts/mac-verify-titlebar.sh
+```
+
 ### CI and releases
 
 GitHub Actions builds and tests on Linux and Windows for every PR; macOS CI runs on `main` pushes (macOS minutes are 10×). Tagged releases (`vX.Y.Z`) produce macOS universal DMG/ZIP, Linux tar.gz, and Windows zip on the GitHub Release. See [RELEASING.md](RELEASING.md) for the bump/tag steps and how to open an **unsigned** macOS app (right-click → Open, or `xattr -dr com.apple.quarantine`).

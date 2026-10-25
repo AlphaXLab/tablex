@@ -66,8 +66,9 @@ mod macos {
         let menu = Menu::new();
         for bar in model {
             // App menu title must be "TableX" (not the binary name "tablex").
-            // AppKit may still rewrite the visible label from NSProcessInfo /
-            // CFBundleName — main.rs sets the process name for `cargo run`.
+            // The bold menu-bar label still comes from CFBundleName (.app) or the
+            // executable name (bare `tablex`). apps/tablex re-titles this item after
+            // init; prefer `scripts/run-mac.sh` for a correct menu bar under cargo.
             let title = if bar.system && bar.title == "TableX" {
                 "TableX"
             } else {
