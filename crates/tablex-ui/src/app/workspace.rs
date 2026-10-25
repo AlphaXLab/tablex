@@ -88,16 +88,17 @@ impl TableXApp {
 
         egui::Panel::top("toolbar")
             .resizable(false)
-            .exact_size(theme::TOOLBAR_H)
+            .exact_size(theme::toolbar_height())
             // TablePlus has no hairline under the toolbar — content meets the bar directly.
             .show_separator_line(false)
             .frame(
                 Frame::new()
                     .fill(pal.chrome)
-                    // Edge pad 12–16; vertical pad centers the ~26 pt pill in the 40 pt bar.
+                    // 14 pt at the window edges. Vertical pad centers the 26 pt pill
+                    // in the 40 pt bar (52 pt on macOS).
                     .inner_margin(Margin::symmetric(
                         theme::TOOLBAR_EDGE_PAD as i8,
-                        theme::TOOLBAR_VERT_PAD as i8,
+                        theme::toolbar_vert_pad() as i8,
                     )),
             )
             .show(ui, |ui| self.toolbar(ui));
@@ -222,7 +223,8 @@ impl TableXApp {
         );
 
         ui.horizontal_centered(|ui| {
-            // ~24 pt pitch between toolbar icons (TablePlus).
+            // 28 pt hit targets, 0 extra gap → 28 pt pitch. Do not go negative:
+            // that overlaps the targets and pulls "SQL" into the database icon.
             ui.spacing_mut().item_spacing.x = theme::TOOLBAR_ICON_GAP;
             // Only inset for traffic lights when they actually sit in this row.
             let lights = toolbar_traffic_light_inset(ui);
@@ -265,21 +267,20 @@ impl TableXApp {
                     }
                 }
             });
-            ui.add_space(theme::TOOLBAR_ICON_GAP);
+            // ~4 pt from the 17 pt glyph. `toolbar_sql_leading` cancels the
+            // empty right side of the 28 pt hit target. The label stays faint.
+            ui.add_space(theme::toolbar_sql_leading());
             ui.label(egui::RichText::new("SQL").color(pal.text_faint).size(12.0));
-            // Clear gap between the dim SQL label and the connection pill.
+            // At least 12 pt on this side of the pill (constant is 20).
             ui.add_space(theme::TOOLBAR_PILL_GAP);
-            // Pill fills everything between SQL and the right-hand icon cluster.
-            // Right: pill gap + 4 action icons + small gap + 3 panel toggles.
+            // Pill is the only flexible item. `right_w` is everything placed
+            // after it: item spacing, the right pill gap, then 4 action icons
+            // and 3 panel toggles at a fixed pitch. The pill shrinks (down to
+            // TOOLBAR_PILL_MIN) before those icons move.
             let icon = theme::TOOLBAR_ICON;
             let gap = theme::TOOLBAR_ICON_GAP;
-            let right_w = theme::TOOLBAR_PILL_GAP
-                + 4.0 * icon
-                + 3.0 * gap
-                + theme::TOOLBAR_ICON_GAP
-                + 3.0 * icon
-                + 2.0 * gap;
-            let pill_w = (ui.available_width() - right_w).max(120.0);
+            let right_w = gap + theme::TOOLBAR_PILL_GAP + 7.0 * icon + 6.0 * gap;
+            let pill_w = (ui.available_width() - right_w).max(theme::TOOLBAR_PILL_MIN);
             let (pill_rect, _) =
                 ui.allocate_exact_size(egui::vec2(pill_w, theme::TOOLBAR_PILL_H), Sense::hover());
             if let Some((text, environment)) = &pill {
@@ -335,7 +336,6 @@ impl TableXApp {
                         toggle_theme = true;
                     }
                 });
-            ui.add_space(theme::TOOLBAR_ICON_GAP);
             if widgets::panel_toggle(ui, Icon::SidebarLeft, "Toggle sidebar", sidebar).clicked() {
                 sidebar = !sidebar;
             }
@@ -2160,7 +2160,9 @@ impl TableXApp {
             });
             let (draft, hint, copy, mut dirty) = match agreed {
                 Some(table_sql::Consensus::Same(value)) => {
-                    let dirty = rows.iter().any(|row| field_is_dirty(tab, base, *row, &column.name));
+                    let dirty = rows
+                        .iter()
+                        .any(|row| field_is_dirty(tab, base, *row, &column.name));
                     let copy = match &value {
                         table_sql::PendingValue::Null => "NULL".into(),
                         other => table_sql::pending_display(other),
@@ -2175,7 +2177,8 @@ impl TableXApp {
                     String::new(),
                     "(multiple values)".into(),
                     "(multiple values)".into(),
-                    rows.iter().any(|row| field_is_dirty(tab, base, *row, &column.name)),
+                    rows.iter()
+                        .any(|row| field_is_dirty(tab, base, *row, &column.name)),
                 ),
             };
             let draft = if let Some(edit) = live {
@@ -2699,8 +2702,7 @@ impl TableXApp {
                     }
                 };
                 let edit_id = ui.make_persistent_id(("sql-body", tab_id));
-                let punched =
-                    crate::edit_keys::punch(ui.ctx(), edit_id, &mut self.tabs[index].sql);
+                let punched = crate::edit_keys::punch(ui.ctx(), edit_id, &mut self.tabs[index].sql);
                 let edited = egui::TextEdit::multiline(&mut self.tabs[index].sql)
                     .id(edit_id)
                     .code_editor()
@@ -2713,12 +2715,7 @@ impl TableXApp {
                     .desired_width(ui.available_width().max(520.0))
                     .layouter(&mut layouter)
                     .show(ui);
-                crate::edit_keys::finish(
-                    ui.ctx(),
-                    edit_id,
-                    edited.response.has_focus(),
-                    punched,
-                );
+                crate::edit_keys::finish(ui.ctx(), edit_id, edited.response.has_focus(), punched);
                 if let Some(index_at) = punched {
                     self.tabs[index].cursor = index_at;
                 } else if let Some(range) = edited.cursor_range {
@@ -2873,7 +2870,10 @@ impl TableXApp {
             let base = result.rows.len();
             for (offset, map) in self.tabs[index].pending_inserts.iter().enumerate() {
                 for name in map.keys() {
-                    if let Some(column) = result.columns.iter().position(|column| &column.name == name)
+                    if let Some(column) = result
+                        .columns
+                        .iter()
+                        .position(|column| &column.name == name)
                     {
                         dirty.insert((base + offset, column));
                     }

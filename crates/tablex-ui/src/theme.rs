@@ -23,42 +23,130 @@ pub const RADIUS_LG: u8 = 10;
 pub const ROW_H: f32 = 28.0;
 pub const HEADER_H: f32 = 28.0;
 
-/// TablePlus-matched toolbar chrome: ~40 pt tall, pill ~26 pt, icons ~17 pt.
+/// TablePlus toolbar on Windows and Linux. macOS uses [`TOOLBAR_H_MACOS`]
+/// because the traffic lights share that row.
 pub const TOOLBAR_H: f32 = 40.0;
+/// Unified title-bar row on macOS (traffic lights vertically centered in it).
+pub const TOOLBAR_H_MACOS: f32 = 52.0;
 /// Hit target for toolbar glyphs (~28×28).
 pub const TOOLBAR_ICON: f32 = 28.0;
 /// Lucide optical size inside the hit target (16–18 pt).
 pub const TOOLBAR_GLYPH: f32 = 17.0;
-/// Item spacing so center-to-center pitch is ~24 pt (TablePlus).
-pub const TOOLBAR_ICON_GAP: f32 = -4.0;
-/// Clear air between the icon clusters and the connection pill.
+/// Extra space between hit targets. Zero keeps a 28 pt pitch (top of the
+/// 24–28 pt TablePlus range) so 17 pt glyphs stay separated. A negative value
+/// pulls the following "SQL" label into the database icon.
+pub const TOOLBAR_ICON_GAP: f32 = 0.0;
+/// Gap from the 17 pt database glyph to the dim "SQL" label.
+pub const TOOLBAR_SQL_GAP: f32 = 4.0;
+/// Clear air between the icon clusters and the connection pill (at least 12).
 pub const TOOLBAR_PILL_GAP: f32 = 20.0;
 pub const TOOLBAR_PILL_H: f32 = 26.0;
+/// Floor for the connection pill. The pill gives up width before icon pitch changes.
+pub const TOOLBAR_PILL_MIN: f32 = 36.0;
 /// Horizontal padding inside the toolbar frame (window edges / after lights).
 pub const TOOLBAR_EDGE_PAD: f32 = 14.0;
-/// Vertical padding so the pill is centered in [`TOOLBAR_H`].
-pub const TOOLBAR_VERT_PAD: f32 = (TOOLBAR_H - TOOLBAR_PILL_H) / 2.0;
 /// macOS traffic-light cluster width when lights sit in the toolbar row.
 pub const TOOLBAR_TRAFFIC_LIGHTS: f32 = 78.0;
 /// Left margin for centering traffic lights (close button from window edge).
 pub const TOOLBAR_TRAFFIC_LEFT: f32 = 14.0;
 
+/// Outer toolbar height. 52 pt on macOS, 40 pt everywhere else.
+pub fn toolbar_height() -> f32 {
+    if cfg!(target_os = "macos") {
+        TOOLBAR_H_MACOS
+    } else {
+        TOOLBAR_H
+    }
+}
+
+/// Vertical frame padding that centers the 26 pt pill in [`toolbar_height`].
+pub fn toolbar_vert_pad() -> f32 {
+    (toolbar_height() - TOOLBAR_PILL_H) / 2.0
+}
+
+/// `Ui::add_space` before the "SQL" label when `item_spacing.x` is [`TOOLBAR_ICON_GAP`].
+///
+/// The 17 pt glyph is centered in the 28 pt hit target, so a raw 4 pt space
+/// after the target would leave the label ~9 pt from the drawing. This shifts
+/// the label back by that inset (and by item spacing) so the visible gap is
+/// [`TOOLBAR_SQL_GAP`].
+pub fn toolbar_sql_leading() -> f32 {
+    TOOLBAR_SQL_GAP - (TOOLBAR_ICON - TOOLBAR_GLYPH) * 0.5 - TOOLBAR_ICON_GAP
+}
+
 #[cfg(test)]
 mod toolbar_layout_tests {
     use super::*;
+    use eframe::egui;
 
     #[test]
     fn toolbar_matches_tableplus_chrome() {
-        assert!((38.0..41.0).contains(&TOOLBAR_H));
+        assert!((38.0..42.0).contains(&TOOLBAR_H));
+        assert!((50.0..54.0).contains(&TOOLBAR_H_MACOS));
         assert!((24.0..27.0).contains(&TOOLBAR_PILL_H));
         assert!((16.0..18.5).contains(&TOOLBAR_GLYPH));
         assert!((27.0..29.0).contains(&TOOLBAR_ICON));
         assert!((12.0..16.5).contains(&TOOLBAR_EDGE_PAD));
-        assert!((16.0..24.5).contains(&TOOLBAR_PILL_GAP));
-        // Pitch ≈ 24 pt with 28 pt hit targets → slightly negative item spacing.
-        assert!((TOOLBAR_ICON + TOOLBAR_ICON_GAP - 24.0).abs() < 0.5);
-        assert!((TOOLBAR_VERT_PAD * 2.0 + TOOLBAR_PILL_H - TOOLBAR_H).abs() < 0.5);
+        assert!((12.0..32.0).contains(&TOOLBAR_PILL_GAP));
+        assert!((0.0..48.0).contains(&TOOLBAR_PILL_MIN));
+        // 24–28 pt pitch. Negative spacing overlapped the hit targets and
+        // dragged the SQL label into the database icon (PRs #8/#18).
+        let pitch = TOOLBAR_ICON + TOOLBAR_ICON_GAP;
+        assert!((24.0..=28.0).contains(&pitch), "pitch {pitch}");
+        assert!((0.0..8.0).contains(&TOOLBAR_ICON_GAP));
+        assert!((3.0..=5.0).contains(&TOOLBAR_SQL_GAP));
+        let from_glyph =
+            (TOOLBAR_ICON - TOOLBAR_GLYPH) * 0.5 + TOOLBAR_ICON_GAP + toolbar_sql_leading();
+        assert!(
+            (from_glyph - TOOLBAR_SQL_GAP).abs() < 0.1,
+            "sql gap from glyph {from_glyph}"
+        );
+        for height in [TOOLBAR_H, TOOLBAR_H_MACOS] {
+            let pad = (height - TOOLBAR_PILL_H) / 2.0;
+            assert!((pad * 2.0 + TOOLBAR_PILL_H - height).abs() < 0.5);
+        }
+        let live = if cfg!(target_os = "macos") {
+            TOOLBAR_H_MACOS
+        } else {
+            TOOLBAR_H
+        };
+        assert!((toolbar_height() - live).abs() < 0.1);
+        assert!((toolbar_vert_pad() * 2.0 + TOOLBAR_PILL_H - live).abs() < 0.5);
         assert!((70.0..80.0).contains(&TOOLBAR_TRAFFIC_LIGHTS));
+    }
+
+    /// The negative gap in PRs #8/#18 made this distance ~0 (the label sat on the icon).
+    #[test]
+    fn sql_label_sits_about_four_points_from_the_glyph() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 80.0),
+            )),
+            ..Default::default()
+        };
+        let mut gap = None;
+        let output = ctx.run_ui(input, |ui| {
+            ui.spacing_mut().item_spacing.x = TOOLBAR_ICON_GAP;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = TOOLBAR_ICON_GAP;
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(TOOLBAR_ICON, TOOLBAR_ICON),
+                    egui::Sense::hover(),
+                );
+                ui.add_space(toolbar_sql_leading());
+                let label = ui.label(egui::RichText::new("SQL").size(12.0));
+                let glyph_right = rect.center().x + TOOLBAR_GLYPH * 0.5;
+                gap = Some(label.rect.left() - glyph_right);
+            });
+        });
+        output.drop_without_applying_deltas();
+        let gap = gap.expect("toolbar row laid out");
+        assert!(
+            (gap - TOOLBAR_SQL_GAP).abs() < 1.5,
+            "SQL should sit ~{TOOLBAR_SQL_GAP} pt from the glyph, got {gap}"
+        );
     }
 }
 
