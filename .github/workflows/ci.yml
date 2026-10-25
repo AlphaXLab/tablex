@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # `labeled` lets a `build-macos` label start the expensive package job.
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
       platform:
@@ -13,9 +15,9 @@ on:
         options: [all, macos, linux, windows]
         default: all
 
-# macOS minutes are 10×. Run the macOS CI job on main pushes and manual
-# dispatch only — not on every PR. Linux + Windows cover PR signal cheaply.
-# Platform jobs are independent (no fail-fast cancel across OSes).
+# macOS minutes are 10×. Clippy/test on macOS: main pushes + manual dispatch.
+# Package macOS (.dmg): label `build-macos` on a PR, or this verification branch.
+# Linux + Windows cover PR signal cheaply. Jobs are independent (no fail-fast).
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -145,3 +147,47 @@ jobs:
         run: cargo test --workspace
       - name: Check aarch64-apple-darwin
         run: cargo check --target aarch64-apple-darwin --workspace
+
+  # Opt-in macOS packaging (universal .dmg/.zip). Trigger with label
+  # `build-macos`, workflow_dispatch platform=macos|all, or this PR branch
+  # (one-off pre-merge validation of scripts/package/macos.sh).
+  package-macos:
+    name: Package macOS (smoke)
+    if: >
+      (github.event_name == 'pull_request'
+        && (contains(github.event.pull_request.labels.*.name, 'build-macos')
+            || github.head_ref == 'cursor/ci-releases-8b13'))
+      || (github.event_name == 'workflow_dispatch'
+          && (inputs.platform == 'all' || inputs.platform == 'macos'))
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: package-macos
+          cache-on-failure: true
+      - name: Package
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_NOTARY_PROFILE: ${{ secrets.APPLE_NOTARY_PROFILE }}
+        run: |
+          chmod +x scripts/version.sh scripts/package/macos.sh
+          VERSION="$(scripts/version.sh get)"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          VERSION="$VERSION" scripts/package/macos.sh
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TableX-${{ env.VERSION }}-macos-smoke
+          path: |
+            dist/TableX-${{ env.VERSION }}-macos-universal.dmg
+            dist/TableX-${{ env.VERSION }}-macos-universal.zip
+          if-no-files-found: error
+          retention-days: 3

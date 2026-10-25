@@ -62,8 +62,12 @@ To open an unsigned `TableX.app` on a fresh Mac:
 ## CI notes
 
 - **CI** workflow: clippy + test on Linux and Windows for every PR/push to
-  `main`. **macOS CI runs on `main` pushes and manual dispatch only** (not on
-  every PR) because macOS minutes bill at 10×.
+  `main`. **macOS CI (clippy/test) runs on `main` pushes and manual dispatch
+  only** (not on every PR) because macOS minutes bill at 10×.
+- **Package macOS (smoke)** builds the universal `.dmg`/`.zip` when a PR has
+  the `build-macos` label (Actions → re-run after labeling), or via
+  `workflow_dispatch` with `platform=macos|all`. Use that before merging
+  packaging changes if the Release workflow is not yet on `main`.
 - `cargo fmt --check` is omitted while the tree is not fmt-clean.
 - Workflow artifacts use `retention-days: 3`. Release binaries live on **GitHub
   Releases** (preferred over Actions artifact storage on the Free plan).
