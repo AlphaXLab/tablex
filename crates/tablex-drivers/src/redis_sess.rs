@@ -330,6 +330,22 @@ impl DatabaseSession for RedisSession {
         let mut this = self.clone_conn().await?;
         this.run_command(sql, max_rows.max(1)).await
     }
+
+    async fn list_columns(&self, _schema: &str, _table: &str) -> Result<Vec<tablex_core::ColumnInfo>> {
+        Err(Error::msg("Redis has no table columns to import"))
+    }
+
+    async fn begin(&self) -> Result<Box<dyn tablex_core::ImportTxn>> {
+        Err(Error::msg("Redis cannot import tables"))
+    }
+
+    async fn query_batches(
+        &self,
+        _sql: &str,
+        _batch_rows: u64,
+    ) -> Result<Box<dyn tablex_core::BatchCursor>> {
+        Err(Error::msg("Redis cannot import tables"))
+    }
 }
 
 impl RedisSession {

@@ -1121,12 +1121,41 @@ impl TableXApp {
                 EngineEvent::ImportReady { request_id, sheets } => {
                     self.import_on_ready(request_id, sheets);
                 }
+                EngineEvent::ImportProgress {
+                    request_id,
+                    source_index,
+                    status,
+                    rows_written,
+                    message,
+                    ..
+                } => {
+                    self.import_on_progress(
+                        request_id,
+                        source_index,
+                        status,
+                        rows_written,
+                        &message,
+                    );
+                    if !message.is_empty()
+                        && matches!(
+                            status,
+                            tablex_core::ImportRunStatus::Error
+                                | tablex_core::ImportRunStatus::Done
+                                | tablex_core::ImportRunStatus::Cancelled
+                        )
+                    {
+                        self.push_log(format!("-- import: {message}"), status == tablex_core::ImportRunStatus::Error);
+                    } else if message.contains("skipped columns") {
+                        self.push_log(format!("-- import: {message}"), false);
+                    }
+                }
                 EngineEvent::ImportFinished {
                     request_id,
                     statements,
                     elapsed_ms,
+                    per_source,
                 } => {
-                    self.import_on_finished(request_id, statements, elapsed_ms);
+                    self.import_on_finished(request_id, statements, elapsed_ms, &per_source);
                 }
                 EngineEvent::ImportFailed {
                     request_id,

@@ -56,7 +56,7 @@ impl MysqlSession {
 
     async fn relation_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
         let rows = sqlx::query(
-            "SELECT column_name AS name, data_type AS type_name
+            "SELECT column_name AS name, column_type AS type_name
              FROM information_schema.columns
              WHERE table_schema = ? AND table_name = ?
              ORDER BY ordinal_position",
@@ -107,9 +107,8 @@ fn decode_cell(row: &MySqlRow, index: usize) -> CellValue {
     if let Some(cell) = try_text::<_, String>(row, index) {
         return cell;
     }
-    if let Some(cell) = try_text::<_, bool>(row, index) {
-        return cell;
-    }
+    // sqlx treats every MySQL integer as bool-compatible, and bool's Display is
+    // "true"/"false". Integers have to win, or a bigint `1` is imported as text.
     if let Some(cell) = try_text::<_, i8>(row, index) {
         return cell;
     }
@@ -132,6 +131,9 @@ fn decode_cell(row: &MySqlRow, index: usize) -> CellValue {
         return cell;
     }
     if let Some(cell) = try_text::<_, f64>(row, index) {
+        return cell;
+    }
+    if let Some(cell) = try_text::<_, bool>(row, index) {
         return cell;
     }
     if let Some(cell) = try_naive_date(row, index) {
@@ -228,5 +230,27 @@ impl DatabaseSession for MysqlSession {
 
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
         exec::run_sql(&self.pool, sql, max_rows.max(1), &self.secret, decode_row).await
+    }
+
+    async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
+        self.relation_columns(schema, table).await
+    }
+
+    async fn begin(&self) -> Result<Box<dyn tablex_core::ImportTxn>> {
+        exec::begin_sqlx(&self.pool, &self.secret, decode_row).await
+    }
+
+    async fn query_batches(
+        &self,
+        sql: &str,
+        batch_rows: u64,
+    ) -> Result<Box<dyn tablex_core::BatchCursor>> {
+        Ok(exec::spawn_stream(
+            self.pool.clone(),
+            sql.to_string(),
+            batch_rows.max(1) as usize,
+            self.secret.clone(),
+            decode_row,
+        ))
     }
 }

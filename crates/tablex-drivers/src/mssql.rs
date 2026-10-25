@@ -17,7 +17,9 @@ use tablex_core::{
 type TibClient = Client<Compat<TcpStream>>;
 
 pub struct MssqlSession {
-    client: Mutex<TibClient>,
+    client: std::sync::Arc<Mutex<TibClient>>,
+    /// Held for the whole import transaction so other statements wait.
+    gate: std::sync::Arc<Mutex<()>>,
     secret: String,
 }
 
@@ -55,7 +57,8 @@ impl MssqlSession {
         .map_err(|err| redact(format!("{err}"), &config.password))?;
 
         Ok(Self {
-            client: Mutex::new(client),
+            client: std::sync::Arc::new(Mutex::new(client)),
+            gate: std::sync::Arc::new(Mutex::new(())),
             secret: config.password.clone(),
         })
     }
@@ -65,6 +68,7 @@ impl MssqlSession {
         sql: &str,
         max_rows: u64,
     ) -> Result<(Vec<ColumnInfo>, Vec<Vec<CellValue>>, u64, bool)> {
+        let _gate = self.gate.lock().await;
         let mut client = self.client.lock().await;
         let mut stream = client
             .simple_query(sql)
@@ -114,7 +118,19 @@ impl MssqlSession {
         let schema_lit = sql_quote(schema);
         let table_lit = sql_quote(table);
         let sql = format!(
-            "SELECT c.name AS name, t.name AS type_name \
+            "SELECT c.name AS name, \
+                CASE \
+                  WHEN t.name IN (N'varchar', N'char', N'varbinary', N'binary') THEN \
+                    t.name + N'(' + CASE WHEN c.max_length = -1 THEN N'max' \
+                      ELSE CONVERT(nvarchar(10), c.max_length) END + N')' \
+                  WHEN t.name IN (N'nvarchar', N'nchar') THEN \
+                    t.name + N'(' + CASE WHEN c.max_length = -1 THEN N'max' \
+                      ELSE CONVERT(nvarchar(10), c.max_length / 2) END + N')' \
+                  WHEN t.name IN (N'decimal', N'numeric') THEN \
+                    t.name + N'(' + CONVERT(nvarchar(10), c.precision) + N',' \
+                      + CONVERT(nvarchar(10), c.scale) + N')' \
+                  ELSE t.name \
+                END AS type_name \
              FROM sys.columns c \
              JOIN sys.types t ON t.user_type_id = c.user_type_id \
              JOIN sys.objects o ON o.object_id = c.object_id \
@@ -332,6 +348,254 @@ impl DatabaseSession for MssqlSession {
         };
         Ok(StatementOutcome::from_parts(result, affected))
     }
+
+    async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
+        self.relation_columns(schema, table).await
+    }
+
+    async fn begin(&self) -> Result<Box<dyn tablex_core::ImportTxn>> {
+        let gate = self
+            .gate
+            .clone()
+            .lock_owned()
+            .await;
+        {
+            let mut client = self.client.lock().await;
+            run_simple(&mut client, "BEGIN TRANSACTION", &self.secret).await?;
+        }
+        Ok(Box::new(MssqlTxn {
+            client: std::sync::Arc::clone(&self.client),
+            _gate: Some(gate),
+            secret: self.secret.clone(),
+            open: true,
+        }))
+    }
+
+    async fn query_batches(
+        &self,
+        sql: &str,
+        batch_rows: u64,
+    ) -> Result<Box<dyn tablex_core::BatchCursor>> {
+        Ok(Box::new(MssqlPager {
+            client: std::sync::Arc::clone(&self.client),
+            gate: std::sync::Arc::clone(&self.gate),
+            secret: self.secret.clone(),
+            sql: sql.to_string(),
+            batch: batch_rows.max(1),
+            offset: 0,
+            done: false,
+            order_count: None,
+        }))
+    }
+}
+
+struct MssqlTxn {
+    client: std::sync::Arc<Mutex<TibClient>>,
+    _gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+    secret: String,
+    open: bool,
+}
+
+#[async_trait]
+impl tablex_core::ImportTxn for MssqlTxn {
+    async fn execute(&mut self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        let mut client = self.client.lock().await;
+        let (columns, rows, affected, truncated) =
+            read_query(&mut client, sql, max_rows.max(1), &self.secret).await?;
+        let produces = returns_rows(sql) || !rows.is_empty() || !columns.is_empty();
+        let result = if produces {
+            Some(ResultSet {
+                columns,
+                rows,
+                truncated,
+            })
+        } else {
+            None
+        };
+        Ok(StatementOutcome::from_parts(result, affected))
+    }
+
+    async fn commit(&mut self) -> Result<()> {
+        if self.open {
+            let mut client = self.client.lock().await;
+            run_simple(&mut client, "COMMIT TRANSACTION", &self.secret).await?;
+            self.open = false;
+        }
+        self._gate.take();
+        Ok(())
+    }
+
+    async fn rollback(&mut self) -> Result<()> {
+        if self.open {
+            let mut client = self.client.lock().await;
+            run_simple(&mut client, "ROLLBACK TRANSACTION", &self.secret).await?;
+            self.open = false;
+        }
+        self._gate.take();
+        Ok(())
+    }
+}
+
+impl Drop for MssqlTxn {
+    fn drop(&mut self) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        let client = std::sync::Arc::clone(&self.client);
+        let secret = self.secret.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = std::thread::spawn(move || {
+                handle.block_on(async move {
+                    let mut client = client.lock().await;
+                    let _ = run_simple(
+                        &mut client,
+                        "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION",
+                        &secret,
+                    )
+                    .await;
+                });
+            })
+            .join();
+        }
+    }
+}
+
+struct MssqlPager {
+    client: std::sync::Arc<Mutex<TibClient>>,
+    gate: std::sync::Arc<Mutex<()>>,
+    secret: String,
+    sql: String,
+    batch: u64,
+    offset: u64,
+    done: bool,
+    order_count: Option<usize>,
+}
+
+#[async_trait]
+impl tablex_core::BatchCursor for MssqlPager {
+    async fn next_batch(&mut self) -> Result<Option<tablex_core::ResultBatch>> {
+        if self.done {
+            return Ok(None);
+        }
+        let _gate = self.gate.lock().await;
+        let mut client = self.client.lock().await;
+        if self.order_count.is_none() {
+            let meta = format!(
+                "SELECT TOP (0) * FROM ({}) AS _tx_src",
+                strip_statement(&self.sql)
+            );
+            let (columns, _, _, _) = read_query(&mut client, &meta, 1, &self.secret).await?;
+            self.order_count = Some(columns.len());
+            if columns.is_empty() {
+                self.done = true;
+                return Ok(None);
+            }
+        }
+        let count = self.order_count.unwrap_or(0);
+        let order = if count == 0 {
+            "(SELECT NULL)".to_string()
+        } else {
+            (1..=count)
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let page = format!(
+            "SELECT * FROM ({}) AS _tx_src ORDER BY {order} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+            strip_statement(&self.sql),
+            self.offset,
+            self.batch
+        );
+        let (columns, rows, _, _) =
+            read_query(&mut client, &page, self.batch, &self.secret).await?;
+        if rows.is_empty() {
+            self.done = true;
+            return Ok(None);
+        }
+        let full = rows.len() as u64 == self.batch;
+        self.offset = self.offset.saturating_add(rows.len() as u64);
+        if !full {
+            self.done = true;
+        }
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|cell| match cell {
+                        CellValue::Null => None,
+                        CellValue::Text(text) => Some(text),
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(Some(tablex_core::ResultBatch { columns, rows }))
+    }
+}
+
+async fn run_simple(client: &mut TibClient, sql: &str, secret: &str) -> Result<()> {
+    let mut stream = client
+        .simple_query(sql)
+        .await
+        .map_err(|err| redact(format!("{err}"), secret))?;
+    while stream
+        .try_next()
+        .await
+        .map_err(|err| redact(format!("{err}"), secret))?
+        .is_some()
+    {}
+    Ok(())
+}
+
+async fn read_query(
+    client: &mut TibClient,
+    sql: &str,
+    max_rows: u64,
+    secret: &str,
+) -> Result<(Vec<ColumnInfo>, Vec<Vec<CellValue>>, u64, bool)> {
+    let mut stream = client
+        .simple_query(sql)
+        .await
+        .map_err(|err| redact(format!("{err}"), secret))?;
+    let mut columns = Vec::new();
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    while let Some(item) = stream
+        .try_next()
+        .await
+        .map_err(|err| redact(format!("{err}"), secret))?
+    {
+        match item {
+            QueryItem::Row(row) => {
+                if columns.is_empty() {
+                    columns = columns_of(&row);
+                }
+                if rows.len() as u64 >= max_rows {
+                    truncated = true;
+                    while stream.try_next().await.ok().flatten().is_some() {}
+                    break;
+                }
+                rows.push(decode_row(&row));
+            }
+            QueryItem::Metadata(meta) => {
+                if columns.is_empty() {
+                    columns = meta
+                        .columns()
+                        .iter()
+                        .map(|col| ColumnInfo {
+                            name: col.name().to_string(),
+                            type_name: format!("{:?}", col.column_type()),
+                        })
+                        .collect();
+                }
+            }
+        }
+    }
+    Ok((columns, rows, 0, truncated))
+}
+
+fn strip_statement(sql: &str) -> String {
+    sql.trim().trim_end_matches(';').trim().to_string()
 }
 
 fn sql_quote(value: &str) -> String {

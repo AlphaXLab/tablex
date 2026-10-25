@@ -1,8 +1,32 @@
 use async_trait::async_trait;
 
 use crate::config::EngineKind;
-use crate::result::{RelationInfo, SchemaInfo, StatementOutcome};
+use crate::result::{ColumnInfo, RelationInfo, SchemaInfo, StatementOutcome};
 use crate::Result;
+
+/// One batch from a streaming read. Rows are display text, same as the grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultBatch {
+    pub columns: Vec<ColumnInfo>,
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+/// Forward-only row cursor. Dropping it cancels the read.
+#[async_trait]
+pub trait BatchCursor: Send {
+    async fn next_batch(&mut self) -> Result<Option<ResultBatch>>;
+}
+
+/// A transaction pinned to one connection.
+///
+/// `commit` and `rollback` consume the transaction. Dropping it without
+/// either still rolls back on the drivers that support it.
+#[async_trait]
+pub trait ImportTxn: Send {
+    async fn execute(&mut self, sql: &str, max_rows: u64) -> Result<StatementOutcome>;
+    async fn commit(&mut self) -> Result<()>;
+    async fn rollback(&mut self) -> Result<()>;
+}
 
 /// One open database, shared by PostgreSQL, MySQL/MariaDB, and SQLite.
 ///
@@ -28,4 +52,13 @@ pub trait DatabaseSession: Send + Sync {
 
     /// Run ad-hoc SQL. Row-producing statements are capped at `max_rows`.
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome>;
+
+    /// Column names and catalog types for one table, in table order.
+    async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>>;
+
+    /// Start a transaction on a single connection.
+    async fn begin(&self) -> Result<Box<dyn ImportTxn>>;
+
+    /// Stream `sql` in batches. Callers must not assume a row cap.
+    async fn query_batches(&self, sql: &str, batch_rows: u64) -> Result<Box<dyn BatchCursor>>;
 }

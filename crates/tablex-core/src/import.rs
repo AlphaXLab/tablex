@@ -4,15 +4,18 @@
 //! Generated statements quote identifiers and literals so a cell cannot break
 //! out of the script.
 
-use std::fs;
 use std::path::Path;
 
 use crate::config::EngineKind;
-use crate::quote::{qualified_name, quote_ident};
+use crate::import_csv::{parse_csv_text, CsvReader};
+use crate::import_plan::CsvOptions;
+use crate::import_plan::{
+    create_table_if_not_exists_sql, drop_table_sql, infer_column_type, insert_sql,
+    name_for_new_table, sanitize_ident, truncate_table_sql, IMPORT_PREVIEW_ROWS,
+};
 use crate::{Error, Result};
 
-/// How many data rows one preview or script will carry.
-pub const IMPORT_ROW_CAP: usize = 2_000;
+pub use crate::import_plan::ImportAction;
 
 /// Sources shown in the import wizard.
 ///
@@ -64,22 +67,6 @@ impl SourceKind {
     }
 }
 
-/// What to do with one source when it reaches the target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImportAction {
-    Create,
-    Append,
-}
-
-impl ImportAction {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Create => "Create table",
-            Self::Append => "Append rows",
-        }
-    }
-}
-
 /// One delimited file or one database result, ready to map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSheet {
@@ -112,23 +99,56 @@ impl ParsedSheet {
     }
 }
 
-/// Read a UTF-8 CSV (or similarly delimited) file.
+/// Read a preview of a delimited file. Stops at [`IMPORT_PREVIEW_ROWS`].
+///
+/// The streaming import uses [`CsvReader`] and does not apply this cap.
 pub fn read_delimited_file(
     path: &Path,
     delimiter: Option<u8>,
     has_header: bool,
 ) -> Result<ParsedSheet> {
-    let mut text = fs::read_to_string(path)?;
-    if text.starts_with('\u{feff}') {
-        text.remove(0);
-    }
+    read_delimited_file_with(
+        path,
+        &CsvOptions {
+            delimiter,
+            has_header,
+            ..CsvOptions::default()
+        },
+    )
+}
+
+/// Preview a delimited file with the CSV options from the wizard.
+pub fn read_delimited_file_with(path: &Path, options: &CsvOptions) -> Result<ParsedSheet> {
     let label = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
         .filter(|stem| !stem.is_empty())
         .unwrap_or_else(|| "import".to_string());
-    let delimiter = delimiter.unwrap_or_else(|| detect_delimiter(&text));
-    parse_delimited(&label, &text, delimiter, has_header)
+    let mut reader = CsvReader::open(path, options)?;
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    while rows.len() < IMPORT_PREVIEW_ROWS {
+        let batch = reader.next_batch(IMPORT_PREVIEW_ROWS - rows.len())?;
+        if batch.is_empty() {
+            break;
+        }
+        rows.extend(batch);
+    }
+    if rows.len() >= IMPORT_PREVIEW_ROWS {
+        let extra = reader.next_batch(1)?;
+        if !extra.is_empty() {
+            truncated = true;
+        }
+    }
+    if reader.raw_columns().is_empty() {
+        return Err(Error::msg(format!("{label} has no columns")));
+    }
+    Ok(ParsedSheet {
+        source_label: label,
+        columns: reader.sanitized_columns().to_vec(),
+        rows,
+        truncated,
+    })
 }
 
 /// Pick a delimiter by how consistently it splits the first lines.
@@ -171,63 +191,25 @@ fn split_rough(line: &str, delimiter: u8) -> usize {
     fields
 }
 
-/// Parse an in-memory delimited document.
+/// Parse an in-memory delimited document, capped at the preview size.
 pub fn parse_delimited(
     source_label: &str,
     text: &str,
     delimiter: u8,
     has_header: bool,
 ) -> Result<ParsedSheet> {
-    let records = parse_records(text, delimiter)?;
-    let records: Vec<Vec<String>> = records
-        .into_iter()
-        .filter(|record| record.iter().any(|field| !field.is_empty()))
-        .collect();
-    if records.is_empty() {
-        return Err(Error::msg(format!("{source_label} has no rows")));
-    }
-    let width = records.iter().map(Vec::len).max().unwrap_or(0);
-    if width == 0 {
-        return Err(Error::msg(format!("{source_label} has no columns")));
-    }
-    let (headers, data) = if has_header {
-        let header = records[0].clone();
-        (header, records.into_iter().skip(1).collect::<Vec<_>>())
-    } else {
-        (
-            (1..=width).map(|index| format!("col_{index}")).collect(),
-            records,
-        )
-    };
-    let mut used = Vec::new();
-    let columns: Vec<String> = (0..width)
-        .map(|index| {
-            let raw = headers.get(index).map(String::as_str).unwrap_or("");
-            let name = sanitize_ident(raw, index + 1, &used);
-            used.push(name.clone());
-            name
-        })
-        .collect();
-    let mut truncated = false;
-    let mut rows = Vec::new();
-    for record in data {
-        if rows.len() >= IMPORT_ROW_CAP {
-            truncated = true;
-            break;
-        }
-        let mut row = Vec::with_capacity(width);
-        for index in 0..width {
-            let field = record.get(index).map(String::as_str).unwrap_or("");
-            row.push(Some(field.to_string()));
-        }
-        rows.push(row);
-    }
-    Ok(ParsedSheet {
-        source_label: source_label.to_string(),
-        columns,
-        rows,
-        truncated,
-    })
+    parse_csv_text(
+        source_label,
+        text,
+        &CsvOptions {
+            delimiter: Some(delimiter),
+            has_header,
+            empty_as_null: false,
+            trim: false,
+            infer_types: true,
+        },
+        Some(IMPORT_PREVIEW_ROWS),
+    )
 }
 
 /// Build a sheet from a query result. `None` cells become SQL NULL.
@@ -253,8 +235,8 @@ pub fn sheet_from_cells(
     };
     let mut limited = rows;
     let mut truncated = truncated;
-    if limited.len() > IMPORT_ROW_CAP {
-        limited.truncate(IMPORT_ROW_CAP);
+    if limited.len() > IMPORT_PREVIEW_ROWS {
+        limited.truncate(IMPORT_PREVIEW_ROWS);
         truncated = true;
     }
     ParsedSheet {
@@ -273,6 +255,8 @@ pub struct TableMapping {
     pub target_table: String,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
+    /// When false, generated CREATE uses the dialect text type for every column.
+    pub infer_types: bool,
 }
 
 /// CREATE TABLE / INSERT statements, plus the script text shown in the wizard.
@@ -291,6 +275,10 @@ pub fn script_for(
         return Err(Error::msg("Nothing is mapped. Preview a source first."));
     }
     let mut statements = Vec::new();
+    statements.push(
+        "-- Preview script (at most 100 rows per source). Run streams the full source and does not execute this text."
+            .to_string(),
+    );
     for mapping in mappings {
         if mapping.columns.is_empty() {
             return Err(Error::msg(format!(
@@ -298,62 +286,97 @@ pub fn script_for(
                 mapping.source_label
             )));
         }
-        let table = sanitize_ident(&mapping.target_table, 1, &[]);
-        let qualified = qualified_name(engine, schema, &table)?;
-        let quoted_cols: Vec<String> = mapping
+        // Created tables are sanitized. Append and truncate keep the typed name
+        // so a mixed-case table such as "Users" is not rewritten to "users".
+        let table = match mapping.action {
+            ImportAction::Append | ImportAction::TruncateImport => {
+                let name = mapping.target_table.trim();
+                if name.is_empty() {
+                    return Err(Error::msg("Target table name is empty"));
+                }
+                name.to_string()
+            }
+            ImportAction::CreateOrAppend | ImportAction::DropCreate => {
+                name_for_new_table(&mapping.target_table)
+            }
+        };
+        let types = column_types(engine, mapping);
+        let pairs: Vec<(String, String)> = mapping
             .columns
             .iter()
-            .map(|column| quote_ident(engine, column))
-            .collect::<Result<Vec<_>>>()?;
-        if mapping.action == ImportAction::Create {
-            let defs: Vec<String> = mapping
-                .columns
-                .iter()
-                .zip(quoted_cols.iter())
-                .enumerate()
-                .map(|(index, (_name, quoted))| {
-                    let samples = mapping.rows.iter().filter_map(|row| row.get(index));
-                    format!("{quoted} {}", infer_type(engine, samples))
-                })
-                .collect();
-            statements.push(format!(
-                "CREATE TABLE {qualified} (\n  {}\n)",
-                defs.join(",\n  ")
-            ));
+            .cloned()
+            .zip(types.iter().cloned())
+            .collect();
+        match mapping.action {
+            ImportAction::CreateOrAppend => {
+                statements.push(create_table_if_not_exists_sql(
+                    engine, schema, &table, &pairs,
+                )?);
+            }
+            ImportAction::DropCreate => {
+                statements.push(drop_table_sql(engine, schema, &table)?);
+                statements.push(create_table_if_not_exists_sql(
+                    engine, schema, &table, &pairs,
+                )?);
+            }
+            ImportAction::TruncateImport => {
+                statements.push(truncate_table_sql(engine, schema, &table)?);
+            }
+            ImportAction::Append => {}
         }
         if mapping.rows.is_empty() {
             continue;
         }
-        let column_list = quoted_cols.join(", ");
         for chunk in mapping.rows.chunks(40) {
-            let values = chunk
-                .iter()
-                .map(|row| {
-                    let cells = (0..mapping.columns.len())
-                        .map(|index| match row.get(index) {
-                            Some(Some(text)) => quote_literal(engine, text),
-                            _ => "NULL".to_string(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("({cells})")
-                })
-                .collect::<Vec<_>>()
-                .join(",\n  ");
-            statements.push(format!(
-                "INSERT INTO {qualified} ({column_list}) VALUES\n  {values}"
-            ));
+            statements.push(insert_sql(
+                engine,
+                schema,
+                &table,
+                &mapping.columns,
+                &types,
+                chunk,
+            )?);
         }
     }
-    if statements.is_empty() {
+    let executable: Vec<String> = statements
+        .iter()
+        .filter(|statement| !statement.starts_with("--"))
+        .cloned()
+        .collect();
+    if executable.is_empty() {
         return Err(Error::msg("The mapping produced no SQL."));
     }
     let text = statements
         .iter()
-        .map(|statement| format!("{statement};"))
+        .map(|statement| {
+            if statement.starts_with("--") {
+                statement.clone()
+            } else {
+                format!("{statement};")
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n\n");
-    Ok(ImportScript { statements, text })
+    Ok(ImportScript {
+        statements: executable,
+        text,
+    })
+}
+
+fn column_types(engine: EngineKind, mapping: &TableMapping) -> Vec<String> {
+    mapping
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            let samples = mapping
+                .rows
+                .iter()
+                .filter_map(|row| row.get(index))
+                .filter_map(|cell| cell.as_deref());
+            infer_column_type(engine, mapping.infer_types, samples)
+        })
+        .collect()
 }
 
 /// One statement from a dump, with the 1-based line where it starts.
@@ -615,156 +638,6 @@ pub fn split_statements(script: &str) -> Vec<String> {
     statements
 }
 
-fn infer_type<'a>(
-    engine: EngineKind,
-    samples: impl Iterator<Item = &'a Option<String>>,
-) -> &'static str {
-    let mut saw_int = false;
-    let mut saw_float = false;
-    for sample in samples.flatten() {
-        if sample.is_empty() {
-            continue;
-        }
-        if is_integer(sample) {
-            saw_int = true;
-            continue;
-        }
-        if is_float(sample) {
-            saw_float = true;
-            continue;
-        }
-        return "TEXT";
-    }
-    if saw_float {
-        return match engine {
-            EngineKind::Sqlite => "REAL",
-            EngineKind::Postgres => "double precision",
-            EngineKind::Mysql => "DOUBLE",
-            EngineKind::SqlServer => "FLOAT",
-            EngineKind::Redis => "TEXT",
-        };
-    }
-    if saw_int {
-        return match engine {
-            EngineKind::Sqlite => "INTEGER",
-            EngineKind::Postgres | EngineKind::Mysql => "BIGINT",
-            EngineKind::SqlServer => "BIGINT",
-            EngineKind::Redis => "TEXT",
-        };
-    }
-    "TEXT"
-}
-
-fn is_integer(value: &str) -> bool {
-    let digits = value.strip_prefix('-').unwrap_or(value);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-    if digits.len() > 1 && digits.starts_with('0') {
-        return false;
-    }
-    digits.len() <= 18
-}
-
-fn is_float(value: &str) -> bool {
-    let digits = value.strip_prefix('-').unwrap_or(value);
-    let mut parts = digits.split('.');
-    let whole = parts.next().unwrap_or("");
-    let frac = match parts.next() {
-        Some(frac) => frac,
-        None => return false,
-    };
-    parts.next().is_none()
-        && !whole.is_empty()
-        && !frac.is_empty()
-        && whole.bytes().all(|byte| byte.is_ascii_digit())
-        && frac.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn quote_literal(engine: EngineKind, value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\'' => escaped.push_str("''"),
-            '\\' if engine == EngineKind::Mysql => escaped.push_str("\\\\"),
-            _ => escaped.push(ch),
-        }
-    }
-    format!("'{escaped}'")
-}
-
-fn sanitize_ident(raw: &str, index: usize, used: &[String]) -> String {
-    let mut name = String::new();
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            name.push(ch.to_ascii_lowercase());
-        } else if !name.is_empty() && !name.ends_with('_') {
-            name.push('_');
-        }
-    }
-    while name.ends_with('_') {
-        name.pop();
-    }
-    if name.is_empty() || name.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
-        name = format!("col_{index}");
-    }
-    let base = name.clone();
-    let mut candidate = name;
-    let mut suffix = 2u32;
-    while used.iter().any(|existing| existing == &candidate) {
-        candidate = format!("{base}_{suffix}");
-        suffix += 1;
-    }
-    candidate
-}
-
-fn parse_records(text: &str, delimiter: u8) -> Result<Vec<Vec<String>>> {
-    let mut records = Vec::new();
-    let mut record = Vec::new();
-    let mut field = String::new();
-    let mut chars = text.chars().peekable();
-    let mut quoted = false;
-    while let Some(ch) = chars.next() {
-        if quoted {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    field.push('"');
-                } else {
-                    quoted = false;
-                }
-            } else {
-                field.push(ch);
-            }
-            continue;
-        }
-        if ch == '"' && field.is_empty() {
-            quoted = true;
-            continue;
-        }
-        if ch == delimiter as char {
-            record.push(std::mem::take(&mut field));
-            continue;
-        }
-        if ch == '\n' || ch == '\r' {
-            if ch == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            record.push(std::mem::take(&mut field));
-            records.push(std::mem::take(&mut record));
-            continue;
-        }
-        field.push(ch);
-    }
-    if quoted {
-        return Err(Error::msg("A quoted field was not closed"));
-    }
-    if !field.is_empty() || !record.is_empty() {
-        record.push(field);
-        records.push(record);
-    }
-    Ok(records)
-}
 
 #[cfg(test)]
 mod tests {
@@ -799,13 +672,14 @@ mod tests {
         .unwrap();
         let mapping = TableMapping {
             source_label: sheet.source_label,
-            action: ImportAction::Create,
+            action: ImportAction::CreateOrAppend,
             target_table: "People".into(),
             columns: sheet.columns,
             rows: sheet.rows,
+            infer_types: true,
         };
         let script = script_for(EngineKind::Sqlite, "main", &[mapping]).unwrap();
-        assert!(script.text.contains("CREATE TABLE \"people\""));
+        assert!(script.text.contains("CREATE TABLE IF NOT EXISTS \"people\""));
         assert!(script.text.contains("\"name\" TEXT"));
         assert!(script.text.contains("INSERT INTO \"people\""));
         assert!(script.text.contains("'New York'"));
@@ -819,6 +693,7 @@ mod tests {
                 target_table: "people".into(),
                 columns: vec!["name".into()],
                 rows: vec![vec![Some("Ada".into())]],
+                infer_types: true,
             }],
         )
         .unwrap();
@@ -837,10 +712,11 @@ mod tests {
         .unwrap();
         let mapping = TableMapping {
             source_label: sheet.source_label,
-            action: ImportAction::Create,
+            action: ImportAction::CreateOrAppend,
             target_table: "stats".into(),
             columns: sheet.columns,
             rows: sheet.rows,
+            infer_types: true,
         };
         let script = script_for(EngineKind::Postgres, "public", &[mapping]).unwrap();
         assert!(script.text.contains("\"count\" BIGINT"));
