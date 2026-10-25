@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT"
 publish = false
 description = "TableX native database client"
+build = "build.rs"
 
 [[bin]]
 name = "tablex"
@@ -14,6 +15,15 @@ path = "src/main.rs"
 name = "TableX"
 identifier = "com.alphaxlab.tablex"
 short_description = "TableX native database client"
+# cargo-bundle picks the best size from this list / the .icns.
+icon = [
+    "../../assets/icons/TableX.icns",
+    "../../assets/icons/linux/tablex-32.png",
+    "../../assets/icons/linux/tablex-128.png",
+    "../../assets/icons/linux/tablex-256.png",
+    "../../assets/icons/linux/tablex-512.png",
+    "../../assets/icons/appicon-1024.png",
+]
 
 [dependencies]
 eframe = { version = "0.37", features = ["persistence"] }
@@ -21,3 +31,6 @@ tablex-ui = { path = "../../crates/tablex-ui" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { version = "0.3", features = ["NSString", "NSProcessInfo"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

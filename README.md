@@ -1,5 +1,13 @@
 # TableX
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icons/wordmark-dark-transparent.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/icons/wordmark-light-transparent.png">
+    <img alt="TableX" src="assets/icons/wordmark-light-transparent.png" width="360">
+  </picture>
+</p>
+
 TableX is a cross-platform native database client, in the spirit of TablePlus. The desktop window is [egui](https://github.com/emilk/egui) / [eframe](https://github.com/emilk/egui/tree/master/crates/eframe) on wgpu. There is no Electron or webview shell.
 
 See [FEATURES.md](FEATURES.md) for a full inventory of what works in this build.
