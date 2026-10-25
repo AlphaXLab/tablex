@@ -29,7 +29,8 @@ pub use import::{
 };
 pub use import_csv::{parse_csv_text, CsvReader};
 pub use import_plan::{
-    action_setup_sql, create_table_sql, dropped_column_message, infer_column_type, insert_sql,
+    action_setup_sql, create_table_sql, dropped_column_message, implicit_commit_statement,
+    infer_column_type, insert_sql,
     map_column_type, match_table_name, name_for_new_table, page_query_sql, page_table_sql,
     plan_columns, preserve_or_map, preview_query_sql, preview_table_sql, sql_literal, strip_sql,
     stream_table_sql, text_fallback, truncate_table_sql, ddl_inside_transaction, ColumnMapEntry,

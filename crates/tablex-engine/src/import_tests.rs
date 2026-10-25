@@ -1029,6 +1029,71 @@ fn mysql_actions_preserved_types_and_million_rows() {
 }
 
 #[test]
+fn mysql_truncate_failure_restores_the_original_rows() {
+    let Some(live) = try_mysql() else {
+        eprintln!("mysql is not listening; skipping");
+        return;
+    };
+    let table = uniq("keep");
+    exec(
+        &live,
+        1,
+        &format!(
+            "CREATE TABLE {} (id BIGINT, name VARCHAR(40))",
+            quote_table(live.kind, &live.schema, &table)
+        ),
+    );
+    exec(
+        &live,
+        2,
+        &format!(
+            "INSERT INTO {} (id, name) VALUES (1, 'kept')",
+            quote_table(live.kind, &live.schema, &table)
+        ),
+    );
+    let path = std::env::temp_dir().join(format!("{table}.csv"));
+    write_csv(&path, "id,name", &["not-a-number,replacement"]);
+    let reports = finished_reports(&run_import(
+        &live,
+        3,
+        vec![csv_source(
+            &path,
+            &table,
+            ImportAction::TruncateImport,
+            CsvOptions::default(),
+        )],
+        true,
+    ));
+    assert_eq!(reports[0].status, ImportRunStatus::Error, "{}", reports[0].message);
+    assert!(
+        reports[0].message.contains("row 1"),
+        "{}",
+        reports[0].message
+    );
+    assert_eq!(scalar(&live, 4, &count_sql(&live, &table)), "1");
+    assert_eq!(
+        scalar(
+            &live,
+            5,
+            &format!(
+                "SELECT name FROM {}",
+                quote_table(live.kind, &live.schema, &table)
+            )
+        ),
+        "kept"
+    );
+    exec(
+        &live,
+        6,
+        &format!(
+            "DROP TABLE {}",
+            quote_table(live.kind, &live.schema, &table)
+        ),
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn sqlserver_imports_when_the_server_is_up() {
     let Some(live) = try_sqlserver() else {
         eprintln!("sql server is not listening on 1433; generated SQL is tested in tablex-core");

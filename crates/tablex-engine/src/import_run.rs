@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tablex_core::{
-    action_setup_sql, ddl_inside_transaction, dropped_column_message, infer_column_type, insert_sql,
+    action_setup_sql, ddl_inside_transaction, dropped_column_message, implicit_commit_statement,
+    infer_column_type, insert_sql,
     map_column_type, match_table_name, name_for_new_table, page_query_sql, plan_columns,
     preserve_or_map, stream_table_sql, text_fallback, BatchCursor, ColumnInfo,
     ColumnPlan, CsvReader, DatabaseSession, EngineKind, ImportAction, ImportRunStatus,
@@ -263,43 +264,32 @@ async fn import_one(
         }
     };
 
-    let mut txn = if ddl_inside_transaction(engine) {
-        match target.begin().await {
-            Ok(txn) => Some(txn),
-            Err(err) => {
-                return OneOutcome::Failed {
-                    rows: 0,
-                    message: err.to_string(),
-                }
-            }
-        }
-    } else {
-        None
-    };
-    if let Err(message) = exec_statements(&mut txn, target, &setup).await {
-        rollback_quiet(txn.as_mut()).await;
+    // DDL that auto-commits (MySQL CREATE/DROP/TRUNCATE) runs before BEGIN.
+    // DELETE, including MySQL "truncate and import", runs inside the transaction.
+    let (outside, inside) = split_setup(engine, setup);
+    if let Err(message) = exec_on_session(target, &outside).await {
         return OneOutcome::Failed {
             rows: 0,
             message,
         };
     }
-    if txn.is_none() {
-        match target.begin().await {
-            Ok(opened) => txn = Some(opened),
-            Err(err) => {
-                return OneOutcome::Failed {
-                    rows: 0,
-                    message: err.to_string(),
-                }
+    let mut txn = match target.begin().await {
+        Ok(txn) => txn,
+        Err(err) => {
+            return OneOutcome::Failed {
+                rows: 0,
+                message: err.to_string(),
             }
         }
-    }
-    let Some(mut txn) = txn else {
+    };
+    if let Err(message) = exec_on_txn(&mut txn, &inside).await {
+        let _ = txn.rollback().await;
         return OneOutcome::Failed {
             rows: 0,
-            message: "could not open a transaction".into(),
+            message,
         };
-    };
+    }
+    let mut txn = txn;
 
     let mut note = prepared.warning.clone().unwrap_or_default();
     if let Some(dropped) = dropped_column_message(&table_name, &plan.dropped) {
@@ -816,20 +806,40 @@ async fn rollback_savepoint(
         .map_err(|err| err.to_string())
 }
 
-async fn exec_statements(
-    txn: &mut Option<Box<dyn ImportTxn>>,
+fn split_setup(engine: EngineKind, setup: Vec<String>) -> (Vec<String>, Vec<String>) {
+    if ddl_inside_transaction(engine) {
+        return (Vec::new(), setup);
+    }
+    let mut outside = Vec::new();
+    let mut inside = Vec::new();
+    for statement in setup {
+        if implicit_commit_statement(&statement) {
+            outside.push(statement);
+        } else {
+            inside.push(statement);
+        }
+    }
+    (outside, inside)
+}
+
+async fn exec_on_session(
     session: &Arc<dyn DatabaseSession>,
     statements: &[String],
 ) -> Result<(), String> {
     for statement in statements {
-        let result = if let Some(txn) = txn.as_mut() {
-            txn.execute(statement, 1).await
-        } else {
-            session.execute(statement, 1).await
-        };
-        if let Err(err) = result {
-            return Err(err.to_string());
-        }
+        session
+            .execute(statement, 1)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+async fn exec_on_txn(txn: &mut Box<dyn ImportTxn>, statements: &[String]) -> Result<(), String> {
+    for statement in statements {
+        txn.execute(statement, 1)
+            .await
+            .map_err(|err| err.to_string())?;
     }
     Ok(())
 }
@@ -844,12 +854,6 @@ async fn lookup_source(
         .get(&id)
         .cloned()
         .ok_or_else(|| "source is not connected".to_string())
-}
-
-async fn rollback_quiet(txn: Option<&mut Box<dyn ImportTxn>>) {
-    if let Some(txn) = txn {
-        let _ = txn.rollback().await;
-    }
 }
 
 fn cancelled(flag: &AtomicBool) -> bool {

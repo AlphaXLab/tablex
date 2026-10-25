@@ -518,11 +518,28 @@ pub fn drop_table_sql(engine: EngineKind, schema: &str, table: &str) -> Result<S
 pub fn truncate_table_sql(engine: EngineKind, schema: &str, table: &str) -> Result<String> {
     let qualified = qualified_name(engine, schema, table)?;
     match engine {
-        // SQLite has no TRUNCATE. DELETE is transactional, so rollback restores rows.
-        EngineKind::Sqlite => Ok(format!("DELETE FROM {qualified}")),
+        // SQLite has no TRUNCATE. MySQL's TRUNCATE commits on its own, so a
+        // failed import could not put the old rows back. DELETE stays inside
+        // the per-table transaction and rolls back with it.
+        EngineKind::Sqlite | EngineKind::Mysql => Ok(format!("DELETE FROM {qualified}")),
         EngineKind::Redis => Err(Error::msg("Redis has no tables to truncate")),
         _ => Ok(format!("TRUNCATE TABLE {qualified}")),
     }
+}
+
+/// True when this statement commits by itself on engines that auto-commit DDL.
+/// `DELETE` is not in this set, so a MySQL truncate-and-import can roll back.
+pub fn implicit_commit_statement(sql: &str) -> bool {
+    let word = sql
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('(')
+        .to_ascii_lowercase();
+    matches!(
+        word.as_str(),
+        "create" | "drop" | "truncate" | "alter" | "rename"
+    )
 }
 
 pub fn insert_sql(
@@ -997,8 +1014,14 @@ mod tests {
             )
             .unwrap();
             match engine {
-                EngineKind::Sqlite => assert!(truncate[0].starts_with("DELETE FROM"), "{}", truncate[0]),
-                _ => assert!(truncate[0].starts_with("TRUNCATE TABLE"), "{}", truncate[0]),
+                EngineKind::Sqlite | EngineKind::Mysql => {
+                    assert!(truncate[0].starts_with("DELETE FROM"), "{}", truncate[0]);
+                    assert!(!implicit_commit_statement(&truncate[0]), "{}", truncate[0]);
+                }
+                _ => {
+                    assert!(truncate[0].starts_with("TRUNCATE TABLE"), "{}", truncate[0]);
+                    assert!(implicit_commit_statement(&truncate[0]), "{}", truncate[0]);
+                }
             }
             // The existing mixed-case name is not lowercased.
             assert!(

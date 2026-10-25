@@ -788,10 +788,13 @@ impl TableXApp {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Create table/append creates a missing table and otherwise appends. Append data errors when the table is missing. Truncate and Drop rebuild the target. Each table runs in a transaction.",
+                    "Create table/append creates a missing table and otherwise appends. Append data errors when the table is missing. Truncate and import clears the table inside the transaction (DELETE on MySQL, where TRUNCATE would commit immediately) so a failed import restores the original rows. Drop and create cannot be undone on MySQL.",
                 )
                 .color(pal.text_muted)
                 .size(12.0),
+            )
+            .on_hover_text(
+                "Drop and create cannot be undone on MySQL. MySQL commits DROP and CREATE immediately, so rollback only undoes rows inserted after the new table exists.",
             );
         });
     }
