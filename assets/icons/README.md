@@ -31,10 +31,8 @@ Font: Inter SemiBold (Inter variable, wght 640, opsz 32), converted to outlines 
 - favicon.svg (32-px grid art), favicon-32.png, favicon.ico (16/32/48)
 - mark.svg (for light bg), mark-on-dark.svg: mark only, transparent
 - wordmark-dark.svg/.png, wordmark-light.svg/.png (with background); wordmark-*-transparent.svg/.png
-- preview.png: overview sheet
-- src/: generators (build.py builds everything; preview.py builds the preview)
 
-Rebuild: `python3 src/build.py && python3 src/preview.py` (needs cairosvg, fonttools, uharfbuzz, shapely, pillow, icnsutil).
+Design-kit generators (`src/`) are not checked in; rebuild from the original kit if the art changes.
 
 ## App packaging
 - **Runtime / Dock** (`cargo run`): `apps/tablex` loads `tablex-512.png` (fallback `tablex-256.png`) via `ViewportBuilder::with_icon`.
