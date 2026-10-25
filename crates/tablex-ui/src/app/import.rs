@@ -499,27 +499,63 @@ impl TableXApp {
                     widgets::error_banner(ui, error);
                     ui.add_space(8.0);
                 }
-                ui.horizontal(|ui| {
+                // Backgrounds are reserved first, then stretched to the taller
+                // card after both have laid out. Nothing is fed back into the
+                // next frame, so hovering cannot grow the row.
+                let painter = ui.painter().clone();
+                let source_bg = painter.add(egui::Shape::Noop);
+                let target_bg = painter.add(egui::Shape::Noop);
+                let mut source_rect = Rect::NOTHING;
+                let mut target_rect = Rect::NOTHING;
+                let mut arrow_x = 0.0;
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let gap = 44.0;
                     let card_w = ((ui.available_width() - gap) * 0.5).max(240.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(card_w);
-                        self.source_card(
-                            ui,
-                            &mut preview,
-                            &mut connect_source,
-                            &mut refresh_tables,
-                        );
-                    });
+                    source_rect = ui
+                        .vertical(|ui| {
+                            ui.set_width(card_w);
+                            self.source_card(
+                                ui,
+                                &mut preview,
+                                &mut connect_source,
+                                &mut refresh_tables,
+                            );
+                        })
+                        .response
+                        .rect;
                     let (gap_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(gap, 28.0), Sense::hover());
-                    paint_flow_arrow(ui.painter(), gap_rect.center(), pal);
-                    ui.vertical(|ui| {
-                        ui.set_width(card_w);
-                        self.target_card(ui, &mut connect_target);
-                    });
+                        ui.allocate_exact_size(egui::vec2(gap, 1.0), Sense::hover());
+                    arrow_x = gap_rect.center().x;
+                    target_rect = ui
+                        .vertical(|ui| {
+                            ui.set_width(card_w);
+                            self.target_card(ui, &mut connect_target);
+                        })
+                        .response
+                        .rect;
                 });
+                let bottom = source_rect.bottom().max(target_rect.bottom());
+                let stroke = Stroke::new(1.0, pal.separator);
+                for (shape, rect) in [(source_bg, source_rect), (target_bg, target_rect)] {
+                    let stretched =
+                        Rect::from_min_max(rect.min, egui::pos2(rect.max.x, bottom));
+                    painter.set(
+                        shape,
+                        egui::epaint::RectShape::new(
+                            stretched,
+                            CornerRadius::same(theme::RADIUS_LG),
+                            pal.sidebar,
+                            stroke,
+                            StrokeKind::Inside,
+                        ),
+                    );
+                }
+                paint_flow_arrow(
+                    ui.painter(),
+                    egui::pos2(arrow_x, (source_rect.top() + bottom) * 0.5),
+                    pal,
+                );
                 ui.add_space(14.0);
                 self.mapping_grid(ui);
             });
@@ -847,7 +883,7 @@ impl TableXApp {
         refresh_tables: &mut bool,
     ) {
         let pal = theme::palette(ui.visuals().dark_mode);
-        card(ui, pal, |ui| {
+        card(ui, |ui| {
             section_title(ui, Icon::Table, "Source", pal);
             ui.add_space(8.0);
             let mut kind = self.import.source_kind;
@@ -1109,7 +1145,7 @@ impl TableXApp {
 
     fn target_card(&mut self, ui: &mut egui::Ui, connect_target: &mut bool) {
         let pal = theme::palette(ui.visuals().dark_mode);
-        card(ui, pal, |ui| {
+        card(ui, |ui| {
             section_title(ui, Icon::Import, "Target", pal);
             ui.add_space(8.0);
             field_label(ui, "Connection", pal);
@@ -1175,17 +1211,9 @@ impl TableXApp {
             ui.checkbox(
                 &mut self.import.rollback_on_error,
                 "Rollback table on error",
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Create table/append creates a missing table and otherwise appends. Append data errors when the table is missing. Truncate and import clears the table inside the transaction (DELETE on MySQL, where TRUNCATE would commit immediately) so a failed import restores the original rows. Drop and create cannot be undone on MySQL.",
-                )
-                .color(pal.text_muted)
-                .size(12.0),
             )
             .on_hover_text(
-                "Drop and create cannot be undone on MySQL. MySQL commits DROP and CREATE immediately, so rollback only undoes rows inserted after the new table exists.",
+                "Create or append keeps existing rows. Append errors if the table is missing. Truncate and import clears rows inside the transaction (DELETE on MySQL, where TRUNCATE would commit immediately) so a failed import restores them. Drop and create cannot be undone on MySQL.",
             );
         });
     }
@@ -2510,11 +2538,10 @@ fn clock_now() -> String {
     )
 }
 
-fn card(ui: &mut egui::Ui, pal: Palette, body: impl FnOnce(&mut egui::Ui)) {
+/// Inner padding for an import card. The fill and border are painted by the
+/// row so both cards share one height.
+fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
-        .fill(pal.sidebar)
-        .stroke(Stroke::new(1.0, pal.separator))
-        .corner_radius(theme::RADIUS_LG)
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, body);
 }
