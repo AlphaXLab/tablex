@@ -1,5 +1,6 @@
 fn main() -> eframe::Result {
-    // macOS menu bar / Dock name: binary is `tablex`, display name must be TableX.
+    // macOS menu bar / Dock name helpers. The bold app-menu title still comes from
+    // CFBundleName (TableX.app) or the executable name (bare `tablex` → "tablex").
     #[cfg(target_os = "macos")]
     macos::set_process_name("TableX");
 
@@ -13,19 +14,20 @@ fn main() -> eframe::Result {
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
-    // Traffic lights sit IN the toolbar row (unified title bar). Win/Linux keep
-    // normal window decorations.
+    // Unified title bar: content draws edge-to-edge; traffic lights sit in our 40pt
+    // toolbar. egui-winit maps titlebar_shown(false) → titlebarAppearsTransparent.
+    // On macOS 26 Tahoe that flag alone is not enough — see macos::enforce_unified_chrome.
     #[cfg(target_os = "macos")]
     let viewport = viewport
         .with_fullsize_content_view(true)
-        .with_titlebar_shown(false) // transparent titlebar → content draws behind lights
+        .with_titlebar_shown(false)
         .with_title_shown(false)
         .with_titlebar_buttons_shown(true);
     options.viewport = viewport;
     eframe::run_native(
         "TableX",
         options,
-        Box::new(|cc| Ok(Box::new(tablex_ui::TableXApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(HostedApp::new(cc)))),
     )
 }
 
@@ -39,15 +41,43 @@ fn load_app_icon() -> Option<eframe::egui::IconData> {
         .ok()
 }
 
-/// Set `NSProcessInfo` process name so the app menu reads "TableX" under `cargo run`.
-#[cfg(target_os = "macos")]
-mod macos {
-    use objc2_foundation::{NSProcessInfo, NSString};
+/// Thin host so we can re-apply AppKit chrome after each egui frame on macOS.
+/// `tablex-ui` forbids `unsafe`, so the objc2 title-bar fix lives here.
+struct HostedApp {
+    inner: tablex_ui::TableXApp,
+}
 
-    pub fn set_process_name(name: &str) {
-        // AppKit entry point so the menu bar shows "TableX" under `cargo run`.
-        let info = NSProcessInfo::processInfo();
-        let name = NSString::from_str(name);
-        info.setProcessName(&name);
+impl HostedApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self {
+            inner: tablex_ui::TableXApp::new(cc),
+        }
     }
 }
+
+impl eframe::App for HostedApp {
+    fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
+        self.inner.ui(ui, frame);
+        #[cfg(target_os = "macos")]
+        macos::enforce_unified_chrome(frame);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.inner.save(storage);
+    }
+
+    fn auto_save_interval(&self) -> std::time::Duration {
+        self.inner.auto_save_interval()
+    }
+
+    fn clear_color(&self, visuals: &eframe::egui::Visuals) -> [f32; 4] {
+        self.inner.clear_color(visuals)
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        self.inner.persist_egui_memory()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos;
