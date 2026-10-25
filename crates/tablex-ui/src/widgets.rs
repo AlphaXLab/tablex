@@ -173,13 +173,35 @@ pub fn wide_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response
     response
 }
 
-pub fn logo(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, CornerRadius::same(18), theme::hex(0xf08a24));
-    let inner = rect.shrink(rect.width() * 0.22);
-    let stroke = Stroke::new(2.4, Color32::WHITE);
-    painter.rect_stroke(inner, CornerRadius::same(3), stroke, StrokeKind::Inside);
-    painter.hline(inner.x_range(), inner.top() + inner.height() * 0.34, stroke);
-    painter.hline(inner.x_range(), inner.top() + inner.height() * 0.67, stroke);
+/// Brand mark for the welcome panel — TableX Grid X app icon.
+pub fn logo(ui: &mut egui::Ui, rect: Rect) {
+    let texture = brand_logo_texture(ui.ctx());
+    ui.painter().image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+fn brand_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let key = egui::Id::unique(egui::IdSalt::new("tablex-brand-logo"));
+    if let Some(tex) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(key)) {
+        return tex;
+    }
+    // Squircle app icon (transparent outside); 256 is sharp at the ~84 pt welcome size.
+    const PNG: &[u8] = include_bytes!("../../../assets/icons/tablex-256.png");
+    let image = match eframe::icon_data::from_png_bytes(PNG) {
+        Ok(icon) => egui::ColorImage::from(&icon),
+        Err(_) => egui::ColorImage::new([1, 1], vec![theme::hex(0x2dd4bf)]),
+    };
+    let tex = ctx.load_texture(
+        "tablex-brand-logo",
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|data| data.insert_temp(key, tex.clone()));
+    tex
 }
 
 pub fn empty_mark(painter: &egui::Painter, center: egui::Pos2, pal: Palette) {

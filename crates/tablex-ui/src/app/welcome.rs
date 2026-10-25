@@ -45,7 +45,7 @@ impl TableXApp {
         let width = ui.available_width();
         let (band, _) = ui.allocate_exact_size(egui::vec2(width, 108.0), Sense::hover());
         let logo = egui::Rect::from_center_size(band.center(), egui::vec2(84.0, 84.0));
-        widgets::logo(ui.painter(), logo);
+        widgets::logo(ui, logo);
 
         ui.add_space(theme::SPACE_4);
         ui.vertical_centered(|ui| {
