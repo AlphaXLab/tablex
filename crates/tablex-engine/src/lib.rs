@@ -6,14 +6,21 @@
 
 #![forbid(unsafe_code)]
 
+mod import_run;
+
+#[cfg(test)]
+mod import_tests;
+
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use tablex_core::{
-    qualified_name, sheet_from_cells, CellValue, ConnectionConfig, DatabaseSession, EngineKind,
-    ParsedSheet, RelationInfo, SchemaInfo, StatementOutcome, IMPORT_ROW_CAP,
+    preview_query_sql, preview_table_sql, sheet_from_cells, CellValue, ConnectionConfig,
+    CsvOptions, DatabaseSession, EngineKind, ImportSourceReport, ImportSourceSpec, ParsedSheet,
+    RelationInfo, SchemaInfo, StatementOutcome, IMPORT_PREVIEW_ROWS,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
@@ -72,10 +79,19 @@ pub enum EngineEvent {
         request_id: u64,
         sheets: Vec<ParsedSheet>,
     },
+    ImportProgress {
+        request_id: u64,
+        source_index: usize,
+        status: tablex_core::ImportRunStatus,
+        rows_read: u64,
+        rows_written: u64,
+        message: String,
+    },
     ImportFinished {
         request_id: u64,
         statements: usize,
         elapsed_ms: u128,
+        per_source: Vec<ImportSourceReport>,
     },
     ImportFailed {
         request_id: u64,
@@ -118,8 +134,7 @@ enum Job {
     PreviewCsv {
         request_id: u64,
         paths: Vec<String>,
-        delimiter: Option<u8>,
-        has_header: bool,
+        options: CsvOptions,
     },
     PreviewQuery {
         request_id: u64,
@@ -137,12 +152,19 @@ enum Job {
         connection_id: Uuid,
         statements: Vec<String>,
     },
+    RunImport {
+        job: import_run::ImportJob,
+    },
+    CancelImport {
+        request_id: u64,
+    },
 }
 
 pub struct EngineHandle {
     tx: Option<UnboundedSender<Job>>,
     events: Arc<Mutex<Vec<EngineEvent>>>,
     thread: Option<JoinHandle<()>>,
+    cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
 }
 
 impl EngineHandle {
@@ -150,14 +172,17 @@ impl EngineHandle {
         let (tx, rx) = unbounded_channel();
         let events = Arc::new(Mutex::new(Vec::new()));
         let events_worker = Arc::clone(&events);
+        let cancels = Arc::new(Mutex::new(HashMap::new()));
+        let cancels_worker = Arc::clone(&cancels);
         let thread = thread::Builder::new()
             .name("tablex-db".into())
-            .spawn(move || worker(rx, events_worker))
+            .spawn(move || worker(rx, events_worker, cancels_worker))
             .expect("spawn tablex database thread");
         Self {
             tx: Some(tx),
             events,
             thread: Some(thread),
+            cancels,
         }
     }
 
@@ -236,11 +261,17 @@ impl EngineHandle {
         delimiter: Option<u8>,
         has_header: bool,
     ) {
+        let mut options = CsvOptions::default();
+        options.delimiter = delimiter;
+        options.has_header = has_header;
+        self.preview_csv_with(request_id, paths, options);
+    }
+
+    pub fn preview_csv_with(&self, request_id: u64, paths: Vec<String>, options: CsvOptions) {
         self.send(Job::PreviewCsv {
             request_id,
             paths,
-            delimiter,
-            has_header,
+            options,
         });
     }
 
@@ -280,6 +311,39 @@ impl EngineHandle {
         });
     }
 
+    pub fn run_import(
+        &self,
+        request_id: u64,
+        target_connection_id: Uuid,
+        schema: impl Into<String>,
+        sources: Vec<ImportSourceSpec>,
+        rollback_on_error: bool,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.cancels.lock() {
+            guard.insert(request_id, Arc::clone(&cancel));
+        }
+        self.send(Job::RunImport {
+            job: import_run::ImportJob {
+                request_id,
+                target_connection_id,
+                schema: schema.into(),
+                sources,
+                rollback_on_error,
+                cancel,
+            },
+        });
+    }
+
+    pub fn cancel_import(&self, request_id: u64) {
+        if let Ok(guard) = self.cancels.lock() {
+            if let Some(flag) = guard.get(&request_id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        self.send(Job::CancelImport { request_id });
+    }
+
     pub fn drain(&self) -> Vec<EngineEvent> {
         let mut guard = match self.events.lock() {
             Ok(guard) => guard,
@@ -304,7 +368,11 @@ impl Drop for EngineHandle {
     }
 }
 
-fn worker(mut rx: UnboundedReceiver<Job>, events: Arc<Mutex<Vec<EngineEvent>>>) {
+fn worker(
+    mut rx: UnboundedReceiver<Job>,
+    events: Arc<Mutex<Vec<EngineEvent>>>,
+    cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("tablex-tokio")
@@ -316,8 +384,9 @@ fn worker(mut rx: UnboundedReceiver<Job>, events: Arc<Mutex<Vec<EngineEvent>>>) 
         while let Some(job) = rx.recv().await {
             let sessions = Arc::clone(&sessions);
             let events = Arc::clone(&events);
+            let cancels = Arc::clone(&cancels);
             tokio::spawn(async move {
-                dispatch(job, sessions, events).await;
+                dispatch(job, sessions, events, cancels).await;
             });
         }
     });
@@ -417,6 +486,7 @@ async fn dispatch(
     job: Job,
     sessions: Arc<tokio::sync::Mutex<HashMap<Uuid, Arc<dyn DatabaseSession>>>>,
     events: Arc<Mutex<Vec<EngineEvent>>>,
+    cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
 ) {
     match job {
         Job::Connect { config, seed_demo } => {
@@ -595,8 +665,7 @@ async fn dispatch(
         Job::PreviewCsv {
             request_id,
             paths,
-            delimiter,
-            has_header,
+            options,
         } => {
             if paths.is_empty() {
                 push_import_error(&events, request_id, "Add at least one CSV path".into());
@@ -604,11 +673,8 @@ async fn dispatch(
             }
             let mut sheets = Vec::new();
             for path in paths {
-                match tablex_core::read_delimited_file(
-                    std::path::Path::new(&path),
-                    delimiter,
-                    has_header,
-                ) {
+                match tablex_core::read_delimited_file_with(std::path::Path::new(&path), &options)
+                {
                     Ok(sheet) => sheets.push(sheet),
                     Err(err) => {
                         push_import_error(&events, request_id, format!("{path}: {err}"));
@@ -624,7 +690,22 @@ async fn dispatch(
             sql,
             label,
         } => match lookup(&sessions, connection_id).await {
-            Ok(session) => match session.execute(&sql, IMPORT_ROW_CAP as u64).await {
+            Ok(session) => {
+                let limited = match preview_query_sql(
+                    session.engine(),
+                    &sql,
+                    IMPORT_PREVIEW_ROWS as u64 + 1,
+                ) {
+                    Ok(sql) => sql,
+                    Err(err) => {
+                        push_import_error(&events, request_id, err.to_string());
+                        return;
+                    }
+                };
+                match session
+                    .execute(&limited, IMPORT_PREVIEW_ROWS as u64 + 1)
+                    .await
+                {
                 Ok(outcome) => match outcome.result {
                     Some(set) => {
                         let sheet = sheet_from_result(&label, set);
@@ -643,7 +724,8 @@ async fn dispatch(
                     ),
                 },
                 Err(err) => push_import_error(&events, request_id, err.to_string()),
-            },
+                }
+            }
             Err(message) => push_import_error(&events, request_id, message),
         },
         Job::PreviewTables {
@@ -659,14 +741,22 @@ async fn dispatch(
                 Ok(session) => {
                     let mut sheets = Vec::new();
                     for (schema, table) in tables {
-                        let sql = match qualified_name(session.engine(), &schema, &table) {
-                            Ok(name) => format!("SELECT * FROM {name} LIMIT {IMPORT_ROW_CAP}"),
+                        let sql = match preview_table_sql(
+                            session.engine(),
+                            &schema,
+                            &table,
+                            IMPORT_PREVIEW_ROWS as u64 + 1,
+                        ) {
+                            Ok(sql) => sql,
                             Err(err) => {
                                 push_import_error(&events, request_id, err.to_string());
                                 return;
                             }
                         };
-                        match session.execute(&sql, IMPORT_ROW_CAP as u64).await {
+                        match session
+                            .execute(&sql, IMPORT_PREVIEW_ROWS as u64 + 1)
+                            .await
+                        {
                             Ok(outcome) => {
                                 let Some(set) = outcome.result else {
                                     push_import_error(
@@ -717,10 +807,25 @@ async fn dispatch(
                             request_id,
                             statements: statements.len(),
                             elapsed_ms: started.elapsed().as_millis(),
+                            per_source: Vec::new(),
                         },
                     );
                 }
                 Err(message) => push_import_error(&events, request_id, message),
+            }
+        }
+        Job::RunImport { job } => {
+            let request_id = job.request_id;
+            import_run::run_import(job, sessions, Arc::clone(&events)).await;
+            if let Ok(mut guard) = cancels.lock() {
+                guard.remove(&request_id);
+            }
+        }
+        Job::CancelImport { request_id } => {
+            if let Ok(guard) = cancels.lock() {
+                if let Some(flag) = guard.get(&request_id) {
+                    flag.store(true, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -743,7 +848,7 @@ fn sheet_from_result(label: &str, set: tablex_core::ResultSet) -> ParsedSheet {
     sheet_from_cells(label, columns, rows, set.truncated)
 }
 
-async fn lookup(
+pub(crate) async fn lookup(
     sessions: &tokio::sync::Mutex<HashMap<Uuid, Arc<dyn DatabaseSession>>>,
     connection_id: Uuid,
 ) -> std::result::Result<Arc<dyn DatabaseSession>, String> {
@@ -755,7 +860,7 @@ async fn lookup(
         .ok_or_else(|| "not connected".to_string())
 }
 
-fn push(events: &Mutex<Vec<EngineEvent>>, event: EngineEvent) {
+pub(crate) fn push(events: &Mutex<Vec<EngineEvent>>, event: EngineEvent) {
     let mut guard = match events.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -942,10 +1047,11 @@ mod tests {
         );
         let mapping = tablex_core::TableMapping {
             source_label: sheets[0].source_label.clone(),
-            action: tablex_core::ImportAction::Create,
+            action: tablex_core::ImportAction::CreateOrAppend,
             target_table: "cities".into(),
             columns: sheets[0].columns.clone(),
             rows: sheets[0].rows.clone(),
+            infer_types: true,
         };
         let script =
             tablex_core::script_for(tablex_core::EngineKind::Sqlite, "main", &[mapping]).unwrap();

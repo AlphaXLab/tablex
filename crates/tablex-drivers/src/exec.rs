@@ -1,8 +1,13 @@
+use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use sqlx::pool::Pool;
 use sqlx::{Encode, Executor, IntoArguments, Type};
+use tokio::sync::mpsc;
 
-use tablex_core::{ColumnInfo, Error, Result, ResultSet, StatementOutcome};
+use tablex_core::{
+    BatchCursor, CellValue, ColumnInfo, Error, ImportTxn, Result, ResultBatch, ResultSet,
+    StatementOutcome,
+};
 
 use crate::decode;
 
@@ -42,9 +47,25 @@ where
     DB: sqlx::Database,
     for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
     DB::QueryResult: RowsAffected,
-    F: Fn(&DB::Row) -> Vec<tablex_core::CellValue>,
+    F: Fn(&DB::Row) -> Vec<CellValue>,
 {
-    let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).fetch_many(pool);
+    run_sql_on(pool, sql, max_rows, secret, decode_row).await
+}
+
+pub async fn run_sql_on<'e, DB, E, F>(
+    executor: E,
+    sql: &str,
+    max_rows: u64,
+    secret: &str,
+    decode_row: F,
+) -> Result<StatementOutcome>
+where
+    DB: sqlx::Database,
+    E: Executor<'e, Database = DB>,
+    DB::QueryResult: RowsAffected,
+    F: Fn(&DB::Row) -> Vec<CellValue>,
+{
+    let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).fetch_many(executor);
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     let mut affected = 0u64;
@@ -229,4 +250,171 @@ fn first_keyword(sql: &str) -> Option<String> {
 
 pub fn bind_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+pub fn cells_to_options(cells: Vec<CellValue>) -> Vec<Option<String>> {
+    cells
+        .into_iter()
+        .map(|cell| match cell {
+            CellValue::Null => None,
+            CellValue::Text(text) => Some(text),
+        })
+        .collect()
+}
+
+struct ChannelCursor {
+    rx: mpsc::Receiver<Result<Option<ResultBatch>>>,
+}
+
+#[async_trait]
+impl BatchCursor for ChannelCursor {
+    async fn next_batch(&mut self) -> Result<Option<ResultBatch>> {
+        match self.rx.recv().await {
+            Some(item) => item,
+            None => Ok(None),
+        }
+    }
+}
+
+/// Stream `sql` from a dedicated pool connection. Dropping the cursor stops the read.
+pub fn spawn_stream<DB, F>(
+    pool: Pool<DB>,
+    sql: String,
+    batch_rows: usize,
+    secret: String,
+    decode_row: F,
+) -> Box<dyn BatchCursor>
+where
+    DB: sqlx::Database + Send + 'static,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    F: Fn(&DB::Row) -> Vec<CellValue> + Send + Sync + 'static,
+{
+    let (tx, rx) = mpsc::channel(1);
+    let batch_rows = batch_rows.max(1);
+    tokio::spawn(async move {
+        let result = stream_loop(&pool, &sql, batch_rows, &secret, &decode_row, &tx).await;
+        if let Err(err) = result {
+            let _ = tx.send(Err(err)).await;
+        }
+    });
+    Box::new(ChannelCursor { rx })
+}
+
+async fn stream_loop<DB, F>(
+    pool: &Pool<DB>,
+    sql: &str,
+    batch_rows: usize,
+    secret: &str,
+    decode_row: &F,
+    tx: &mpsc::Sender<Result<Option<ResultBatch>>>,
+) -> Result<()>
+where
+    DB: sqlx::Database,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    F: Fn(&DB::Row) -> Vec<CellValue> + Send + Sync,
+{
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|err| sql_err(err, secret))?;
+    let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
+    let mut columns = Vec::new();
+    let mut rows = Vec::new();
+    loop {
+        let item = match stream.try_next().await {
+            Ok(item) => item,
+            Err(err) => return Err(sql_err(err, secret)),
+        };
+        let Some(row) = item else {
+            break;
+        };
+        if columns.is_empty() {
+            columns = crate::decode::columns_of(&row);
+        }
+        rows.push(cells_to_options(decode_row(&row)));
+        if rows.len() >= batch_rows {
+            let batch = ResultBatch {
+                columns: columns.clone(),
+                rows: std::mem::take(&mut rows),
+            };
+            if tx.send(Ok(Some(batch))).await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+    if !rows.is_empty() {
+        let batch = ResultBatch { columns, rows };
+        if tx.send(Ok(Some(batch))).await.is_err() {
+            return Ok(());
+        }
+    }
+    let _ = tx.send(Ok(None)).await;
+    Ok(())
+}
+
+struct SqlxTxn<DB, F>
+where
+    DB: sqlx::Database,
+{
+    tx: Option<sqlx::Transaction<'static, DB>>,
+    secret: String,
+    decode_row: F,
+}
+
+pub async fn begin_sqlx<DB, F>(
+    pool: &Pool<DB>,
+    secret: &str,
+    decode_row: F,
+) -> Result<Box<dyn ImportTxn>>
+where
+    DB: sqlx::Database + Send + 'static,
+    DB::QueryResult: RowsAffected + Send + 'static,
+    // sqlx 0.9 does not implement Executor for Transaction. Queries run on the
+    // connection the transaction derefs to, which is the same pooled connection.
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    F: Fn(&DB::Row) -> Vec<CellValue> + Send + Sync + 'static,
+{
+    let tx = pool.begin().await.map_err(|err| sql_err(err, secret))?;
+    Ok(Box::new(SqlxTxn {
+        tx: Some(tx),
+        secret: secret.to_string(),
+        decode_row,
+    }))
+}
+
+#[async_trait]
+impl<DB, F> ImportTxn for SqlxTxn<DB, F>
+where
+    DB: sqlx::Database + Send + 'static,
+    DB::QueryResult: RowsAffected + Send + 'static,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    F: Fn(&DB::Row) -> Vec<CellValue> + Send + Sync + 'static,
+{
+    async fn execute(&mut self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        let Some(tx) = self.tx.as_mut() else {
+            return Err(Error::msg("transaction already finished"));
+        };
+        let secret = self.secret.clone();
+        // `&mut **tx` is `&mut Connection`. The transaction wrapper itself is
+        // not an Executor in sqlx 0.9.
+        run_sql_on(&mut **tx, sql, max_rows, &secret, &self.decode_row).await
+    }
+
+    async fn commit(&mut self) -> Result<()> {
+        if let Some(tx) = self.tx.take() {
+            tx.commit()
+                .await
+                .map_err(|err| sql_err(err, &self.secret))?;
+        }
+        Ok(())
+    }
+
+    async fn rollback(&mut self) -> Result<()> {
+        if let Some(tx) = self.tx.take() {
+            tx.rollback()
+                .await
+                .map_err(|err| sql_err(err, &self.secret))?;
+        }
+        Ok(())
+    }
 }

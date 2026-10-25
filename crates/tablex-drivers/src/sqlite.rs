@@ -194,6 +194,28 @@ impl DatabaseSession for SqliteSession {
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
         exec::run_sql(&self.pool, sql, max_rows.max(1), "", decode_row).await
     }
+
+    async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
+        self.relation_columns(schema, table).await
+    }
+
+    async fn begin(&self) -> Result<Box<dyn tablex_core::ImportTxn>> {
+        exec::begin_sqlx(&self.pool, "", decode_row).await
+    }
+
+    async fn query_batches(
+        &self,
+        sql: &str,
+        batch_rows: u64,
+    ) -> Result<Box<dyn tablex_core::BatchCursor>> {
+        Ok(exec::spawn_stream(
+            self.pool.clone(),
+            sql.to_string(),
+            batch_rows.max(1) as usize,
+            String::new(),
+            decode_row,
+        ))
+    }
 }
 
 #[cfg(test)]

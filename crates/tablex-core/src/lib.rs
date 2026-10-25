@@ -9,6 +9,8 @@ mod config;
 mod driver;
 mod error;
 mod import;
+mod import_csv;
+mod import_plan;
 mod quote;
 mod result;
 mod store;
@@ -18,12 +20,23 @@ pub use config::{
     ConnectionConfig, EngineKind, Environment, PasswordStorage, SshAuthMethod, SslMode,
     StatusColor,
 };
-pub use driver::DatabaseSession;
+pub use driver::{BatchCursor, DatabaseSession, ImportTxn, ResultBatch};
 pub use error::{format_connect_error, redact_secret, ConnectErrorDisplay, Error, Result};
 pub use import::{
-    detect_delimiter, parse_delimited, read_delimited_file, script_for, sheet_from_cells,
-    split_sql_dump, split_statements, ImportAction, ImportScript, ParsedSheet, SourceKind, SqlPiece,
-    TableMapping, IMPORT_ROW_CAP,
+    detect_delimiter, parse_delimited, read_delimited_file, read_delimited_file_with, script_for,
+    sheet_from_cells,
+    split_sql_dump, split_statements, ImportScript, ParsedSheet, SourceKind, SqlPiece, TableMapping,
+};
+pub use import_csv::{parse_csv_text, CsvReader};
+pub use import_plan::{
+    action_setup_sql, create_table_sql, dropped_column_message, implicit_commit_statement,
+    infer_column_type, insert_sql,
+    map_column_type, match_table_name, name_for_new_table, page_query_sql, page_table_sql,
+    plan_columns, preserve_or_map, preview_query_sql, preview_table_sql, sql_literal, strip_sql,
+    stream_table_sql, text_fallback, truncate_table_sql, ddl_inside_transaction, ColumnMapEntry,
+    ColumnPlan, CsvOptions,
+    ImportAction, ImportRunStatus, ImportSourceReport, ImportSourceSpec, SourceRef,
+    IMPORT_BATCH_ROWS, IMPORT_INFER_ROWS, IMPORT_PREVIEW_ROWS,
 };
 pub use quote::{qualified_name, quote_ident, select_page_sql};
 pub use result::{

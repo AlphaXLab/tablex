@@ -5,7 +5,8 @@ use eframe::egui::{
     StrokeKind,
 };
 use tablex_core::{
-    script_for, split_statements, ImportAction, ParsedSheet, RelationKind, SourceKind, TableMapping,
+    script_for, CsvOptions, ImportAction, ImportRunStatus, ImportSourceSpec, ParsedSheet,
+    RelationKind, SourceKind, SourceRef, TableMapping,
 };
 use uuid::Uuid;
 
@@ -77,12 +78,20 @@ struct UiMapping {
     rows: Vec<Vec<Option<String>>>,
     preview: String,
     included: bool,
+    origin: SourceRef,
+    run_status: Option<ImportRunStatus>,
+    rows_written: u64,
+    run_message: String,
 }
 
 pub(super) struct ImportState {
     source_kind: SourceKind,
     delimiter: DelimiterChoice,
     has_header: bool,
+    empty_as_null: bool,
+    trim_fields: bool,
+    infer_types: bool,
+    rollback_on_error: bool,
     csv_paths: String,
     source_connection: Option<Uuid>,
     db_mode: DbMode,
@@ -95,11 +104,14 @@ pub(super) struct ImportState {
     error: Option<String>,
     status: String,
     busy: bool,
+    importing: bool,
     connecting: bool,
     awaiting_schemas: bool,
     request: u64,
     /// When set, the first preview appends into this table.
     preferred_table: Option<String>,
+    /// Origins for the preview that is in flight, in sheet order.
+    pending_origins: Vec<SourceRef>,
 }
 
 impl Default for ImportState {
@@ -108,6 +120,10 @@ impl Default for ImportState {
             source_kind: SourceKind::Csv,
             delimiter: DelimiterChoice::Auto,
             has_header: true,
+            empty_as_null: false,
+            trim_fields: false,
+            infer_types: true,
+            rollback_on_error: true,
             csv_paths: String::new(),
             source_connection: None,
             db_mode: DbMode::Tables,
@@ -120,10 +136,12 @@ impl Default for ImportState {
             error: None,
             status: "Choose a source, then preview it.".into(),
             busy: false,
+            importing: false,
             connecting: false,
             awaiting_schemas: false,
             request: 0,
             preferred_table: None,
+            pending_origins: Vec::new(),
         }
     }
 }
@@ -212,6 +230,7 @@ impl TableXApp {
         let mut preview = false;
         let mut generate = false;
         let mut run = false;
+        let mut stop = false;
         let mut connect_source = false;
         let mut connect_target = false;
         let mut refresh_tables = false;
@@ -245,7 +264,11 @@ impl TableXApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if accent_button(ui, Icon::Play, "Run").clicked() {
+                        if self.import.importing {
+                            if accent_button(ui, Icon::CircleX, "Stop").clicked() {
+                                stop = true;
+                            }
+                        } else if accent_button(ui, Icon::Play, "Run").clicked() {
                             run = true;
                         }
                         if quiet_button(ui, Icon::Query, "Generate script").clicked() {
@@ -342,6 +365,9 @@ impl TableXApp {
         if run {
             self.import_run();
         }
+        if stop {
+            self.import_stop();
+        }
     }
 
     pub(super) fn import_on_ready(&mut self, request_id: u64, sheets: Vec<ParsedSheet>) {
@@ -365,13 +391,81 @@ impl TableXApp {
         request_id: u64,
         statements: usize,
         elapsed_ms: u128,
+        per_source: &[tablex_core::ImportSourceReport],
     ) {
         if request_id != self.import.request {
             return;
         }
         self.import.busy = false;
+        self.import.importing = false;
         self.import.error = None;
-        self.import.status = format!("Imported {statements} statements in {elapsed_ms} ms.");
+        let failed = per_source
+            .iter()
+            .any(|source| source.status == ImportRunStatus::Error);
+        self.import.status = if per_source.is_empty() {
+            format!("Imported {statements} statements in {elapsed_ms} ms.")
+        } else {
+            let rows: u64 = per_source.iter().map(|source| source.rows_written).sum();
+            let bad = per_source
+                .iter()
+                .filter(|source| source.status == ImportRunStatus::Error)
+                .count();
+            if bad == 0 {
+                format!("Imported {rows} rows in {elapsed_ms} ms.")
+            } else {
+                format!("Imported {rows} rows in {elapsed_ms} ms. {bad} source(s) failed.")
+            }
+        };
+        if failed {
+            let detail = per_source
+                .iter()
+                .filter(|source| source.status == ImportRunStatus::Error)
+                .map(|source| source.message.clone())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !detail.is_empty() {
+                self.import.error = Some(detail);
+            }
+        }
+        self.status = self.import.status.clone();
+    }
+
+    pub(super) fn import_on_progress(
+        &mut self,
+        request_id: u64,
+        source_index: usize,
+        status: ImportRunStatus,
+        rows_written: u64,
+        message: &str,
+    ) {
+        if request_id != self.import.request {
+            return;
+        }
+        let Some(mapping) = self
+            .import
+            .mappings
+            .iter_mut()
+            .filter(|row| row.included)
+            .nth(source_index)
+        else {
+            return;
+        };
+        mapping.run_status = Some(status);
+        mapping.rows_written = rows_written;
+        if !message.is_empty() {
+            mapping.run_message = message.to_string();
+        }
+        self.import.status = match status {
+            ImportRunStatus::Queued => format!("Queued {}", mapping.source_label),
+            ImportRunStatus::Running => {
+                format!("Running {} · {rows_written} rows written", mapping.source_label)
+            }
+            ImportRunStatus::Done => {
+                format!("Done {} · {rows_written} rows", mapping.source_label)
+            }
+            ImportRunStatus::Error => format!("Error in {}", mapping.source_label),
+            ImportRunStatus::Cancelled => "Import cancelled".into(),
+        };
         self.status = self.import.status.clone();
     }
 
@@ -380,6 +474,7 @@ impl TableXApp {
             return;
         }
         self.import.busy = false;
+        self.import.importing = false;
         self.import.error = Some(message.clone());
         self.import.status = message;
     }
@@ -523,6 +618,9 @@ impl TableXApp {
         self.import.delimiter = delimiter;
         ui.add_space(8.0);
         ui.checkbox(&mut self.import.has_header, "Has header row");
+        ui.checkbox(&mut self.import.empty_as_null, "Empty values as NULL");
+        ui.checkbox(&mut self.import.trim_fields, "Trim whitespace");
+        ui.checkbox(&mut self.import.infer_types, "Infer column types");
         ui.add_space(10.0);
         if quiet_button(ui, Icon::Search, "Preview source").clicked() {
             *preview = true;
@@ -683,12 +781,20 @@ impl TableXApp {
                 self.import.target_schema = schema;
             }
             ui.add_space(10.0);
+            ui.checkbox(
+                &mut self.import.rollback_on_error,
+                "Rollback table on error",
+            );
+            ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Create table builds a new table. Append rows inserts into a table that already exists. Set the action on each row below.",
+                    "Create table/append creates a missing table and otherwise appends. Append data errors when the table is missing. Truncate and import clears the table inside the transaction (DELETE on MySQL, where TRUNCATE would commit immediately) so a failed import restores the original rows. Drop and create cannot be undone on MySQL.",
                 )
                 .color(pal.text_muted)
                 .size(12.0),
+            )
+            .on_hover_text(
+                "Drop and create cannot be undone on MySQL. MySQL commits DROP and CREATE immediately, so rollback only undoes rows inserted after the new table exists.",
             );
         });
     }
@@ -775,6 +881,7 @@ impl TableXApp {
                     let source = self.import.mappings[index].source_label.clone();
                     let preview = self.import.mappings[index].preview.clone();
                     let columns = self.import.mappings[index].columns.join(", ");
+                    let status = status_text(&self.import.mappings[index]);
                     let width = ui.available_width();
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 32.0), Sense::hover());
                     if index % 2 == 1 {
@@ -795,25 +902,19 @@ impl TableXApp {
                         labeled_clip(ui, &source, 150.0, pal.text);
                         egui::ComboBox::from_id_salt(("import-action", index))
                             .selected_text(action.label())
-                            .width(132.0)
+                            .width(168.0)
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut action,
-                                    ImportAction::Create,
-                                    "Create table",
-                                );
-                                ui.selectable_value(
-                                    &mut action,
-                                    ImportAction::Append,
-                                    "Append rows",
-                                );
+                                for option in ImportAction::all() {
+                                    ui.selectable_value(&mut action, option, option.label());
+                                }
                             });
                         ui.add(
                             egui::TextEdit::singleline(&mut target)
                                 .desired_width(140.0)
                                 .font(egui::TextStyle::Monospace),
                         );
-                        labeled_clip(ui, &preview, 220.0, pal.text_muted);
+                        labeled_clip(ui, &preview, 160.0, pal.text_muted);
+                        labeled_clip(ui, &status, 150.0, status_color(self.import.mappings[index].run_status, pal));
                         labeled_clip(ui, &columns, ui.available_width().max(80.0), pal.text_faint);
                     });
                     self.import.mappings[index].included = included;
@@ -832,7 +933,7 @@ impl TableXApp {
                     .color(pal.text),
             );
             ui.label(widgets::faint(
-                "Run executes this script. Generate does not.",
+                "Preview only. Run streams the full source.",
                 pal,
             ));
         });
@@ -874,13 +975,15 @@ impl TableXApp {
                 let request = self.alloc_request();
                 self.import.request = request;
                 self.import.busy = true;
+                self.import.pending_origins = paths
+                    .iter()
+                    .map(|path| SourceRef::Csv { path: path.clone() })
+                    .collect();
                 self.import.status = "Reading files…".into();
-                self.engine.preview_csv(
-                    request,
-                    paths,
-                    self.import.delimiter.byte(),
-                    self.import.has_header,
-                );
+                let mut options = self.csv_options();
+                options.delimiter = self.import.delimiter.byte();
+                options.has_header = self.import.has_header;
+                self.engine.preview_csv_with(request, paths, options);
                 self.request_tick();
             }
             SourceKind::Database => {
@@ -904,6 +1007,10 @@ impl TableXApp {
                             return;
                         }
                         self.import.status = "Running source query…".into();
+                        self.import.pending_origins = vec![SourceRef::Query {
+                            connection_id: id,
+                            sql: sql.clone(),
+                        }];
                         self.engine.preview_query(request, id, sql, "query");
                     }
                     DbMode::Tables => {
@@ -921,6 +1028,14 @@ impl TableXApp {
                             return;
                         }
                         self.import.status = "Reading source tables…".into();
+                        self.import.pending_origins = tables
+                            .iter()
+                            .map(|(schema, name)| SourceRef::Table {
+                                connection_id: id,
+                                schema: schema.clone(),
+                                name: name.clone(),
+                            })
+                            .collect();
                         self.engine.preview_tables(request, id, tables);
                     }
                 }
@@ -957,13 +1072,13 @@ impl TableXApp {
     }
 
     fn import_run(&mut self) {
+        if self.import.importing {
+            return;
+        }
         if self.read_only {
             let message = "Read-only is on. Import was not run.".to_string();
             self.import.error = Some(message.clone());
             self.push_toast(message);
-            return;
-        }
-        if self.import.script.trim().is_empty() && !self.import_generate() {
             return;
         }
         let Some(id) = self.import_target_id() else {
@@ -974,26 +1089,73 @@ impl TableXApp {
             self.import.error = Some("Connect the target before running the import.".into());
             return;
         }
-        let statements = split_statements(&self.import.script);
-        if statements.is_empty() {
-            self.import.error = Some("The script is empty.".into());
+        let sources = self.import_sources();
+        if sources.is_empty() {
+            self.import.error = Some("Preview a source and include at least one row.".into());
             return;
+        }
+        for mapping in &mut self.import.mappings {
+            mapping.run_status = None;
+            mapping.rows_written = 0;
+            mapping.run_message.clear();
         }
         let request = self.alloc_request();
         self.import.request = request;
         self.import.busy = true;
+        self.import.importing = true;
         self.import.error = None;
-        self.import.status = format!("Running {} statements…", statements.len());
+        self.import.status = format!("Importing {} source(s)…", sources.len());
         self.push_log(
             format!(
-                "-- import into {} ({} statements)",
+                "-- import into {} ({} source(s))",
                 self.import.target_schema,
-                statements.len()
+                sources.len()
             ),
             false,
         );
-        self.engine.run_script(request, id, statements);
+        self.engine.run_import(
+            request,
+            id,
+            self.import.target_schema.trim(),
+            sources,
+            self.import.rollback_on_error,
+        );
         self.request_tick();
+    }
+
+    fn import_stop(&mut self) {
+        if !self.import.importing {
+            return;
+        }
+        self.engine.cancel_import(self.import.request);
+        self.import.status = "Stopping…".into();
+        self.request_tick();
+    }
+
+    fn csv_options(&self) -> CsvOptions {
+        CsvOptions {
+            delimiter: self.import.delimiter.byte(),
+            has_header: self.import.has_header,
+            empty_as_null: self.import.empty_as_null,
+            trim: self.import.trim_fields,
+            infer_types: self.import.infer_types,
+        }
+    }
+
+    fn import_sources(&self) -> Vec<ImportSourceSpec> {
+        self.import
+            .mappings
+            .iter()
+            .filter(|row| row.included)
+            .map(|row| ImportSourceSpec {
+                label: row.source_label.clone(),
+                source: row.origin.clone(),
+                target_table: row.target_table.clone(),
+                action: row.action,
+                column_map: None,
+                csv: self.csv_options(),
+            })
+            .collect()
     }
 
     fn refresh_import_tables(&mut self) {
@@ -1032,6 +1194,7 @@ impl TableXApp {
 
     fn apply_sheets(&mut self, sheets: Vec<ParsedSheet>) {
         let preferred = self.import.preferred_table.clone();
+        let origins = std::mem::take(&mut self.import.pending_origins);
         let mut next = Vec::new();
         for (index, sheet) in sheets.into_iter().enumerate() {
             let previous = self
@@ -1059,13 +1222,19 @@ impl TableXApp {
                 } else {
                     previous
                         .map(|row| row.action)
-                        .unwrap_or(ImportAction::Create)
+                        .unwrap_or(ImportAction::CreateOrAppend)
                 },
                 target_table,
                 columns: sheet.columns,
                 rows: sheet.rows,
                 preview,
                 included: previous.map(|row| row.included).unwrap_or(true),
+                origin: origins.get(index).cloned().unwrap_or(SourceRef::Csv {
+                    path: String::new(),
+                }),
+                run_status: None,
+                rows_written: 0,
+                run_message: String::new(),
             });
         }
         self.import.mappings = next;
@@ -1082,6 +1251,7 @@ impl TableXApp {
                 target_table: row.target_table.clone(),
                 columns: row.columns.clone(),
                 rows: row.rows.clone(),
+                infer_types: self.import.infer_types,
             })
             .collect()
     }
@@ -1131,6 +1301,34 @@ impl TableXApp {
                 format!("db{db}")
             }
         }
+    }
+}
+
+fn status_text(mapping: &UiMapping) -> String {
+    match mapping.run_status {
+        None => String::new(),
+        Some(ImportRunStatus::Queued) => "Queued".into(),
+        Some(ImportRunStatus::Running) => format!("Running · {} written", mapping.rows_written),
+        Some(ImportRunStatus::Done) => format!("Done · {} rows", mapping.rows_written),
+        Some(ImportRunStatus::Error) => {
+            let detail = mapping.run_message.chars().take(48).collect::<String>();
+            if detail.is_empty() {
+                "Error".into()
+            } else {
+                format!("Error · {detail}")
+            }
+        }
+        Some(ImportRunStatus::Cancelled) => "Cancelled".into(),
+    }
+}
+
+fn status_color(status: Option<ImportRunStatus>, pal: Palette) -> Color32 {
+    match status {
+        Some(ImportRunStatus::Done) => pal.ok,
+        Some(ImportRunStatus::Error) => pal.danger,
+        Some(ImportRunStatus::Running) => pal.accent,
+        Some(ImportRunStatus::Cancelled) => pal.text_muted,
+        _ => pal.text_faint,
     }
 }
 
@@ -1184,15 +1382,16 @@ fn paint_map_header(ui: &mut egui::Ui, width: f32, pal: Palette) {
         rect.bottom(),
         Stroke::new(1.0, pal.grid_line),
     );
-    let labels = ["", "Source", "Action", "Target", "Preview", "Columns"];
+    let labels = ["", "Source", "Action", "Target", "Preview", "Status", "Columns"];
     let mut x = rect.left() + 8.0;
     let stops = [
         28.0,
-        150.0,
         140.0,
+        176.0,
         148.0,
-        220.0,
-        rect.right() - x - 28.0 - 150.0 - 140.0 - 148.0 - 220.0,
+        168.0,
+        158.0,
+        rect.right() - x - 28.0 - 140.0 - 176.0 - 148.0 - 168.0 - 158.0,
     ];
     for (label, width) in labels.iter().zip(stops) {
         if x >= rect.right() {

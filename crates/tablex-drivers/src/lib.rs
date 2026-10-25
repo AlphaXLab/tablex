@@ -66,6 +66,26 @@ impl DatabaseSession for OpenSession {
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
         self.session.execute(sql, max_rows).await
     }
+
+    async fn list_columns(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<Vec<tablex_core::ColumnInfo>> {
+        self.session.list_columns(schema, table).await
+    }
+
+    async fn begin(&self) -> Result<Box<dyn tablex_core::ImportTxn>> {
+        self.session.begin().await
+    }
+
+    async fn query_batches(
+        &self,
+        sql: &str,
+        batch_rows: u64,
+    ) -> Result<Box<dyn tablex_core::BatchCursor>> {
+        self.session.query_batches(sql, batch_rows).await
+    }
 }
 
 pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseSession>> {
