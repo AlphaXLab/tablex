@@ -61,6 +61,10 @@ cargo run
 
 Linux desktop builds need a C compiler and the usual X11/Wayland client libraries (`libxkbcommon`, `libxcb`). The default renderer is wgpu (Vulkan). A software Vulkan driver such as lavapipe is enough to open the window.
 
+### CI and releases
+
+GitHub Actions builds and tests on Linux and Windows for every PR; macOS CI runs on `main` pushes (macOS minutes are 10×). Tagged releases (`vX.Y.Z`) produce macOS universal DMG/ZIP, Linux tar.gz, and Windows zip on the GitHub Release. See [RELEASING.md](RELEASING.md) for the bump/tag steps and how to open an **unsigned** macOS app (right-click → Open, or `xattr -dr com.apple.quarantine`).
+
 ### Demo SQLite database
 
 Launch the app and choose **Open demo database**. TableX creates `tablex-demo.db` under the data directory (`~/.local/share/tablex/demo/` on Linux, with the usual per-OS paths elsewhere), seeds customers and orders, and opens the `customers` table plus a sample query. **Ctrl+Enter** or **Cmd+Enter** runs the active query. Delete that file if you want the seed rows created again.

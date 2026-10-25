@@ -14,3 +14,4 @@ connections.json
 *.db-journal
 *.db-wal
 *.db-shm
+dist/
