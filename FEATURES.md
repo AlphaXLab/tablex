@@ -74,8 +74,10 @@ Shortcuts: **Ctrl** on Linux/Windows, **Cmd** on macOS. While a text field is fo
 | Export ▸ Export Tables… (Shift+Ctrl+E / ⇧⌘E) | Working (dialog below) |
 | Export ▸ Export this Table with Column Selection… | Working (same dialog, one table, column checklist) |
 | Import ▸ From CSV… | Working (wizard) |
-| Import ▸ From JSON… | Working (wizard entry; JSON import source still “coming soon” in wizard) |
+| Import ▸ From JSON… | Working (JSON array, optional root field) |
+| Import ▸ From Excel… | Working (one source per sheet) |
 | Import ▸ From SQL Dump… | Working (native file picker, transaction, progress, cancel) |
+| Open Import Job… / Save Import Job… | Working (`~/.config/tablex/jobs/*.tablex-import`) |
 | Close | Working |
 
 #### Edit

@@ -94,7 +94,7 @@ Working sources:
 - **CSV files.** Paste one path per line. Delimiter can auto-detect comma, semicolon, tab, or pipe, or you can pick one. **Has header row** uses the first row as column names.
 - **Database.** Pick a saved connection (or the current one), connect it, then copy tables or preview a query result.
 
-JSON / NDJSON, Excel, XML, Query, and Archive appear in the source menu and stay marked “coming soon”.
+JSON lines, JSON (array or a root field), Excel (one source per sheet), and XML (item element) import as well. Query and Archive stay marked “coming soon”. File targets write CSV, JSON lines, JSON, SQL INSERT, or Excel into a folder.
 
 The target is the current connection or another saved one. Postgres, MySQL/MariaDB, and SQLite are all accepted. Each mapping row chooses **Create table** or **Append rows**, plus the destination table name.
 

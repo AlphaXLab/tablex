@@ -1,10 +1,12 @@
 //! Native save / open dialogs. Linux uses zenity, macOS uses osascript.
 //!
-//! The import file list uses [`pick_csv_files`], which is the same `rfd` call
+//! The import file list uses [`pick_import_files`], which is the same `rfd` call
 //! on Linux, macOS, and Windows.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use tablex_core::SourceKind;
 
 pub(super) enum PickKind {
     SaveFile,
@@ -14,15 +16,46 @@ pub(super) enum PickKind {
     OpenAny,
 }
 
-/// Multi-select delimited files. Filters are `csv`, `tsv`, and `txt`.
+/// Multi-select files for the current source kind.
 ///
 /// `rfd` opens the native dialog on Windows as well as macOS and Linux, so
 /// this does not go through zenity or osascript.
-pub(super) fn pick_csv_files() -> Option<Vec<PathBuf>> {
+pub(super) fn pick_import_files(kind: SourceKind) -> Option<Vec<PathBuf>> {
+    let extensions = kind.extensions();
+    if extensions.is_empty() {
+        return None;
+    }
     rfd::FileDialog::new()
         .set_title("Add files")
-        .add_filter("Delimited text", &["csv", "tsv", "txt"])
+        .add_filter(kind.label(), extensions)
         .pick_files()
+}
+
+pub(super) fn pick_folder(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title(title).pick_folder()
+}
+
+pub(super) fn pick_import_job(save: bool, suggested: &Path) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(if save {
+            "Save import job"
+        } else {
+            "Open import job"
+        })
+        .add_filter("TableX import job", &["tablex-import"]);
+    if let Some(parent) = suggested.parent() {
+        if !parent.as_os_str().is_empty() {
+            dialog = dialog.set_directory(parent);
+        }
+    }
+    if save {
+        if let Some(name) = suggested.file_name() {
+            dialog = dialog.set_file_name(name.to_string_lossy());
+        }
+        dialog.save_file()
+    } else {
+        dialog.pick_file()
+    }
 }
 
 pub(super) fn pick_path(kind: PickKind, title: &str, suggested: &str) -> Option<PathBuf> {

@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use tablex_core::{
     action_setup_sql, ddl_inside_transaction, dropped_column_message, implicit_commit_statement,
     infer_column_type, insert_sql,
-    map_column_type, match_table_name, name_for_new_table, page_query_sql, plan_columns,
-    preserve_or_map, stream_table_sql, text_fallback, BatchCursor, ColumnInfo,
-    ColumnPlan, CsvReader, DatabaseSession, EngineKind, ImportAction, ImportRunStatus,
-    ImportSourceReport, ImportSourceSpec, ImportTxn, RelationKind, ResultBatch, SourceRef,
-    IMPORT_BATCH_ROWS, IMPORT_INFER_ROWS,
+    map_column_type, match_table_name, name_for_new_table, output_file_name, page_query_sql,
+    plan_columns, preserve_or_map, stream_table_sql, text_fallback, BatchCursor, ColumnInfo,
+    ColumnPlan, DatabaseSession, EngineKind, FileCursor, FileSink, ImportAction, ImportRunStatus,
+    ImportSourceReport, ImportSourceSpec, ImportTxn, OutputFormat, RelationKind, ResultBatch,
+    SourceRef, IMPORT_BATCH_ROWS, IMPORT_INFER_ROWS,
 };
 use uuid::Uuid;
 
@@ -24,6 +24,14 @@ pub struct ImportJob {
     pub sources: Vec<ImportSourceSpec>,
     pub rollback_on_error: bool,
     pub cancel: Arc<AtomicBool>,
+    /// When set, each source is written to a file in this folder instead of a table.
+    pub files: Option<FileTarget>,
+}
+
+pub struct FileTarget {
+    pub format: OutputFormat,
+    pub directory: String,
+    pub sql_engine: EngineKind,
 }
 
 pub async fn run_import(
@@ -31,6 +39,10 @@ pub async fn run_import(
     sessions: Arc<tokio::sync::Mutex<std::collections::HashMap<Uuid, Arc<dyn DatabaseSession>>>>,
     events: Arc<Mutex<Vec<EngineEvent>>>,
 ) {
+    if job.files.is_some() {
+        run_file_export(job, sessions, events).await;
+        return;
+    }
     let started = Instant::now();
     let target = match lookup(&sessions, job.target_connection_id).await {
         Ok(session) => session,
@@ -321,7 +333,7 @@ async fn import_one(
             let take = prepared.pending.len().min(IMPORT_BATCH_ROWS);
             prepared.pending.drain(..take).collect::<Vec<_>>()
         } else {
-            match pull_more(&mut prepared, &mut txn).await {
+            match pull_more(&mut prepared, Some(&mut txn)).await {
                 Ok(Some(rows)) => {
                     rows_read = rows_read.saturating_add(rows.len() as u64);
                     rows
@@ -456,7 +468,7 @@ struct PreparedSource {
     driver_types: Vec<String>,
     from_database: bool,
     pending: Vec<Vec<Option<String>>>,
-    csv: Option<CsvReader>,
+    file: Option<FileCursor>,
     cursor: Option<Box<dyn BatchCursor>>,
     mssql_sql: Option<String>,
     mssql_offset: u64,
@@ -470,35 +482,11 @@ async fn prepare_source(
     job: &ImportJob,
 ) -> Result<PreparedSource, String> {
     match &spec.source {
-        SourceRef::Csv { path } => {
-            let mut reader =
-                CsvReader::open(std::path::Path::new(path), &spec.csv).map_err(|err| err.to_string())?;
-            let mut pending = Vec::new();
-            while pending.len() < IMPORT_INFER_ROWS {
-                let batch = reader
-                    .next_batch(IMPORT_INFER_ROWS - pending.len())
-                    .map_err(|err| err.to_string())?;
-                if batch.is_empty() {
-                    break;
-                }
-                pending.extend(batch);
-            }
-            let warning = reader.lossy_warning();
-            Ok(PreparedSource {
-                source_engine: EngineKind::Sqlite,
-                source_names: reader.raw_columns().to_vec(),
-                catalog: Vec::new(),
-                driver_types: Vec::new(),
-                from_database: false,
-                pending,
-                csv: Some(reader),
-                cursor: None,
-                mssql_sql: None,
-                mssql_offset: 0,
-                mssql_order: Vec::new(),
-                warning,
-            })
-        }
+        SourceRef::Csv { .. }
+        | SourceRef::JsonLines { .. }
+        | SourceRef::Json { .. }
+        | SourceRef::Excel { .. }
+        | SourceRef::Xml { .. } => open_file(spec),
         SourceRef::Table {
             connection_id,
             schema,
@@ -513,7 +501,14 @@ async fn prepare_source(
             let order = names.clone();
             let sql = stream_table_sql(source.engine(), schema, name, &order)
                 .map_err(|err| err.to_string())?;
-            open_db(source, *connection_id == job.target_connection_id, sql, names, catalog, order)
+            open_db(
+                source,
+                job.files.is_none() && *connection_id == job.target_connection_id,
+                sql,
+                names,
+                catalog,
+                order,
+            )
                 .await
         }
         SourceRef::Query {
@@ -527,7 +522,7 @@ async fn prepare_source(
             }
             open_db(
                 source,
-                *connection_id == job.target_connection_id,
+                job.files.is_none() && *connection_id == job.target_connection_id,
                 sql,
                 Vec::new(),
                 Vec::new(),
@@ -568,7 +563,7 @@ async fn open_db(
             driver_types: Vec::new(),
             from_database: true,
             pending: Vec::new(),
-            csv: None,
+            file: None,
             cursor: None,
             mssql_sql: Some(sql),
             mssql_offset: 0,
@@ -595,7 +590,7 @@ async fn open_db(
         driver_types,
         from_database: true,
         pending,
-        csv: None,
+        file: None,
         cursor: Some(cursor),
         mssql_sql: None,
         mssql_offset: 0,
@@ -621,15 +616,48 @@ fn split_batch(
     (names, types, batch.rows)
 }
 
+fn open_file(spec: &ImportSourceSpec) -> Result<PreparedSource, String> {
+    let mut cursor = FileCursor::open(&spec.source, &spec.csv).map_err(|err| err.to_string())?;
+    let mut pending = Vec::new();
+    while pending.len() < IMPORT_INFER_ROWS {
+        let batch = cursor
+            .next_batch(IMPORT_INFER_ROWS - pending.len())
+            .map_err(|err| err.to_string())?;
+        if batch.is_empty() {
+            break;
+        }
+        pending.extend(batch);
+    }
+    let names = cursor.columns().to_vec();
+    if names.is_empty() {
+        return Err(format!("{} has no columns", spec.label));
+    }
+    let warning = cursor.warning();
+    Ok(PreparedSource {
+        source_engine: EngineKind::Sqlite,
+        source_names: names,
+        catalog: Vec::new(),
+        driver_types: Vec::new(),
+        from_database: false,
+        pending,
+        file: Some(cursor),
+        cursor: None,
+        mssql_sql: None,
+        mssql_offset: 0,
+        mssql_order: Vec::new(),
+        warning,
+    })
+}
+
 async fn pull_more(
     prepared: &mut PreparedSource,
-    txn: &mut Box<dyn ImportTxn>,
+    mut txn: Option<&mut Box<dyn ImportTxn>>,
 ) -> Result<Option<Vec<Vec<Option<String>>>>, String> {
-    if let Some(reader) = prepared.csv.as_mut() {
+    if let Some(reader) = prepared.file.as_mut() {
         let batch = reader
             .next_batch(IMPORT_BATCH_ROWS)
             .map_err(|err| err.to_string())?;
-        prepared.warning = reader.lossy_warning();
+        prepared.warning = reader.warning();
         return Ok(if batch.is_empty() { None } else { Some(batch) });
     }
     if let Some(sql) = prepared.mssql_sql.clone() {
@@ -648,6 +676,9 @@ async fn pull_more(
                 "{sql} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
                 prepared.mssql_offset, IMPORT_BATCH_ROWS
             )
+        };
+        let Some(txn) = txn.as_mut() else {
+            return Err("SQL Server paging needs a database target".into());
         };
         let outcome = txn
             .execute(&page, IMPORT_BATCH_ROWS as u64)
@@ -880,6 +911,200 @@ fn emit(
             message: message.to_string(),
         },
     );
+}
+
+async fn run_file_export(
+    job: ImportJob,
+    sessions: Arc<tokio::sync::Mutex<std::collections::HashMap<Uuid, Arc<dyn DatabaseSession>>>>,
+    events: Arc<Mutex<Vec<EngineEvent>>>,
+) {
+    let started = Instant::now();
+    let Some(target) = job.files.as_ref() else {
+        push_failed(&events, job.request_id, "No output folder was set".into());
+        return;
+    };
+    let directory = std::path::PathBuf::from(&target.directory);
+    if target.directory.trim().is_empty() {
+        push_failed(&events, job.request_id, "Choose an output folder".into());
+        return;
+    }
+    if let Err(err) = std::fs::create_dir_all(&directory) {
+        push_failed(
+            &events,
+            job.request_id,
+            format!("Could not create the output folder: {err}"),
+        );
+        return;
+    }
+    let format = target.format;
+    let sql_engine = target.sql_engine;
+    for index in 0..job.sources.len() {
+        emit(
+            &events,
+            job.request_id,
+            index,
+            ImportRunStatus::Queued,
+            0,
+            0,
+            "",
+        );
+    }
+    let mut reports = Vec::with_capacity(job.sources.len());
+    for (index, source) in job.sources.iter().enumerate() {
+        if cancelled(&job.cancel) {
+            cancel_rest(&job, index, &events, &mut reports);
+            break;
+        }
+        let source_started = Instant::now();
+        emit(
+            &events,
+            job.request_id,
+            index,
+            ImportRunStatus::Running,
+            0,
+            0,
+            "",
+        );
+        let outcome = export_one(
+            &job,
+            index,
+            source,
+            &directory,
+            format,
+            sql_engine,
+            &sessions,
+            &events,
+        )
+        .await;
+        let elapsed_ms = source_started.elapsed().as_millis();
+        let (status, rows_written, message, halt) = match outcome {
+            OneOutcome::Done { rows, message } => (ImportRunStatus::Done, rows, message, false),
+            OneOutcome::Failed { rows, message } => (ImportRunStatus::Error, rows, message, false),
+            OneOutcome::Cancelled => (ImportRunStatus::Cancelled, 0, "Cancelled".into(), true),
+        };
+        emit(
+            &events,
+            job.request_id,
+            index,
+            status,
+            rows_written,
+            rows_written,
+            &message,
+        );
+        reports.push(ImportSourceReport {
+            rows_written,
+            elapsed_ms,
+            status,
+            message,
+        });
+        if halt {
+            cancel_rest(&job, index + 1, &events, &mut reports);
+            break;
+        }
+    }
+    push(
+        &events,
+        EngineEvent::ImportFinished {
+            request_id: job.request_id,
+            statements: 0,
+            elapsed_ms: started.elapsed().as_millis(),
+            per_source: reports,
+        },
+    );
+}
+
+async fn export_one(
+    job: &ImportJob,
+    index: usize,
+    spec: &ImportSourceSpec,
+    directory: &std::path::Path,
+    format: OutputFormat,
+    sql_engine: EngineKind,
+    sessions: &tokio::sync::Mutex<std::collections::HashMap<Uuid, Arc<dyn DatabaseSession>>>,
+    events: &Mutex<Vec<EngineEvent>>,
+) -> OneOutcome {
+    let mut prepared = match prepare_source(spec, sessions, job).await {
+        Ok(prepared) => prepared,
+        Err(message) => return OneOutcome::Failed { rows: 0, message },
+    };
+    let plan = plan_columns(&prepared.source_names, &[], spec.column_map.as_deref());
+    if plan.is_empty() {
+        return OneOutcome::Failed {
+            rows: 0,
+            message: format!("{} has no columns to write", spec.label),
+        };
+    }
+    let file_name = output_file_name(&spec.target_table, format);
+    let mut sink = match FileSink::create(directory, &file_name, format, &plan.target_columns, sql_engine)
+    {
+        Ok(sink) => sink,
+        Err(err) => {
+            return OneOutcome::Failed {
+                rows: 0,
+                message: err.to_string(),
+            }
+        }
+    };
+    let mut rows_written = 0u64;
+    let mut rows_read = 0u64;
+    let mut last_emit = Instant::now();
+    loop {
+        if cancelled(&job.cancel) {
+            return OneOutcome::Cancelled;
+        }
+        let chunk = if !prepared.pending.is_empty() {
+            let take = prepared.pending.len().min(IMPORT_BATCH_ROWS);
+            prepared.pending.drain(..take).collect::<Vec<_>>()
+        } else {
+            match pull_more(&mut prepared, None).await {
+                Ok(Some(rows)) => rows,
+                Ok(None) => break,
+                Err(message) => {
+                    return OneOutcome::Failed {
+                        rows: rows_written,
+                        message,
+                    }
+                }
+            }
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        rows_read = rows_read.saturating_add(chunk.len() as u64);
+        let projected = project_rows(&chunk, &plan);
+        if let Err(err) = sink.write_batch(&projected) {
+            return OneOutcome::Failed {
+                rows: rows_written,
+                message: err.to_string(),
+            };
+        }
+        rows_written = rows_written.saturating_add(projected.len() as u64);
+        if last_emit.elapsed() >= Duration::from_millis(250) {
+            emit(
+                events,
+                job.request_id,
+                index,
+                ImportRunStatus::Running,
+                rows_read,
+                rows_written,
+                "",
+            );
+            last_emit = Instant::now();
+        }
+    }
+    let path = match sink.finish() {
+        Ok(path) => path,
+        Err(err) => {
+            return OneOutcome::Failed {
+                rows: rows_written,
+                message: err.to_string(),
+            }
+        }
+    };
+    OneOutcome::Done {
+        rows: rows_written,
+        message: format!("Created {}", path.display()),
+    }
 }
 
 fn push_failed(events: &Mutex<Vec<EngineEvent>>, request_id: u64, message: String) {

@@ -13,4 +13,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+rust_xlsxwriter = "0.79"
 tempfile = "3"

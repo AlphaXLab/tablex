@@ -9,8 +9,10 @@ use eframe::egui::{
     StrokeKind,
 };
 use tablex_core::{
-    script_for, CellValue, ColumnInfo, CsvOptions, ImportAction, ImportRunStatus, ImportSourceSpec,
-    ParsedSheet, RelationKind, ResultSet, SourceKind, SourceRef, TableMapping,
+    default_output_name, excel_sheet_names, import_jobs_dir, load_import_job, save_import_job,
+    script_for, CellValue, ColumnInfo, CsvOptions, ImportAction, ImportJobDocument,
+    ImportRunStatus, ImportSourceSpec, OutputFormat, ParsedSheet, RelationKind, ResultSet,
+    SavedImportSource, SavedTarget, SourceKind, SourceRef, TableMapping,
 };
 use uuid::Uuid;
 
@@ -20,11 +22,11 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
-use super::files::pick_csv_files;
+use super::files::{pick_folder, pick_import_files, pick_import_job};
 use super::import_logic::{
     action_for_target_name, apply_source_select, column_map_entries, default_column_map,
-    file_stem_label, included_column_count, is_delimited_file, partition_dropped,
-    validate_column_map, ColumnMapRow, ListedSource, SourceSelect,
+    file_stem_label, included_column_count, kind_for_path, partition_dropped, validate_column_map,
+    ColumnMapRow, ListedSource, SourceSelect,
 };
 use super::TableXApp;
 
@@ -69,6 +71,17 @@ impl DelimiterChoice {
             Self::Pipe => Some(b'|'),
         }
     }
+
+    fn from_byte(byte: Option<u8>) -> Self {
+        match byte {
+            None => Self::Auto,
+            Some(b';') => Self::Semicolon,
+            Some(b'\t') => Self::Tab,
+            Some(b'|') => Self::Pipe,
+            Some(b',') => Self::Comma,
+            Some(_) => Self::Comma,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,10 +90,16 @@ enum DbMode {
     Query,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetKind {
+    Database,
+    Files(OutputFormat),
+}
+
 #[derive(Clone)]
-struct CsvFile {
-    path: String,
-    stem: String,
+struct ListedFile {
+    label: String,
+    origin: SourceRef,
 }
 
 struct SourceTable {
@@ -134,7 +153,12 @@ pub(super) struct ImportState {
     trim_fields: bool,
     infer_types: bool,
     rollback_on_error: bool,
-    csv_files: Vec<CsvFile>,
+    json_root: String,
+    excel_skip_rows: u32,
+    xml_item: String,
+    target_kind: TargetKind,
+    output_dir: String,
+    files: Vec<ListedFile>,
     source_connection: Option<Uuid>,
     /// Empty means every database on the source connection.
     source_database: String,
@@ -181,7 +205,12 @@ impl Default for ImportState {
             trim_fields: false,
             infer_types: true,
             rollback_on_error: true,
-            csv_files: Vec::new(),
+            json_root: String::new(),
+            excel_skip_rows: 0,
+            xml_item: "row".into(),
+            target_kind: TargetKind::Database,
+            output_dir: String::new(),
+            files: Vec::new(),
             source_connection: None,
             source_database: String::new(),
             db_mode: DbMode::Tables,
@@ -279,7 +308,13 @@ impl TableXApp {
     pub(super) fn open_import_kind(&mut self, kind: SourceKind) {
         self.import.preferred_table = None;
         self.import.mappings.retain(|row| !row.template);
+        if kind != self.import.source_kind
+            && (kind_is_file(self.import.source_kind) || kind_is_file(kind))
+        {
+            self.clear_import_files();
+        }
         self.import.source_kind = kind;
+        self.import.error = None;
         self.open_import();
     }
 
@@ -321,23 +356,71 @@ impl TableXApp {
         if nameless {
             rejected.push("dropped data had no file path".into());
         }
-        if !rejected.is_empty() {
-            let noun = if rejected.len() == 1 {
-                "file"
-            } else {
-                "files"
-            };
+        let Some(kind) = accepted.first().and_then(|path| kind_for_path(path)) else {
+            if !rejected.is_empty() {
+                self.push_toast(format!(
+                    "Skipped {} unsupported file(s). Use CSV, JSON, JSON lines, Excel, or XML.",
+                    rejected.len()
+                ));
+            }
+            return;
+        };
+        let (accepted, extra) = if self.screen == super::Screen::Import
+            && self.import.source_kind.enabled()
+            && matches!(
+                self.import.source_kind,
+                SourceKind::Csv
+                    | SourceKind::JsonLines
+                    | SourceKind::Json
+                    | SourceKind::Excel
+                    | SourceKind::Xml
+            ) {
+            let current = self.import.source_kind;
+            let mut kept = Vec::new();
+            for path in accepted {
+                if kind_for_path(&path) == Some(current) {
+                    kept.push(path);
+                } else {
+                    rejected.push(path.display().to_string());
+                }
+            }
+            (kept, rejected)
+        } else {
+            let mut kept = Vec::new();
+            for path in accepted {
+                if kind_for_path(&path) == Some(kind) {
+                    kept.push(path);
+                } else {
+                    rejected.push(path.display().to_string());
+                }
+            }
+            (kept, rejected)
+        };
+        if !extra.is_empty() {
             self.push_toast(format!(
-                "Skipped {} unsupported {noun}. Use CSV, TSV, or TXT.",
-                rejected.len()
+                "Skipped {} file(s) that are not {}.",
+                extra.len(),
+                if self.screen == super::Screen::Import {
+                    self.import.source_kind.label()
+                } else {
+                    kind.label()
+                }
             ));
         }
         if accepted.is_empty() {
             return;
         }
-        if self.screen == super::Screen::Import {
-            self.import.source_kind = SourceKind::Csv;
-            self.add_csv_paths(accepted);
+        if self.screen == super::Screen::Import
+            && matches!(
+                self.import.source_kind,
+                SourceKind::Csv
+                    | SourceKind::JsonLines
+                    | SourceKind::Json
+                    | SourceKind::Excel
+                    | SourceKind::Xml
+            )
+        {
+            self.add_import_paths(accepted);
             return;
         }
         if self
@@ -350,11 +433,11 @@ impl TableXApp {
         }
         self.import.preferred_table = None;
         self.import.mappings.clear();
-        self.import.csv_files.clear();
+        self.import.files.clear();
         self.import.column_map = None;
         self.import.script.clear();
         self.import.error = None;
-        self.import.source_kind = SourceKind::Csv;
+        self.import.source_kind = kind;
         self.import.target_connection = None;
         self.import.target_schema = self.suggested_schema();
         self.import.loaded_target = None;
@@ -362,7 +445,7 @@ impl TableXApp {
         self.import.target_tables.clear();
         self.import.target_columns.clear();
         self.open_import();
-        self.add_csv_paths(accepted);
+        self.add_import_paths(accepted);
     }
 
     pub(super) fn paint_drop_overlay(&self, ui: &egui::Ui) {
@@ -901,6 +984,9 @@ impl TableXApp {
                     }
                 });
             if kind != self.import.source_kind {
+                if kind_is_file(self.import.source_kind) || kind_is_file(kind) {
+                    self.clear_import_files();
+                }
                 self.import.source_kind = kind;
                 self.import.error = None;
             }
@@ -908,7 +994,7 @@ impl TableXApp {
             if !self.import.source_kind.enabled() {
                 ui.label(
                     RichText::new(format!(
-                        "{} is not in this version yet. CSV files and Database are ready.",
+                        "{} is not in this version yet.",
                         self.import.source_kind.label()
                     ))
                     .color(pal.text_muted)
@@ -917,7 +1003,11 @@ impl TableXApp {
                 return;
             }
             match self.import.source_kind {
-                SourceKind::Csv => self.csv_fields(ui, preview),
+                SourceKind::Csv
+                | SourceKind::JsonLines
+                | SourceKind::Json
+                | SourceKind::Excel
+                | SourceKind::Xml => self.file_fields(ui, preview),
                 SourceKind::Database => {
                     self.database_fields(ui, preview, connect_source, refresh_tables)
                 }
@@ -926,10 +1016,10 @@ impl TableXApp {
         });
     }
 
-    fn csv_fields(&mut self, ui: &mut egui::Ui, preview: &mut bool) {
+    fn file_fields(&mut self, ui: &mut egui::Ui, preview: &mut bool) {
         let pal = theme::palette(ui.visuals().dark_mode);
         field_label(ui, "Files", pal);
-        if self.import.csv_files.is_empty() {
+        if self.import.files.is_empty() {
             ui.label(widgets::faint(
                 "No files yet. Add files or drop them on the window.",
                 pal,
@@ -940,15 +1030,16 @@ impl TableXApp {
                 .id_salt("import-file-list")
                 .max_height(96.0)
                 .show(ui, |ui| {
-                    for (index, file) in self.import.csv_files.iter().enumerate() {
+                    for (index, file) in self.import.files.iter().enumerate() {
+                        let path = file.origin.path().unwrap_or("").to_string();
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&file.stem).color(pal.text).size(13.0));
+                            ui.label(RichText::new(&file.label).color(pal.text).size(13.0));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
                                         .small_button("✕")
-                                        .on_hover_text(format!("Remove {}", file.path))
+                                        .on_hover_text(format!("Remove {path}"))
                                         .clicked()
                                     {
                                         remove = Some(index);
@@ -959,32 +1050,67 @@ impl TableXApp {
                     }
                 });
             if let Some(index) = remove {
-                self.remove_csv_file(index);
+                self.remove_listed_file(index);
             }
         }
         ui.add_space(6.0);
         if quiet_button(ui, Icon::Plus, "Add files…").clicked() {
-            match pick_csv_files() {
-                Some(paths) if !paths.is_empty() => self.add_csv_paths(paths),
+            match pick_import_files(self.import.source_kind) {
+                Some(paths) if !paths.is_empty() => self.add_import_paths(paths),
                 _ => {}
             }
         }
         ui.add_space(8.0);
-        field_label(ui, "Delimiter", pal);
-        let mut delimiter = self.import.delimiter;
-        egui::ComboBox::from_id_salt("import-delimiter")
-            .selected_text(delimiter.label())
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                for option in DelimiterChoice::all() {
-                    ui.selectable_value(&mut delimiter, option, option.label());
+        match self.import.source_kind {
+            SourceKind::Json => {
+                field_label(ui, "Root field", pal);
+                let mut root = self.import.json_root.clone();
+                ui.add(
+                    egui::TextEdit::singleline(&mut root)
+                        .hint_text("empty for a top-level array")
+                        .desired_width(f32::INFINITY),
+                );
+                self.import.json_root = root;
+                ui.add_space(8.0);
+            }
+            SourceKind::Excel => {
+                field_label(ui, "Skip header rows", pal);
+                ui.add(egui::DragValue::new(&mut self.import.excel_skip_rows).range(0..=100));
+                ui.add_space(8.0);
+            }
+            SourceKind::Xml => {
+                field_label(ui, "Item element", pal);
+                let mut item = self.import.xml_item.clone();
+                ui.add(
+                    egui::TextEdit::singleline(&mut item)
+                        .hint_text("row")
+                        .desired_width(f32::INFINITY),
+                );
+                if item.trim().is_empty() {
+                    item = "row".into();
                 }
-            });
-        self.import.delimiter = delimiter;
-        ui.add_space(8.0);
-        ui.checkbox(&mut self.import.has_header, "Has header row");
-        ui.checkbox(&mut self.import.empty_as_null, "Empty values as NULL");
-        ui.checkbox(&mut self.import.trim_fields, "Trim whitespace");
+                self.import.xml_item = item;
+                ui.add_space(8.0);
+            }
+            _ => {}
+        }
+        if self.import.source_kind == SourceKind::Csv {
+            field_label(ui, "Delimiter", pal);
+            let mut delimiter = self.import.delimiter;
+            egui::ComboBox::from_id_salt("import-delimiter")
+                .selected_text(delimiter.label())
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for option in DelimiterChoice::all() {
+                        ui.selectable_value(&mut delimiter, option, option.label());
+                    }
+                });
+            self.import.delimiter = delimiter;
+            ui.add_space(8.0);
+            ui.checkbox(&mut self.import.has_header, "Has header row");
+            ui.checkbox(&mut self.import.empty_as_null, "Empty values as NULL");
+            ui.checkbox(&mut self.import.trim_fields, "Trim whitespace");
+        }
         ui.checkbox(&mut self.import.infer_types, "Infer column types");
         ui.add_space(10.0);
         if quiet_button(ui, Icon::Search, "Preview source").clicked() {
@@ -1148,6 +1274,44 @@ impl TableXApp {
         card(ui, |ui| {
             section_title(ui, Icon::Import, "Target", pal);
             ui.add_space(8.0);
+            field_label(ui, "Destination", pal);
+            let mut destination = self.import.target_kind;
+            egui::ComboBox::from_id_salt("import-destination")
+                .selected_text(target_kind_label(destination))
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut destination, TargetKind::Database, "Database");
+                    for format in OutputFormat::all() {
+                        ui.selectable_value(
+                            &mut destination,
+                            TargetKind::Files(format),
+                            format.label(),
+                        );
+                    }
+                });
+            if destination != self.import.target_kind {
+                let previous = self.import.target_kind;
+                self.import.target_kind = destination;
+                self.retarget_names(previous);
+            }
+            ui.add_space(8.0);
+            if let TargetKind::Files(_) = self.import.target_kind {
+                field_label(ui, "Output folder", pal);
+                let mut folder = self.import.output_dir.clone();
+                ui.add(
+                    egui::TextEdit::singleline(&mut folder)
+                        .hint_text("Choose a folder")
+                        .desired_width(f32::INFINITY),
+                );
+                self.import.output_dir = folder;
+                ui.add_space(6.0);
+                if quiet_button(ui, Icon::Import, "Browse…").clicked() {
+                    if let Some(path) = pick_folder("Output folder") {
+                        self.import.output_dir = path.display().to_string();
+                    }
+                }
+                return;
+            }
             field_label(ui, "Connection", pal);
             self.connection_combo(ui, "import-target-conn", false);
             let target_id = self.import_target_id();
@@ -1335,35 +1499,45 @@ impl TableXApp {
                             remove_index = Some(index);
                         }
                         labeled_clip(ui, &source, 120.0, pal.text);
-                        egui::ComboBox::from_id_salt(("import-action", index))
-                            .selected_text(action.label())
-                            .width(148.0)
-                            .show_ui(ui, |ui| {
-                                for option in ImportAction::all() {
-                                    ui.selectable_value(&mut action, option, option.label());
-                                }
-                            });
+                        if matches!(self.import.target_kind, TargetKind::Files(_)) {
+                            ui.add_sized([148.0, 22.0], egui::Label::new("Create file"));
+                        } else {
+                            egui::ComboBox::from_id_salt(("import-action", index))
+                                .selected_text(action.label())
+                                .width(148.0)
+                                .show_ui(ui, |ui| {
+                                    for option in ImportAction::all() {
+                                        ui.selectable_value(&mut action, option, option.label());
+                                    }
+                                });
+                        }
                         ui.add(
                             egui::TextEdit::singleline(&mut target)
                                 .desired_width(120.0)
                                 .font(egui::TextStyle::Monospace)
-                                .hint_text("table"),
+                                .hint_text(if matches!(self.import.target_kind, TargetKind::Files(_)) {
+                                    "file"
+                                } else {
+                                    "table"
+                                }),
                         );
-                        let menu = ui.add_sized(
-                            [22.0, 22.0],
-                            egui::Button::new("▾").frame(true),
-                        );
-                        egui::Popup::menu(&menu).show(|ui| {
-                            ui.set_min_width(180.0);
-                            if tables.is_empty() {
-                                ui.label("No tables in this schema yet");
-                            }
-                            for name in &tables {
-                                if ui.button(name).clicked() {
-                                    picked = Some(name.clone());
+                        if matches!(self.import.target_kind, TargetKind::Database) {
+                            let menu = ui.add_sized(
+                                [22.0, 22.0],
+                                egui::Button::new("▾").frame(true),
+                            );
+                            egui::Popup::menu(&menu).show(|ui| {
+                                ui.set_min_width(180.0);
+                                if tables.is_empty() {
+                                    ui.label("No tables in this schema yet");
                                 }
-                            }
-                        });
+                                for name in &tables {
+                                    if ui.button(name).clicked() {
+                                        picked = Some(name.clone());
+                                    }
+                                }
+                            });
+                        }
                         let preview_on = self.import.preview_index == index;
                         if ui.radio(preview_on, "").on_hover_text("Show in the preview").clicked()
                         {
@@ -1749,7 +1923,11 @@ impl TableXApp {
     fn import_preview(&mut self) {
         self.import.error = None;
         match self.import.source_kind {
-            SourceKind::Csv => self.import_preview_csv(),
+            SourceKind::Csv
+            | SourceKind::JsonLines
+            | SourceKind::Json
+            | SourceKind::Excel
+            | SourceKind::Xml => self.preview_files(),
             SourceKind::Database => {
                 let Some(id) = self.import_source_id() else {
                     self.import.error = Some("Choose a source connection.".into());
@@ -1778,13 +1956,33 @@ impl TableXApp {
                         self.engine.preview_query(request, id, sql, "query");
                     }
                     DbMode::Tables => {
-                        let tables = self
+                        let mut tables = self
                             .import
                             .source_tables
                             .iter()
                             .filter(|table| table.checked && self.source_visible(table))
                             .map(|table| (table.schema.clone(), table.name.clone()))
                             .collect::<Vec<_>>();
+                        // Export advanced opens with the table already in the map,
+                        // before the checkbox list has been loaded.
+                        if tables.is_empty() {
+                            tables = self
+                                .import
+                                .mappings
+                                .iter()
+                                .filter(|row| row.included && !row.template)
+                                .filter_map(|row| match &row.origin {
+                                    SourceRef::Table {
+                                        connection_id,
+                                        schema,
+                                        name,
+                                    } if *connection_id == id => {
+                                        Some((schema.clone(), name.clone()))
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                        }
                         if tables.is_empty() {
                             self.import.busy = false;
                             self.import.error =
@@ -1812,7 +2010,18 @@ impl TableXApp {
     }
 
     fn import_generate(&mut self) -> bool {
-        let Some(engine) = self.import_target_engine() else {
+        if let TargetKind::Files(format) = self.import.target_kind {
+            if format != OutputFormat::SqlInsert {
+                self.import.script = self.file_target_note();
+                self.import.error = None;
+                self.import.status = "File target. Run writes one file per source.".into();
+                return true;
+            }
+        }
+        let Some(engine) = self.import_target_engine().or(match self.import.target_kind {
+            TargetKind::Files(_) => Some(tablex_core::EngineKind::Postgres),
+            TargetKind::Database => None,
+        }) else {
             self.import.error = Some("Choose a target connection.".into());
             return false;
         };
@@ -1845,12 +2054,21 @@ impl TableXApp {
             self.push_toast(message);
             return;
         }
-        let Some(id) = self.import_target_id() else {
+        let file_target = matches!(self.import.target_kind, TargetKind::Files(_));
+        let Some(id) = self.import_target_id().or(if file_target {
+            Some(uuid::Uuid::nil())
+        } else {
+            None
+        }) else {
             self.import.error = Some("Choose a target connection.".into());
             return;
         };
-        if !self.is_connected(id) {
+        if !file_target && !self.is_connected(id) {
             self.import.error = Some("Connect the target before running the import.".into());
+            return;
+        }
+        if file_target && self.import.output_dir.trim().is_empty() {
+            self.import.error = Some("Choose an output folder.".into());
             return;
         }
         let sources = self.import_sources();
@@ -1869,29 +2087,44 @@ impl TableXApp {
         self.import.importing = true;
         self.import.error = None;
         self.import.status = format!("Importing {} source(s)…", sources.len());
+        let into = match self.import.target_kind {
+            TargetKind::Database => self.import.target_schema.clone(),
+            TargetKind::Files(format) => {
+                format!("{} ({})", self.import.output_dir, format.extension())
+            }
+        };
         self.import_log(
-            format!(
-                "Import started, {} source(s) into {}.",
-                sources.len(),
-                self.import.target_schema
-            ),
+            format!("Import started, {} source(s) into {into}.", sources.len()),
             false,
         );
         self.push_log(
-            format!(
-                "-- import into {} ({} source(s))",
-                self.import.target_schema,
-                sources.len()
-            ),
+            format!("-- import into {into} ({} source(s))", sources.len()),
             false,
         );
-        self.engine.run_import(
-            request,
-            id,
-            self.import.target_schema.trim(),
-            sources,
-            self.import.rollback_on_error,
-        );
+        match self.import.target_kind {
+            TargetKind::Database => {
+                self.engine.run_import(
+                    request,
+                    id,
+                    self.import.target_schema.trim(),
+                    sources,
+                    self.import.rollback_on_error,
+                );
+            }
+            TargetKind::Files(format) => {
+                let sql_engine = self
+                    .import_target_engine()
+                    .or_else(|| self.import_source_id().and_then(|id| self.store.get(id).map(|config| config.engine)))
+                    .unwrap_or(tablex_core::EngineKind::Postgres);
+                self.engine.run_export_files(
+                    request,
+                    format,
+                    self.import.output_dir.trim(),
+                    sql_engine,
+                    sources,
+                );
+            }
+        }
         self.request_tick();
     }
 
@@ -1915,6 +2148,237 @@ impl TableXApp {
         }
     }
 
+    pub(super) fn save_current_import_job(&mut self) {
+        let dir = import_jobs_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let suggested = dir.join("import.tablex-import");
+        let Some(path) = pick_import_job(true, &suggested) else {
+            return;
+        };
+        let document = self.import_document();
+        match save_import_job(&path, &document) {
+            Ok(()) => {
+                self.import_log(format!("Saved {}", path.display()), false);
+                self.push_toast(format!("Saved {}", path.display()));
+            }
+            Err(err) => {
+                self.import.error = Some(err.to_string());
+                self.push_toast(err.to_string());
+            }
+        }
+    }
+
+    pub(super) fn open_saved_import_job(&mut self) {
+        let dir = import_jobs_dir();
+        let Some(path) = pick_import_job(false, dir.as_path()) else {
+            return;
+        };
+        match load_import_job(&path) {
+            Ok(document) => self.apply_import_document(document),
+            Err(err) => self.push_toast(err.to_string()),
+        }
+    }
+
+    pub(super) fn open_connection_import(&mut self, id: uuid::Uuid) {
+        if self.store.get(id).is_some_and(|config| config.engine.is_redis()) {
+            self.push_toast("Import is not available for Redis connections.");
+            return;
+        }
+        self.selected = Some(id);
+        self.import.target_connection = Some(id);
+        self.import.target_kind = TargetKind::Database;
+        self.import.target_schema = self.schema_for(id);
+        self.import.preferred_table = None;
+        self.import.loaded_target = None;
+        self.open_import();
+    }
+
+    pub(super) fn open_connection_export(&mut self, id: uuid::Uuid) {
+        if self.store.get(id).is_some_and(|config| config.engine.is_redis()) {
+            self.push_toast("Export is not available for Redis connections.");
+            return;
+        }
+        self.selected = Some(id);
+        self.import.source_kind = SourceKind::Database;
+        self.import.source_connection = Some(id);
+        self.import.source_database.clear();
+        self.import.db_mode = DbMode::Tables;
+        self.import.preferred_table = None;
+        self.open_import();
+    }
+
+    pub(super) fn open_table_export(&mut self, connection_id: uuid::Uuid, schema: &str, name: &str) {
+        self.selected = Some(connection_id);
+        self.import.source_kind = SourceKind::Database;
+        self.import.source_connection = Some(connection_id);
+        self.import.source_database = schema.to_string();
+        self.import.db_mode = DbMode::Tables;
+        self.import.preferred_table = None;
+        self.import.files.clear();
+        self.import.mappings.clear();
+        self.import.column_map = None;
+        let origin = SourceRef::Table {
+            connection_id,
+            schema: schema.to_string(),
+            name: name.to_string(),
+        };
+        self.import.mappings.push(UiMapping {
+            source_label: name.to_string(),
+            action: ImportAction::CreateOrAppend,
+            target_table: self.default_target_name(name),
+            columns: Vec::new(),
+            rows: Vec::new(),
+            truncated: false,
+            included: true,
+            origin,
+            run_status: None,
+            rows_written: 0,
+            run_message: String::new(),
+            column_map: None,
+            map_rows: None,
+            template: false,
+        });
+        self.open_import();
+        if self.is_connected(connection_id) {
+            self.import_preview();
+        }
+    }
+
+    fn import_document(&mut self) -> ImportJobDocument {
+        self.sync_file_origins();
+        let target = match self.import.target_kind {
+            TargetKind::Database => SavedTarget::Database {
+                connection_id: self.import.target_connection,
+                schema: self.import.target_schema.clone(),
+            },
+            TargetKind::Files(format) => SavedTarget::Files {
+                format,
+                directory: self.import.output_dir.clone(),
+            },
+        };
+        ImportJobDocument {
+            version: 1,
+            source_kind: self.import.source_kind,
+            delimiter: self.import.delimiter.byte(),
+            has_header: self.import.has_header,
+            empty_as_null: self.import.empty_as_null,
+            trim_fields: self.import.trim_fields,
+            infer_types: self.import.infer_types,
+            rollback_on_error: self.import.rollback_on_error,
+            json_root: self.import.json_root.clone(),
+            excel_skip_rows: self.import.excel_skip_rows,
+            xml_item: self.import.xml_item.clone(),
+            target,
+            sources: self
+                .import
+                .mappings
+                .iter()
+                .filter(|row| !row.template)
+                .map(|row| SavedImportSource {
+                    label: row.source_label.clone(),
+                    target_table: row.target_table.clone(),
+                    action: row.action,
+                    included: row.included,
+                    origin: row.origin.clone(),
+                    columns: row.columns.clone(),
+                    column_map: row.column_map.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn apply_import_document(&mut self, document: ImportJobDocument) {
+        self.import.source_kind = document.source_kind;
+        self.import.delimiter = DelimiterChoice::from_byte(document.delimiter);
+        self.import.has_header = document.has_header;
+        self.import.empty_as_null = document.empty_as_null;
+        self.import.trim_fields = document.trim_fields;
+        self.import.infer_types = document.infer_types;
+        self.import.rollback_on_error = document.rollback_on_error;
+        self.import.json_root = document.json_root;
+        self.import.excel_skip_rows = document.excel_skip_rows;
+        self.import.xml_item = if document.xml_item.trim().is_empty() {
+            "row".into()
+        } else {
+            document.xml_item
+        };
+        match document.target {
+            SavedTarget::Database {
+                connection_id,
+                schema,
+            } => {
+                self.import.target_kind = TargetKind::Database;
+                self.import.target_connection = connection_id;
+                if !schema.trim().is_empty() {
+                    self.import.target_schema = schema;
+                }
+            }
+            SavedTarget::Files { format, directory } => {
+                self.import.target_kind = TargetKind::Files(format);
+                self.import.output_dir = directory;
+            }
+        }
+        self.import.files.clear();
+        self.import.mappings.clear();
+        self.import.column_map = None;
+        self.import.script.clear();
+        self.import.error = None;
+        self.import.preferred_table = None;
+        for source in document.sources {
+            if source.origin.path().is_some() {
+                self.import.files.push(ListedFile {
+                    label: source.label.clone(),
+                    origin: source.origin.clone(),
+                });
+            }
+            self.import.mappings.push(UiMapping {
+                source_label: source.label,
+                action: source.action,
+                target_table: source.target_table,
+                columns: source.columns,
+                rows: Vec::new(),
+                truncated: false,
+                included: source.included,
+                origin: source.origin,
+                run_status: None,
+                rows_written: 0,
+                run_message: String::new(),
+                column_map: source.column_map,
+                map_rows: None,
+                template: false,
+            });
+        }
+        self.open_import();
+        if kind_is_file(self.import.source_kind) && !self.import.files.is_empty() {
+            self.preview_files();
+        }
+        self.import_log("Opened import job.", false);
+    }
+
+    fn schema_for(&self, id: uuid::Uuid) -> String {
+        let Some(config) = self.store.get(id) else {
+            return "main".into();
+        };
+        if let Some(live) = self.live.get(&id) {
+            if let Some(schema) = live.schemas.first() {
+                return schema.name.clone();
+            }
+        }
+        match config.engine {
+            tablex_core::EngineKind::Sqlite => "main".into(),
+            tablex_core::EngineKind::Postgres => "public".into(),
+            tablex_core::EngineKind::Mysql => {
+                if config.database.is_empty() {
+                    "public".into()
+                } else {
+                    config.database.clone()
+                }
+            }
+            tablex_core::EngineKind::SqlServer => "dbo".into(),
+            tablex_core::EngineKind::Redis => "db0".into(),
+        }
+    }
+
     fn import_sources(&self) -> Vec<ImportSourceSpec> {
         self.import
             .mappings
@@ -1922,7 +2386,7 @@ impl TableXApp {
             .filter(|row| row.included && !row.template)
             .map(|row| ImportSourceSpec {
                 label: row.source_label.clone(),
-                source: row.origin.clone(),
+                source: self.live_origin(&row.origin),
                 target_table: row.target_table.clone(),
                 action: row.action,
                 column_map: row.column_map.clone(),
@@ -2011,7 +2475,7 @@ impl TableXApp {
             let target_table = if forced {
                 self.import.preferred_table.clone().unwrap_or_default()
             } else {
-                fallback_table_name(&sheet.source_label)
+                self.default_target_name(&sheet.source_label)
             };
             self.import.mappings.push(UiMapping {
                 source_label: sheet.source_label,
@@ -2051,6 +2515,7 @@ impl TableXApp {
                 columns: row.columns.clone(),
                 rows: row.rows.clone(),
                 infer_types: self.import.infer_types,
+                truncated: row.truncated,
             })
             .collect()
     }
@@ -2114,82 +2579,232 @@ impl TableXApp {
         self.import.mappings.insert(0, template_mapping(&table));
     }
 
-    fn add_csv_paths(&mut self, paths: Vec<PathBuf>) {
+    fn add_import_paths(&mut self, paths: Vec<PathBuf>) {
+        let kind = self.import.source_kind;
         let mut added = false;
         for path in paths {
-            if !is_delimited_file(&path) {
+            if kind_for_path(&path) != Some(kind) {
                 continue;
             }
-            let text = path.display().to_string();
-            if self.import.csv_files.iter().any(|file| file.path == text) {
-                continue;
-            }
-            let stem = file_stem_label(&path);
-            self.import.csv_files.push(CsvFile {
-                path: text.clone(),
-                stem: stem.clone(),
-            });
-            let origin = SourceRef::Csv { path: text };
-            if let Some(row) = self.import.mappings.iter_mut().find(|row| row.template) {
-                row.template = false;
-                row.source_label = stem;
-                row.origin = origin;
-                row.included = true;
+            let sheets = if kind == SourceKind::Excel {
+                match excel_sheet_names(&path) {
+                    Ok(sheets) => sheets,
+                    Err(err) => {
+                        self.import.error = Some(err.to_string());
+                        continue;
+                    }
+                }
             } else {
-                self.import.mappings.push(new_csv_mapping(stem, origin));
+                vec![String::new()]
+            };
+            for sheet in sheets {
+                let origin = self.origin_for(&path, &sheet);
+                if self.import.files.iter().any(|file| file.origin == origin) {
+                    continue;
+                }
+                let label = match &origin {
+                    SourceRef::Excel { sheet, .. } => {
+                        format!("{} · {sheet}", file_stem_label(&path))
+                    }
+                    _ => file_stem_label(&path),
+                };
+                self.import.files.push(ListedFile {
+                    label: label.clone(),
+                    origin: origin.clone(),
+                });
+                let target = self.default_target_name(&label);
+                if let Some(row) = self.import.mappings.iter_mut().find(|row| row.template) {
+                    row.template = false;
+                    row.source_label = label;
+                    row.origin = origin;
+                    row.target_table = target;
+                    row.included = true;
+                } else {
+                    self.import.mappings.push(new_file_mapping(label, target, origin));
+                }
+                added = true;
             }
-            added = true;
         }
         if added {
-            self.import_preview_csv();
+            self.preview_files();
         }
     }
 
-    fn import_preview_csv(&mut self) {
-        let paths = self
+    fn origin_for(&self, path: &std::path::Path, sheet: &str) -> SourceRef {
+        let text = path.display().to_string();
+        match self.import.source_kind {
+            SourceKind::JsonLines => SourceRef::JsonLines { path: text },
+            SourceKind::Json => SourceRef::Json {
+                path: text,
+                root: self.import.json_root.clone(),
+            },
+            SourceKind::Excel => SourceRef::Excel {
+                path: text,
+                sheet: sheet.to_string(),
+                skip_rows: self.import.excel_skip_rows,
+            },
+            SourceKind::Xml => SourceRef::Xml {
+                path: text,
+                item: self.import.xml_item.clone(),
+            },
+            _ => SourceRef::Csv { path: text },
+        }
+    }
+
+    fn live_origin(&self, origin: &SourceRef) -> SourceRef {
+        match origin.clone() {
+            SourceRef::Json { path, .. } => SourceRef::Json {
+                path,
+                root: self.import.json_root.clone(),
+            },
+            SourceRef::Excel {
+                path,
+                sheet,
+                ..
+            } => SourceRef::Excel {
+                path,
+                sheet,
+                skip_rows: self.import.excel_skip_rows,
+            },
+            SourceRef::Xml { path, .. } => SourceRef::Xml {
+                path,
+                item: self.import.xml_item.clone(),
+            },
+            other => other,
+        }
+    }
+
+    fn preview_files(&mut self) {
+        self.sync_file_origins();
+        let sources = self
             .import
-            .csv_files
+            .files
             .iter()
-            .map(|file| file.path.clone())
+            .map(|file| file.origin.clone())
             .collect::<Vec<_>>();
-        if paths.is_empty() {
+        if sources.is_empty() {
             self.import.error = Some("Add at least one file.".into());
             return;
         }
         let request = self.alloc_request();
         self.import.request = request;
         self.import.busy = true;
-        self.import.pending_origins = paths
-            .iter()
-            .map(|path| SourceRef::Csv { path: path.clone() })
-            .collect();
+        self.import.pending_origins = sources.clone();
         self.import.status = "Reading files…".into();
         self.engine
-            .preview_csv_with(request, paths, self.csv_options());
+            .preview_sources(request, sources, self.csv_options());
         self.request_tick();
     }
 
-    fn remove_csv_file(&mut self, index: usize) {
-        let Some(file) = self.import.csv_files.get(index).cloned() else {
+    fn sync_file_origins(&mut self) {
+        let root = self.import.json_root.clone();
+        let skip = self.import.excel_skip_rows;
+        let item = self.import.xml_item.clone();
+        let refresh = |origin: &SourceRef| match origin.clone() {
+            SourceRef::Json { path, .. } => SourceRef::Json { path, root: root.clone() },
+            SourceRef::Excel { path, sheet, .. } => SourceRef::Excel {
+                path,
+                sheet,
+                skip_rows: skip,
+            },
+            SourceRef::Xml { path, .. } => SourceRef::Xml {
+                path,
+                item: item.clone(),
+            },
+            other => other,
+        };
+        for file in &mut self.import.files {
+            file.origin = refresh(&file.origin);
+        }
+        for row in &mut self.import.mappings {
+            row.origin = refresh(&row.origin);
+        }
+    }
+
+    fn remove_listed_file(&mut self, index: usize) {
+        let Some(file) = self.import.files.get(index).cloned() else {
             return;
         };
-        self.import.csv_files.remove(index);
-        if let Some(pos) = self.import.mappings.iter().position(|row| {
-            matches!(&row.origin, SourceRef::Csv { path } if path == &file.path)
-        }) {
+        self.import.files.remove(index);
+        if let Some(pos) = self
+            .import
+            .mappings
+            .iter()
+            .position(|row| row.origin == file.origin)
+        {
             self.remove_mapping(pos);
         }
+    }
+
+    fn clear_import_files(&mut self) {
+        self.import.files.clear();
+        self.import
+            .mappings
+            .retain(|row| row.template || row.origin.path().is_none());
+    }
+
+    fn default_target_name(&self, label: &str) -> String {
+        match self.import.target_kind {
+            TargetKind::Database => fallback_table_name(label),
+            TargetKind::Files(format) => default_output_name(label, format),
+        }
+    }
+
+    fn retarget_names(&mut self, previous: TargetKind) {
+        let next = self.import.target_kind;
+        for row in &mut self.import.mappings {
+            if row.template {
+                continue;
+            }
+            let old = match previous {
+                TargetKind::Database => fallback_table_name(&row.source_label),
+                TargetKind::Files(format) => default_output_name(&row.source_label, format),
+            };
+            if row.target_table == old || row.target_table.is_empty() {
+                row.target_table = match next {
+                    TargetKind::Database => fallback_table_name(&row.source_label),
+                    TargetKind::Files(format) => default_output_name(&row.source_label, format),
+                };
+            }
+        }
+    }
+
+    fn file_target_note(&self) -> String {
+        let TargetKind::Files(format) = self.import.target_kind else {
+            return String::new();
+        };
+        let mut lines = vec![format!(
+            "-- File target ({}). Run writes one file per included source.",
+            format.label()
+        )];
+        for row in self
+            .import
+            .mappings
+            .iter()
+            .filter(|row| row.included && !row.template)
+        {
+            if row.truncated {
+                lines.push(format!(
+                    "-- {} preview is truncated to the first 100 rows",
+                    row.source_label
+                ));
+            }
+            lines.push(format!(
+                "-- {}",
+                std::path::Path::new(self.import.output_dir.trim())
+                    .join(&row.target_table)
+                    .display()
+            ));
+        }
+        lines.join("\n")
     }
 
     fn remove_mapping(&mut self, index: usize) {
         let Some(row) = self.import.mappings.get(index) else {
             return;
         };
-        if let SourceRef::Csv { path } = &row.origin {
-            if !path.is_empty() {
-                self.import.csv_files.retain(|file| &file.path != path);
-            }
-        }
+        let origin = row.origin.clone();
+        self.import.files.retain(|file| file.origin != origin);
         self.import.mappings.remove(index);
         if self.import.mappings.is_empty() {
             self.import.preview_index = 0;
@@ -2400,6 +3015,24 @@ impl TableXApp {
     }
 }
 
+fn kind_is_file(kind: SourceKind) -> bool {
+    matches!(
+        kind,
+        SourceKind::Csv
+            | SourceKind::JsonLines
+            | SourceKind::Json
+            | SourceKind::Excel
+            | SourceKind::Xml
+    )
+}
+
+fn target_kind_label(kind: TargetKind) -> String {
+    match kind {
+        TargetKind::Database => "Database".into(),
+        TargetKind::Files(format) => format.label().into(),
+    }
+}
+
 fn template_mapping(table: &str) -> UiMapping {
     UiMapping {
         source_label: "(add a file)".into(),
@@ -2421,9 +3054,9 @@ fn template_mapping(table: &str) -> UiMapping {
     }
 }
 
-fn new_csv_mapping(stem: String, origin: SourceRef) -> UiMapping {
+fn new_file_mapping(stem: String, target: String, origin: SourceRef) -> UiMapping {
     UiMapping {
-        target_table: fallback_table_name(&stem),
+        target_table: target,
         source_label: stem,
         action: ImportAction::CreateOrAppend,
         columns: Vec::new(),

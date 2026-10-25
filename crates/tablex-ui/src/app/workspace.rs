@@ -2904,6 +2904,9 @@ impl TableXApp {
                     .prepare_csv_target(Some(connection_id), &schema, &name);
                 self.open_import();
             }
+            ItemAction::ExportAdvanced(schema, name) => {
+                self.open_table_export(connection_id, &schema, &name);
+            }
             ItemAction::ImportDump => self.open_sql_dump(),
             ItemAction::New(kind) => self.open_create(kind),
             ItemAction::NewGroup => {
@@ -4188,6 +4191,7 @@ enum ItemAction {
     ExportColumns(String, String),
     ImportCsv(String, String),
     ImportDump,
+    ExportAdvanced(String, String),
     New(CreateKind),
     NewGroup,
     CopyCreation(String, String, RelationKind),
@@ -4324,6 +4328,10 @@ fn item_menu(
         if menu_row(ui, "Export this Table with Column Selection…", true) {
             ui.close();
             *action = ItemAction::ExportColumns(target.schema.clone(), target.name.clone());
+        }
+        if menu_row(ui, "Export advanced…", true) {
+            ui.close();
+            *action = ItemAction::ExportAdvanced(target.schema.clone(), target.name.clone());
         }
     });
     action = submenu(ui, "Import", 220.0, action, |ui, action| {

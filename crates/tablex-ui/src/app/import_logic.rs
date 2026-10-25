@@ -5,13 +5,17 @@
 
 use std::path::Path;
 
-use tablex_core::{ColumnInfo, ColumnMapEntry, ImportAction, RelationKind};
+use tablex_core::{ColumnInfo, ColumnMapEntry, ImportAction, RelationKind, SourceKind};
 
-/// CSV, TSV, and TXT are the delimited files this screen accepts.
-pub(super) fn is_delimited_file(path: &Path) -> bool {
-    match file_extension(path) {
-        Some(ext) => matches!(ext.as_str(), "csv" | "tsv" | "txt"),
-        None => false,
+/// File format TableX can import, from the extension.
+pub(super) fn kind_for_path(path: &Path) -> Option<SourceKind> {
+    match file_extension(path)?.as_str() {
+        "csv" | "tsv" | "txt" => Some(SourceKind::Csv),
+        "jsonl" | "ndjson" => Some(SourceKind::JsonLines),
+        "json" => Some(SourceKind::Json),
+        "xlsx" | "xlsm" => Some(SourceKind::Excel),
+        "xml" => Some(SourceKind::Xml),
+        _ => None,
     }
 }
 
@@ -36,7 +40,7 @@ pub(super) fn partition_dropped(paths: &[std::path::PathBuf]) -> (Vec<std::path:
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     for path in paths {
-        if is_delimited_file(path) {
+        if kind_for_path(path).is_some() {
             accepted.push(path.clone());
         } else {
             rejected.push(path.display().to_string());
@@ -209,6 +213,7 @@ mod tests {
             path("/home/ada/notes.txt"),
         ];
         let (accepted, rejected) = partition_dropped(&paths);
+        assert_eq!(kind_for_path(&paths[0]), Some(SourceKind::Csv));
         assert!(rejected.is_empty());
         let stems: Vec<String> = accepted.iter().map(|path| file_stem_label(path)).collect();
         assert_eq!(stems, vec!["orders", "Cities", "notes"]);
@@ -216,9 +221,16 @@ mod tests {
 
     #[test]
     fn unsupported_extension_is_rejected() {
-        let (accepted, rejected) = partition_dropped(&[path("/tmp/photo.png"), path("data.CSV")]);
-        assert_eq!(accepted.len(), 1);
+        let (accepted, rejected) = partition_dropped(&[
+            path("/tmp/photo.png"),
+            path("data.CSV"),
+            path("events.JSONL"),
+            path(r"C:\book.xlsx"),
+        ]);
+        assert_eq!(accepted.len(), 3);
         assert_eq!(file_stem_label(&accepted[0]), "data");
+        assert_eq!(kind_for_path(&accepted[1]), Some(SourceKind::JsonLines));
+        assert_eq!(kind_for_path(&accepted[2]), Some(SourceKind::Excel));
         assert_eq!(rejected, vec!["/tmp/photo.png".to_string()]);
     }
 

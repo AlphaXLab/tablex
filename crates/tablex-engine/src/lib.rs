@@ -144,6 +144,11 @@ enum Job {
         paths: Vec<String>,
         options: CsvOptions,
     },
+    PreviewSources {
+        request_id: u64,
+        sources: Vec<tablex_core::SourceRef>,
+        options: CsvOptions,
+    },
     PreviewQuery {
         request_id: u64,
         connection_id: Uuid,
@@ -289,6 +294,19 @@ impl EngineHandle {
         });
     }
 
+    pub fn preview_sources(
+        &self,
+        request_id: u64,
+        sources: Vec<tablex_core::SourceRef>,
+        options: CsvOptions,
+    ) {
+        self.send(Job::PreviewSources {
+            request_id,
+            sources,
+            options,
+        });
+    }
+
     pub fn preview_query(
         &self,
         request_id: u64,
@@ -345,6 +363,36 @@ impl EngineHandle {
                 sources,
                 rollback_on_error,
                 cancel,
+                files: None,
+            },
+        });
+    }
+
+    pub fn run_export_files(
+        &self,
+        request_id: u64,
+        format: tablex_core::OutputFormat,
+        directory: impl Into<String>,
+        sql_engine: tablex_core::EngineKind,
+        sources: Vec<ImportSourceSpec>,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.cancels.lock() {
+            guard.insert(request_id, Arc::clone(&cancel));
+        }
+        self.send(Job::RunImport {
+            job: import_run::ImportJob {
+                request_id,
+                target_connection_id: Uuid::nil(),
+                schema: String::new(),
+                sources,
+                rollback_on_error: false,
+                cancel,
+                files: Some(import_run::FileTarget {
+                    format,
+                    directory: directory.into(),
+                    sql_engine,
+                }),
             },
         });
     }
@@ -707,6 +755,28 @@ async fn dispatch(
                     Ok(sheet) => sheets.push(sheet),
                     Err(err) => {
                         push_import_error(&events, request_id, format!("{path}: {err}"));
+                        return;
+                    }
+                }
+            }
+            push(&events, EngineEvent::ImportReady { request_id, sheets });
+        }
+        Job::PreviewSources {
+            request_id,
+            sources,
+            options,
+        } => {
+            if sources.is_empty() {
+                push_import_error(&events, request_id, "Add at least one file".into());
+                return;
+            }
+            let mut sheets = Vec::new();
+            for source in sources {
+                match tablex_core::preview_source(&source, &options) {
+                    Ok(sheet) => sheets.push(sheet),
+                    Err(err) => {
+                        let label = source.path().unwrap_or("source");
+                        push_import_error(&events, request_id, format!("{label}: {err}"));
                         return;
                     }
                 }
@@ -1131,6 +1201,7 @@ mod tests {
             columns: sheets[0].columns.clone(),
             rows: sheets[0].rows.clone(),
             infer_types: true,
+            truncated: false,
         };
         let script =
             tablex_core::script_for(tablex_core::EngineKind::Sqlite, "main", &[mapping]).unwrap();

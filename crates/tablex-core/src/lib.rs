@@ -10,6 +10,8 @@ mod driver;
 mod error;
 mod import;
 mod import_csv;
+mod import_files;
+mod import_out;
 mod import_plan;
 mod quote;
 mod result;
@@ -28,6 +30,11 @@ pub use import::{
     split_sql_dump, split_statements, ImportScript, ParsedSheet, SourceKind, SqlPiece, TableMapping,
 };
 pub use import_csv::{parse_csv_text, CsvReader};
+pub use import_files::{excel_sheet_names, preview_source, FileCursor};
+pub use import_out::{
+    default_output_name, import_jobs_dir, load_import_job, output_file_name, save_import_job,
+    FileSink, ImportJobDocument, OutputFormat, SavedImportSource, SavedTarget,
+};
 pub use import_plan::{
     action_setup_sql, create_table_sql, dropped_column_message, implicit_commit_statement,
     infer_column_type, insert_sql,
