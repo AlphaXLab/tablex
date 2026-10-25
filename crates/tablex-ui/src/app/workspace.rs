@@ -4935,32 +4935,48 @@ fn relation_row(
         egui::pos2(text_left, rect.top()),
         egui::pos2(text_right, rect.bottom()),
     );
-    let font = theme::ui(12.5);
-    let full_width = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, pal.text)
-        .rect
-        .width();
-    let truncated = full_width > text_rect.width() + 0.5;
-    let mut text_ui = ui.new_child(
-        UiBuilder::new()
-            .max_rect(text_rect)
-            .layout(Layout::left_to_right(egui::Align::Center)),
-    );
-    // Intersect with the row clip. Replacing it lets a scrolled row paint
-    // into the sidebar chrome above the scroll view.
-    text_ui.shrink_clip_rect(text_rect);
-    let _ = text_ui.add_sized(
-        text_rect.size(),
-        egui::Label::new(egui::RichText::new(label).color(pal.text).size(12.5))
-            .truncate()
-            .selectable(false)
-            .sense(Sense::empty()),
-    );
+    // `Ui::add_sized` uses a centered layout, which parked short names in the
+    // middle of the row. Paint the galley from the left of the remaining width.
+    let mut text_painter = ui.painter().clone();
+    text_painter.shrink_clip_rect(text_rect);
+    let truncated = paint_left_label(&text_painter, text_rect, label, theme::ui(12.5), pal.text);
     if truncated {
         response = response.on_hover_text(label);
     }
     response
+}
+
+/// One line, left-aligned in `rect`, with `…` only when the text overflows.
+fn paint_left_label(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+) -> bool {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color,
+            valign: egui::Align::Center,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: rect.width().max(0.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    job.halign = egui::Align::LEFT;
+    let galley = painter.layout_job(job);
+    let elided = galley.elided;
+    let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+    painter.galley(pos, galley, color);
+    elided
 }
 
 #[cfg(test)]
@@ -5111,6 +5127,44 @@ mod tests {
         }
         assert!(saw_clip, "expected the relation label to be painted");
         assert!(saw_ellipsis, "expected a trailing ellipsis on {label}");
+        let origin =
+            text_origin_containing(&full.shapes, "cms_service.AccessTokens").expect("label galley");
+        // Depth-1 text starts at TREE_ROW_TEXT_X + indent, not the middle of the row.
+        assert!(
+            origin.x < 80.0,
+            "truncated label was not left-aligned: {origin:?}"
+        );
+    }
+
+    #[test]
+    fn short_names_stay_left_aligned() {
+        let ctx = egui::Context::default();
+        let width = 240.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 120.0),
+            )),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(raw, |ui| {
+            let _ = relation_row(ui, Icon::Table, "Access", false, 1);
+            let _ = schema_picker_button(ui, "cms_service", true);
+            let _ = schema_menu_row(ui, "billing", false);
+        });
+        full.textures_delta.clear();
+        let row = text_origin_containing(&full.shapes, "Access").expect("row label");
+        assert!(row.x < 80.0, "tree label was centered in the row: {row:?}");
+        let picker = text_origin_containing(&full.shapes, "cms_service").expect("schema button");
+        assert!(
+            picker.x < 24.0,
+            "schema name was not left-padded in the button: {picker:?}"
+        );
+        let menu = text_origin_containing(&full.shapes, "billing").expect("schema menu");
+        assert!(
+            menu.x < 24.0,
+            "schema menu item was not left-aligned: {menu:?}"
+        );
     }
 
     #[test]
@@ -5209,6 +5263,22 @@ mod tests {
             egui::Shape::Vec(list) => list.iter().any(shape_elided),
             _ => false,
         }
+    }
+
+    fn text_origin_containing(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains(needle) => Some(text.pos),
+                egui::Shape::Vec(list) => list.iter().find_map(|shape| walk(shape, needle)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, needle))
     }
 }
 
@@ -5335,19 +5405,9 @@ fn schema_picker_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::
         ),
     );
     let color = if enabled { pal.text } else { pal.text_faint };
-    let mut text_ui = ui.new_child(
-        UiBuilder::new()
-            .max_rect(text_rect)
-            .layout(Layout::left_to_right(egui::Align::Center)),
-    );
-    text_ui.shrink_clip_rect(text_rect);
-    let _ = text_ui.add_sized(
-        text_rect.size(),
-        egui::Label::new(egui::RichText::new(label).color(color).size(12.5))
-            .truncate()
-            .selectable(false)
-            .sense(Sense::empty()),
-    );
+    let mut text_painter = ui.painter().clone();
+    text_painter.shrink_clip_rect(text_rect);
+    paint_left_label(&text_painter, text_rect, label, theme::ui(12.5), color);
     icons::paint(
         ui.painter(),
         Rect::from_center_size(
@@ -5374,19 +5434,9 @@ fn schema_menu_row(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
     }
     let color = if hot { Color32::WHITE } else { pal.text };
     let text_rect = rect.shrink2(egui::vec2(10.0, 0.0));
-    let mut text_ui = ui.new_child(
-        UiBuilder::new()
-            .max_rect(text_rect)
-            .layout(Layout::left_to_right(egui::Align::Center)),
-    );
-    text_ui.shrink_clip_rect(text_rect);
-    let _ = text_ui.add_sized(
-        text_rect.size(),
-        egui::Label::new(egui::RichText::new(label).color(color).size(13.0))
-            .truncate()
-            .selectable(false)
-            .sense(Sense::empty()),
-    );
+    let mut text_painter = ui.painter().clone();
+    text_painter.shrink_clip_rect(text_rect);
+    paint_left_label(&text_painter, text_rect, label, theme::ui(13.0), color);
     response.clicked()
 }
 
