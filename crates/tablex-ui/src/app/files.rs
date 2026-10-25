@@ -4,6 +4,7 @@
 //! on Linux, macOS, and Windows.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 
 use tablex_core::SourceKind;

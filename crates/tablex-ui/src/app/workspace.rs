@@ -356,8 +356,7 @@ impl TableXApp {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
         } else if chrome.drag_started() || chrome.dragged() {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
         self.show_sidebar = sidebar;
@@ -1634,7 +1633,10 @@ impl TableXApp {
             .get(self.active_tab)
             .map(|tab| tab.id)
             .unwrap_or(0);
+        let focus_field = self.focus_field.clone();
+        let mut clear_focus = false;
         let mut actions = Vec::new();
+        let mut typed = Vec::new();
         egui::ScrollArea::vertical()
             .id_salt(("inspector-fields", tab_id))
             .auto_shrink([false, false])
@@ -1699,7 +1701,6 @@ impl TableXApp {
                                             .hint_text(
                                                 egui::RichText::new(&field.hint)
                                                     .color(pal.text_faint)
-                                                    .italics()
                                                     .size(13.0),
                                             )
                                             .interactive(editable)
@@ -1712,6 +1713,13 @@ impl TableXApp {
                                 },
                             )
                             .inner;
+                        if focus_field
+                            .as_ref()
+                            .is_some_and(|(id, name)| *id == tab_id && name == &field.name)
+                        {
+                            response.request_focus();
+                            clear_focus = true;
+                        }
                         if field.dirty {
                             ui.painter().rect_stroke(
                                 response.rect.expand(1.0),
@@ -1727,51 +1735,37 @@ impl TableXApp {
                             false,
                             22.0,
                         );
+                        let anchor = response.rect;
+                        let model = sidebar_value_menu(&crate::value_menu::ValueMenuSpec {
+                            type_name: &field.type_name,
+                            nullable: field.nullable,
+                            has_default: field.has_default,
+                            editable,
+                        });
                         egui::Popup::menu(&menu)
                             .align(egui::RectAlign::BOTTOM_END)
-                            .gap(4.0)
-                            .width(180.0)
+                            .gap(2.0)
+                            .width(crate::value_menu::MENU_WIDTH)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
                             .show(|ui| {
-                                ui.set_min_width(168.0);
+                                ui.set_min_width(crate::value_menu::MENU_MIN_WIDTH);
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                if menu_row(ui, "Set NULL", editable) {
-                                    actions.push(FieldAction::Set(
-                                        field.name.clone(),
-                                        table_sql::PendingValue::Null,
-                                    ));
-                                }
-                                if menu_row(ui, "Set Empty", editable) {
-                                    actions.push(FieldAction::Set(
-                                        field.name.clone(),
-                                        table_sql::PendingValue::Text(String::new()),
-                                    ));
-                                }
-                                if menu_row(ui, "Set Default", editable) {
-                                    actions.push(FieldAction::Set(
-                                        field.name.clone(),
-                                        table_sql::PendingValue::Default,
-                                    ));
-                                }
-                                if field.temporal && menu_row(ui, "Now()", editable) {
-                                    actions.push(FieldAction::Set(
-                                        field.name.clone(),
-                                        table_sql::PendingValue::Now,
-                                    ));
-                                }
-                                overflow_separator(ui);
-                                if menu_row(ui, "Copy", true) {
-                                    actions.push(FieldAction::Copy(field.copy.clone()));
-                                }
-                                if menu_row(ui, "Open in Editor", true) {
-                                    actions.push(FieldAction::Open(
-                                        field.name.clone(),
-                                        field.draft.clone(),
-                                    ));
+                                if let Some(entry) = crate::value_menu::show_value_menu(ui, &model)
+                                {
+                                    actions.push(FieldMenuAction {
+                                        entry,
+                                        name: field.name.clone(),
+                                        index: field.index,
+                                        draft: field.draft.clone(),
+                                        copy: field.copy.clone(),
+                                        type_name: field.type_name.clone(),
+                                        anchor,
+                                    });
                                 }
                             });
                     });
                     if field.draft != before {
-                        actions.push(FieldAction::Set(
+                        typed.push((
                             field.name.clone(),
                             table_sql::PendingValue::Text(field.draft.clone()),
                         ));
@@ -1785,28 +1779,150 @@ impl TableXApp {
         let edge = ui.max_rect();
         ui.painter()
             .vline(edge.left(), edge.y_range(), Stroke::new(1.0, pal.separator));
+        if clear_focus {
+            self.focus_field = None;
+        }
         let index = self.active_tab;
         let rows = rows.clone();
+        let picker_row = rows.first().copied().unwrap_or(0);
         for action in actions {
-            match action {
-                FieldAction::Set(column, value) => {
-                    if !self.read_only {
-                        self.note_pane_edit(tab_id, &rows, &column, &value);
-                    }
-                    self.write_rows(index, &rows, &column, value);
-                }
-                FieldAction::Copy(text) => {
-                    ui.ctx().copy_text(text);
-                    self.push_toast("Copied.");
-                }
-                FieldAction::Open(column, text) => {
+            self.apply_field_menu(ui, tab_id, index, &rows, picker_row, action);
+        }
+        for (column, value) in typed {
+            if !self.read_only {
+                self.note_pane_edit(tab_id, &rows, &column, &value);
+            }
+            self.write_rows(index, &rows, &column, value);
+        }
+    }
+
+    fn apply_field_menu(
+        &mut self,
+        ui: &egui::Ui,
+        tab_id: u64,
+        index: usize,
+        rows: &[usize],
+        picker_row: usize,
+        action: FieldMenuAction,
+    ) {
+        use crate::value_menu::ValueMenuEntry;
+        if let Some(value) = pending_for_entry(action.entry) {
+            if !self.read_only {
+                self.note_pane_edit(tab_id, rows, &action.name, &value);
+            }
+            self.write_rows(index, rows, &action.name, value);
+            return;
+        }
+        match action.entry {
+            ValueMenuEntry::ManualInput => {
+                self.focus_field = Some((tab_id, action.name));
+            }
+            ValueMenuEntry::DatePicker => {
+                let parts = temporal::parse_temporal(&action.draft, &action.type_name);
+                self.date_picker = Some(temporal::DatePickerState {
+                    tab_id,
+                    row: picker_row,
+                    column: action.index,
+                    type_name: action.type_name,
+                    parts,
+                    anchor: action.anchor,
+                });
+            }
+            ValueMenuEntry::JsonEditor => {
+                self.field_editor = Some(super::FieldEditor {
+                    tab_id,
+                    column: action.name,
+                    text: action.draft,
+                    json_editor: true,
+                });
+            }
+            ValueMenuEntry::Copy => {
+                ui.ctx().copy_text(action.copy);
+                self.push_toast("Copied.");
+            }
+            ValueMenuEntry::OpenEditor => {
+                self.field_editor = Some(super::FieldEditor {
+                    tab_id,
+                    column: action.name,
+                    text: action.draft,
+                    json_editor: false,
+                });
+            }
+            ValueMenuEntry::Separator
+            | ValueMenuEntry::Null
+            | ValueMenuEntry::Empty
+            | ValueMenuEntry::Default
+            | ValueMenuEntry::Now
+            | ValueMenuEntry::True
+            | ValueMenuEntry::False
+            | ValueMenuEntry::GenerateUuid => {}
+        }
+    }
+
+    fn apply_cell_value_action(
+        &mut self,
+        ui: &egui::Ui,
+        tab_id: u64,
+        action: grid::CellValueAction,
+        grid_edit: &mut Option<grid::GridEdit>,
+    ) {
+        use crate::value_menu::ValueMenuEntry;
+        if let Some(value) = pending_for_entry(action.entry) {
+            self.write_cell(tab_id, action.row, action.column, value);
+            return;
+        }
+        match action.entry {
+            ValueMenuEntry::ManualInput => {
+                *grid_edit = Some(grid::GridEdit {
+                    tab_id,
+                    row: action.row,
+                    column: action.column,
+                    text: action.text,
+                    focus: true,
+                });
+            }
+            ValueMenuEntry::DatePicker => {
+                let parts = temporal::parse_temporal(&action.text, &action.type_name);
+                self.date_picker = Some(temporal::DatePickerState {
+                    tab_id,
+                    row: action.row,
+                    column: action.column,
+                    type_name: action.type_name,
+                    parts,
+                    anchor: action.anchor,
+                });
+            }
+            ValueMenuEntry::JsonEditor | ValueMenuEntry::OpenEditor => {
+                let json_editor = action.entry == ValueMenuEntry::JsonEditor;
+                let column = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .and_then(|tab| tab.result.as_ref())
+                    .and_then(|set| set.columns.get(action.column))
+                    .map(|column| column.name.clone())
+                    .unwrap_or_default();
+                if !column.is_empty() {
                     self.field_editor = Some(super::FieldEditor {
                         tab_id,
                         column,
-                        text,
+                        text: action.text,
+                        json_editor,
                     });
                 }
             }
+            ValueMenuEntry::Copy => {
+                ui.ctx().copy_text(action.copy_text);
+                self.push_toast("Copied.");
+            }
+            ValueMenuEntry::Separator
+            | ValueMenuEntry::Null
+            | ValueMenuEntry::Empty
+            | ValueMenuEntry::Default
+            | ValueMenuEntry::Now
+            | ValueMenuEntry::True
+            | ValueMenuEntry::False
+            | ValueMenuEntry::GenerateUuid => {}
         }
     }
 
@@ -2068,15 +2184,22 @@ impl TableXApp {
             };
             let multiline =
                 draft.chars().count() > 48 || draft.contains('\n') || draft.contains("://");
+            let meta = tab
+                .column_meta
+                .get(&column.name)
+                .copied()
+                .unwrap_or_default();
             fields.push(FieldRow {
                 name: column.name.clone(),
                 type_name: column.type_name.clone(),
+                index: col,
                 draft,
                 hint,
                 copy,
                 dirty,
                 multiline,
-                temporal: table_sql::is_temporal(&column.type_name),
+                nullable: meta.nullable,
+                has_default: meta.has_default,
                 hidden_null: any_null,
             });
         }
@@ -2091,7 +2214,12 @@ impl TableXApp {
         let mut apply = false;
         let mut close = false;
         let editable = !self.read_only;
-        egui::Window::new(format!("Edit {}", editor.column))
+        let title = if editor.json_editor {
+            format!("JSON {}", editor.column)
+        } else {
+            format!("Edit {}", editor.column)
+        };
+        egui::Window::new(title)
             .id(egui::Id::unique("field-editor"))
             .collapsible(false)
             .resizable(true)
@@ -2358,6 +2486,7 @@ impl TableXApp {
             );
             let mut new_sel = selected.clone();
             let mut new_anchor = anchor;
+            let mut value_action = None;
             if let Some(result) = self.tabs[index].result.as_ref() {
                 let mut child = ui.new_child(
                     UiBuilder::new()
@@ -2377,9 +2506,15 @@ impl TableXApp {
                     None,
                     false,
                     &[],
+                    true,
                 );
+                value_action = output.value_action;
                 new_sel = output.selected;
                 new_anchor = output.anchor;
+            }
+            if let Some(action) = value_action {
+                let mut ignored = None;
+                self.apply_cell_value_action(ui, tab_id, action, &mut ignored);
             }
             if new_sel != selected {
                 if new_sel.is_empty() {
@@ -2688,18 +2823,18 @@ impl TableXApp {
         let mut started_edit = None;
         let mut edit_commit = false;
         let mut edit_cancel = false;
-        let mut temporal_pick = None;
+        let mut value_action = None;
 
         let (dirty, overlay) =
             cell_overlay(self.tabs[index].result.as_ref(), &self.tabs[index].pending);
-        let nullable_map = self.tabs[index].column_nullable.clone();
-        let column_nullable: Vec<bool> = self.tabs[index]
+        let meta_map = self.tabs[index].column_meta.clone();
+        let column_meta: Vec<crate::value_menu::ColumnMeta> = self.tabs[index]
             .result
             .as_ref()
             .map(|set| {
                 set.columns
                     .iter()
-                    .map(|column| nullable_map.get(&column.name).copied().unwrap_or(true))
+                    .map(|column| meta_map.get(&column.name).copied().unwrap_or_default())
                     .collect()
             })
             .unwrap_or_default();
@@ -2724,7 +2859,8 @@ impl TableXApp {
                 &overlay,
                 edit_for_tab,
                 mode == TableMode::Data && !self.read_only,
-                &column_nullable,
+                &column_meta,
+                true,
             );
             new_sel = output.selected;
             new_anchor = output.anchor;
@@ -2732,7 +2868,7 @@ impl TableXApp {
             started_edit = output.started_edit;
             edit_commit = output.edit_commit;
             edit_cancel = output.edit_cancel;
-            temporal_pick = output.temporal_pick;
+            value_action = output.value_action;
         } else if loading {
             let mut child = ui.new_child(UiBuilder::new().max_rect(grid_rect));
             child.horizontal(|ui| {
@@ -3103,44 +3239,8 @@ impl TableXApp {
                 focus: true,
             });
         }
-        if let Some(pick) = temporal_pick {
-            match pick {
-                grid::TemporalPick::Null { row, column } => {
-                    self.write_cell(tab_id, row, column, table_sql::PendingValue::Null);
-                }
-                grid::TemporalPick::Default { row, column } => {
-                    self.write_cell(tab_id, row, column, table_sql::PendingValue::Default);
-                }
-                grid::TemporalPick::Now { row, column } => {
-                    self.write_cell(tab_id, row, column, table_sql::PendingValue::Now);
-                }
-                grid::TemporalPick::Manual { row, column, text } => {
-                    grid_edit = Some(grid::GridEdit {
-                        tab_id,
-                        row,
-                        column,
-                        text,
-                        focus: true,
-                    });
-                }
-                grid::TemporalPick::DatePicker {
-                    row,
-                    column,
-                    anchor,
-                    text,
-                    type_name,
-                } => {
-                    let parts = temporal::parse_temporal(&text, &type_name);
-                    self.date_picker = Some(temporal::DatePickerState {
-                        tab_id,
-                        row,
-                        column,
-                        type_name,
-                        parts,
-                        anchor,
-                    });
-                }
-            }
+        if let Some(action) = value_action {
+            self.apply_cell_value_action(ui, tab_id, action, &mut grid_edit);
         }
         if let Some(mut picker) = self.date_picker.take() {
             if picker.tab_id == tab_id {
@@ -3889,6 +3989,27 @@ fn format_log_block(at: &str, sql: &str) -> String {
     format!("-- {at}\n{body}")
 }
 
+fn pending_for_entry(entry: crate::value_menu::ValueMenuEntry) -> Option<table_sql::PendingValue> {
+    use crate::value_menu::ValueMenuEntry;
+    match entry {
+        ValueMenuEntry::Null => Some(table_sql::PendingValue::Null),
+        ValueMenuEntry::Empty => Some(table_sql::PendingValue::Text(String::new())),
+        ValueMenuEntry::Default => Some(table_sql::PendingValue::Default),
+        ValueMenuEntry::Now => Some(table_sql::PendingValue::Now),
+        ValueMenuEntry::True => Some(table_sql::PendingValue::Bool(true)),
+        ValueMenuEntry::False => Some(table_sql::PendingValue::Bool(false)),
+        ValueMenuEntry::GenerateUuid => Some(table_sql::PendingValue::Text(
+            uuid::Uuid::new_v4().to_string(),
+        )),
+        ValueMenuEntry::Separator
+        | ValueMenuEntry::DatePicker
+        | ValueMenuEntry::JsonEditor
+        | ValueMenuEntry::ManualInput
+        | ValueMenuEntry::Copy
+        | ValueMenuEntry::OpenEditor => None,
+    }
+}
+
 fn menu_row(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
     if !enabled {
         let pal = theme::palette(ui.visuals().dark_mode);
@@ -3941,21 +4062,34 @@ fn group_header(ui: &mut egui::Ui, title: &str, open: bool) -> bool {
     }
 }
 
-enum FieldAction {
-    Set(String, table_sql::PendingValue),
-    Copy(String),
-    Open(String, String),
+struct FieldMenuAction {
+    entry: crate::value_menu::ValueMenuEntry,
+    name: String,
+    index: usize,
+    draft: String,
+    copy: String,
+    type_name: String,
+    anchor: egui::Rect,
+}
+
+/// Sidebar call site for the shared value menu. The grid builds the same model.
+pub(crate) fn sidebar_value_menu(
+    spec: &crate::value_menu::ValueMenuSpec<'_>,
+) -> Vec<crate::value_menu::ValueMenuItem> {
+    crate::value_menu::items(spec)
 }
 
 struct FieldRow {
     name: String,
     type_name: String,
+    index: usize,
     draft: String,
     hint: String,
     copy: String,
     dirty: bool,
     multiline: bool,
-    temporal: bool,
+    nullable: bool,
+    has_default: bool,
     hidden_null: bool,
 }
 
@@ -4484,6 +4618,8 @@ fn cell_overlay(
                 table_sql::PendingValue::Text(text) => CellValue::Text(text.clone()),
                 table_sql::PendingValue::Default => CellValue::Text("DEFAULT".into()),
                 table_sql::PendingValue::Now => CellValue::Text("NOW()".into()),
+                table_sql::PendingValue::Bool(true) => CellValue::Text("TRUE".into()),
+                table_sql::PendingValue::Bool(false) => CellValue::Text("FALSE".into()),
             };
             overlay.insert((*row, column), shown);
         }

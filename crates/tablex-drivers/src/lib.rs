@@ -143,12 +143,25 @@ mod server_tests {
         let lower = message.to_ascii_lowercase();
         // Pool timeouts happen when nothing answers on the port (or answers too
         // slowly) — treat them like a missing local server so CI without DBs skips.
+        // Windows WSAECONNREFUSED is "actively refused" / os error 10061, not the
+        // Unix "Connection refused" string.
         !(lower.contains("connection refused")
+            || lower.contains("actively refused")
+            || lower.contains("os error 10061")
             || lower.contains("connect timed out")
             || lower.contains("pool timed out")
             || lower.contains("timed out")
             || lower.contains("network is unreachable")
             || lower.contains("no route to host"))
+    }
+
+    #[test]
+    fn server_up_treats_windows_and_unix_refused_as_down() {
+        assert!(!server_up(
+            "No connection could be made because the target machine actively refused it. (os error 10061)"
+        ));
+        assert!(!server_up("Connection refused (os error 111)"));
+        assert!(server_up("password authentication failed for user \"sa\""));
     }
 
     #[tokio::test]

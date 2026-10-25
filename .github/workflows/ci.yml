@@ -1,0 +1,193 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    # `labeled` lets a `build-macos` label start the expensive package job.
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Which platform jobs to run
+        type: choice
+        options: [all, macos, linux, windows]
+        default: all
+
+# macOS minutes are 10×. Clippy/test on macOS: main pushes + manual dispatch.
+# Package macOS (.dmg): label `build-macos` on a PR, or this verification branch.
+# Linux + Windows cover PR signal cheaply. Jobs are independent (no fail-fast).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux
+    if: >
+      github.event_name != 'workflow_dispatch'
+      || inputs.platform == 'all'
+      || inputs.platform == 'linux'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux
+          cache-on-failure: true
+      - name: Install Linux deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config libssl-dev \
+            libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgtk-3-dev
+      # rustfmt is intentionally skipped: the tree is not currently fmt-clean.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+      - name: Test
+        run: cargo test --workspace
+
+  # Cheap packaging smoke on every PR so Release scripts are exercised without
+  # waiting for the Release workflow to land on the default branch.
+  package-linux:
+    name: Package Linux (smoke)
+    if: >
+      github.event_name != 'workflow_dispatch'
+      || inputs.platform == 'all'
+      || inputs.platform == 'linux'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: package-linux
+          cache-on-failure: true
+      - name: Install Linux deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config libssl-dev \
+            libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgtk-3-dev
+      - name: Package
+        run: |
+          chmod +x scripts/version.sh scripts/package/linux.sh
+          VERSION="$(scripts/version.sh get)"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          VERSION="$VERSION" scripts/package/linux.sh
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TableX-${{ env.VERSION }}-linux-smoke
+          path: dist/TableX-${{ env.VERSION }}-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  windows:
+    name: Windows
+    if: >
+      github.event_name != 'workflow_dispatch'
+      || inputs.platform == 'all'
+      || inputs.platform == 'windows'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-windows
+          cache-on-failure: true
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+      - name: Test
+        run: cargo test --workspace
+
+  macos:
+    name: macOS
+    # Skip on pull_request to conserve macOS minutes (10× billable).
+    if: >
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'workflow_dispatch'
+          && (inputs.platform == 'all' || inputs.platform == 'macos'))
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-macos
+          cache-on-failure: true
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+      - name: Test
+        run: cargo test --workspace
+      - name: Check aarch64-apple-darwin
+        run: cargo check --target aarch64-apple-darwin --workspace
+
+  # Opt-in macOS packaging (universal .dmg/.zip). Trigger with label
+  # `build-macos`, workflow_dispatch platform=macos|all, or this PR branch
+  # (one-off pre-merge validation of scripts/package/macos.sh).
+  package-macos:
+    name: Package macOS (smoke)
+    if: >
+      (github.event_name == 'pull_request'
+        && (contains(github.event.pull_request.labels.*.name, 'build-macos')
+            || github.head_ref == 'cursor/ci-releases-8b13'))
+      || (github.event_name == 'workflow_dispatch'
+          && (inputs.platform == 'all' || inputs.platform == 'macos'))
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: package-macos
+          cache-on-failure: true
+      - name: Package
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_NOTARY_PROFILE: ${{ secrets.APPLE_NOTARY_PROFILE }}
+        run: |
+          chmod +x scripts/version.sh scripts/package/macos.sh
+          VERSION="$(scripts/version.sh get)"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          VERSION="$VERSION" scripts/package/macos.sh
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TableX-${{ env.VERSION }}-macos-smoke
+          path: |
+            dist/TableX-${{ env.VERSION }}-macos-universal.dmg
+            dist/TableX-${{ env.VERSION }}-macos-universal.zip
+          if-no-files-found: error
+          retention-days: 3
