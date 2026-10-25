@@ -357,7 +357,8 @@ pub(super) enum PendingValue {
     Text(String),
     /// `SET col = DEFAULT`
     Default,
-    /// Engine clock: `CURRENT_TIMESTAMP` on SQLite, `NOW()` on Postgres and MySQL.
+    /// Engine clock: `NOW()` on Postgres, `CURRENT_TIMESTAMP` on MySQL/SQLite,
+    /// `SYSDATETIME()` on SQL Server.
     Now,
 }
 
@@ -531,12 +532,17 @@ fn pending_literal(value: &PendingValue, engine: EngineKind) -> String {
         PendingValue::Null => "NULL".into(),
         PendingValue::Text(text) => sql_literal(text),
         PendingValue::Default => "DEFAULT".into(),
-        PendingValue::Now => match engine {
-            EngineKind::Sqlite => "CURRENT_TIMESTAMP".into(),
-            EngineKind::Postgres | EngineKind::Mysql => "NOW()".into(),
-            EngineKind::SqlServer => "SYSUTCDATETIME()".into(),
-            EngineKind::Redis => "NOW()".into(),
-        },
+        PendingValue::Now => now_literal(engine).into(),
+    }
+}
+
+/// Dialect clock expression used when staging `NOW()` from the temporal menu.
+pub(super) fn now_literal(engine: EngineKind) -> &'static str {
+    match engine {
+        EngineKind::Postgres => "NOW()",
+        EngineKind::Mysql | EngineKind::Sqlite => "CURRENT_TIMESTAMP",
+        EngineKind::SqlServer => "SYSDATETIME()",
+        EngineKind::Redis => "NOW()",
     }
 }
 
@@ -778,6 +784,58 @@ mod tests {
         .unwrap();
         assert!(clock.contains("CURRENT_TIMESTAMP"));
         assert!(!clock.contains("NOW()"));
+
+        let mysql_now = update_sql(
+            EngineKind::Mysql,
+            "shop",
+            "brands",
+            &["id".into()],
+            &["id".into(), "updated_at".into()],
+            &[CellValue::Text("1".into()), CellValue::Null],
+            &[("updated_at".into(), PendingValue::Now)],
+        )
+        .unwrap();
+        assert!(
+            mysql_now.contains("CURRENT_TIMESTAMP"),
+            "{mysql_now}"
+        );
+
+        let sqlserver_now = update_sql(
+            EngineKind::SqlServer,
+            "dbo",
+            "brands",
+            &["id".into()],
+            &["id".into(), "updated_at".into()],
+            &[CellValue::Text("1".into()), CellValue::Null],
+            &[("updated_at".into(), PendingValue::Now)],
+        )
+        .unwrap();
+        assert!(
+            sqlserver_now.contains("SYSDATETIME()"),
+            "{sqlserver_now}"
+        );
+        assert!(!sqlserver_now.contains("SYSUTCDATETIME"));
+    }
+
+    #[test]
+    fn now_literal_matches_each_sql_dialect() {
+        assert_eq!(now_literal(EngineKind::Postgres), "NOW()");
+        assert_eq!(now_literal(EngineKind::Mysql), "CURRENT_TIMESTAMP");
+        assert_eq!(now_literal(EngineKind::Sqlite), "CURRENT_TIMESTAMP");
+        assert_eq!(now_literal(EngineKind::SqlServer), "SYSDATETIME()");
+    }
+
+    #[test]
+    fn null_default_and_text_pending_literals_are_unquoted_keywords() {
+        assert_eq!(pending_literal(&PendingValue::Null, EngineKind::Postgres), "NULL");
+        assert_eq!(
+            pending_literal(&PendingValue::Default, EngineKind::Mysql),
+            "DEFAULT"
+        );
+        assert_eq!(
+            pending_literal(&PendingValue::Text("2025-01-01".into()), EngineKind::Sqlite),
+            "'2025-01-01'"
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::grid;
 use crate::highlight;
 use crate::icons::{self, Icon};
+use crate::temporal::{self, DatePickerOutcome};
 use crate::theme::{self};
 use crate::widgets;
 
@@ -2021,6 +2022,7 @@ impl TableXApp {
                     &std::collections::HashMap::new(),
                     None,
                     false,
+                    &[],
                 );
                 new_sel = output.selected;
                 new_anchor = output.anchor;
@@ -2336,8 +2338,21 @@ impl TableXApp {
         let mut started_edit = None;
         let mut edit_commit = false;
         let mut edit_cancel = false;
+        let mut temporal_pick = None;
+
         let (dirty, overlay) =
             cell_overlay(self.tabs[index].result.as_ref(), &self.tabs[index].pending);
+        let nullable_map = self.tabs[index].column_nullable.clone();
+        let column_nullable: Vec<bool> = self.tabs[index]
+            .result
+            .as_ref()
+            .map(|set| {
+                set.columns
+                    .iter()
+                    .map(|column| nullable_map.get(&column.name).copied().unwrap_or(true))
+                    .collect()
+            })
+            .unwrap_or_default();
         let edit_for_tab = grid_edit
             .as_mut()
             .filter(|edit| edit.tab_id == tab_id && mode == TableMode::Data);
@@ -2359,6 +2374,7 @@ impl TableXApp {
                 &overlay,
                 edit_for_tab,
                 mode == TableMode::Data && !self.read_only,
+                &column_nullable,
             );
             new_sel = output.selected;
             new_anchor = output.anchor;
@@ -2366,6 +2382,7 @@ impl TableXApp {
             started_edit = output.started_edit;
             edit_commit = output.edit_commit;
             edit_cancel = output.edit_cancel;
+            temporal_pick = output.temporal_pick;
         } else if loading {
             let mut child = ui.new_child(UiBuilder::new().max_rect(grid_rect));
             child.horizontal(|ui| {
@@ -2735,6 +2752,66 @@ impl TableXApp {
                 text,
                 focus: true,
             });
+        }
+        if let Some(pick) = temporal_pick {
+            match pick {
+                grid::TemporalPick::Null { row, column } => {
+                    self.write_cell(tab_id, row, column, table_sql::PendingValue::Null);
+                }
+                grid::TemporalPick::Default { row, column } => {
+                    self.write_cell(tab_id, row, column, table_sql::PendingValue::Default);
+                }
+                grid::TemporalPick::Now { row, column } => {
+                    self.write_cell(tab_id, row, column, table_sql::PendingValue::Now);
+                }
+                grid::TemporalPick::Manual { row, column, text } => {
+                    grid_edit = Some(grid::GridEdit {
+                        tab_id,
+                        row,
+                        column,
+                        text,
+                        focus: true,
+                    });
+                }
+                grid::TemporalPick::DatePicker {
+                    row,
+                    column,
+                    anchor,
+                    text,
+                    type_name,
+                } => {
+                    let parts = temporal::parse_temporal(&text, &type_name);
+                    self.date_picker = Some(temporal::DatePickerState {
+                        tab_id,
+                        row,
+                        column,
+                        type_name,
+                        parts,
+                        anchor,
+                    });
+                }
+            }
+        }
+        if let Some(mut picker) = self.date_picker.take() {
+            if picker.tab_id == tab_id {
+                match temporal::show_date_picker(ui, &mut picker) {
+                    DatePickerOutcome::Ok => {
+                        let text = temporal::format_temporal(&picker.parts);
+                        self.write_cell(
+                            picker.tab_id,
+                            picker.row,
+                            picker.column,
+                            table_sql::PendingValue::Text(text),
+                        );
+                    }
+                    DatePickerOutcome::Cancel => {}
+                    DatePickerOutcome::None => {
+                        self.date_picker = Some(picker);
+                    }
+                }
+            } else {
+                self.date_picker = Some(picker);
+            }
         }
         self.grid_edit = grid_edit;
         if new_sel != selected {

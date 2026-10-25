@@ -97,6 +97,8 @@ pub struct TableXApp {
     commit_requests: HashMap<u64, u64>,
     commit_failed: bool,
     grid_edit: Option<crate::grid::GridEdit>,
+    /// Calendar popover opened from a temporal cell's Date Picker… action.
+    date_picker: Option<crate::temporal::DatePickerState>,
     field_editor: Option<FieldEditor>,
     import: import::ImportState,
     /// Right-pane Redis key editor (preview / loaded value for Commit).
@@ -356,6 +358,9 @@ struct Tab {
     pk_columns: Vec<String>,
     pk_known: bool,
     pk_request: u64,
+    /// Column name → nullable, from the structure query (for disabling Set NULL).
+    column_nullable: HashMap<String, bool>,
+    nullable_request: u64,
 }
 
 #[derive(Clone)]
@@ -583,6 +588,7 @@ impl TableXApp {
             commit_requests: HashMap::new(),
             commit_failed: false,
             grid_edit: None,
+            date_picker: None,
             field_editor: None,
             import: import::ImportState::default(),
             redis_draft: None,
@@ -987,6 +993,14 @@ impl TableXApp {
                     if let Some(tab) = self
                         .tabs
                         .iter_mut()
+                        .find(|tab| tab.nullable_request == request_id && request_id != 0)
+                    {
+                        tab.column_nullable = column_nullability(&outcome.result);
+                        continue;
+                    }
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
                         .find(|tab| tab.count_request == request_id && request_id != 0)
                     {
                         tab.row_total = first_count(&outcome.result);
@@ -1074,6 +1088,14 @@ impl TableXApp {
                             tab.pk_known = true;
                             tab.pk_columns.clear();
                         }
+                        continue;
+                    }
+                    if self
+                        .tabs
+                        .iter()
+                        .any(|tab| request_id != 0 && tab.nullable_request == request_id)
+                    {
+                        // Keep prior map; NULL stays enabled when metadata is unknown.
                         continue;
                     }
                     let meta_connection = self.tabs.iter().find_map(|tab| {
@@ -1574,6 +1596,8 @@ impl TableXApp {
             pk_columns: Vec::new(),
             pk_known: false,
             pk_request: 0,
+            column_nullable: HashMap::new(),
+            nullable_request: 0,
         });
         self.active_tab = self.tabs.len() - 1;
         let index = self.active_tab;
@@ -1623,6 +1647,8 @@ impl TableXApp {
             pk_columns: Vec::new(),
             pk_known: false,
             pk_request: 0,
+            column_nullable: HashMap::new(),
+            nullable_request: 0,
         });
         self.active_tab = self.tabs.len() - 1;
     }
@@ -1684,6 +1710,8 @@ impl TableXApp {
             pk_columns: Vec::new(),
             pk_known: false,
             pk_request: 0,
+            column_nullable: HashMap::new(),
+            nullable_request: 0,
         });
         self.active_tab = self.tabs.len() - 1;
         self.screen = Screen::Workspace;
@@ -1766,6 +1794,7 @@ impl TableXApp {
         self.tabs[index].count_request = 0;
         self.tabs[index].meta_request = 0;
         self.tabs[index].pk_request = 0;
+        self.tabs[index].nullable_request = 0;
         self.tabs[index].loading = true;
         self.tabs[index].error = None;
         if self
@@ -1821,6 +1850,11 @@ impl TableXApp {
         } else {
             None
         };
+        let nullable_sql = if mode == TableMode::Data {
+            table_sql::structure_sql(engine, &meta_schema, &table)
+        } else {
+            None
+        };
         let count_request = self.alloc_request();
         let meta_request = self.alloc_request();
         let pk_request = if pk_sql.is_some() {
@@ -1828,12 +1862,21 @@ impl TableXApp {
         } else {
             0
         };
+        let nullable_request = if nullable_sql.is_some() {
+            self.alloc_request()
+        } else {
+            0
+        };
         self.tabs[index].count_request = count_request;
         self.tabs[index].meta_request = meta_request;
         self.tabs[index].pk_request = pk_request;
+        self.tabs[index].nullable_request = nullable_request;
         if pk_sql.is_some() {
             self.tabs[index].pk_known = false;
             self.tabs[index].pk_columns.clear();
+        }
+        if nullable_sql.is_some() {
+            self.tabs[index].column_nullable.clear();
         }
         self.note_table_sql(index, &load_sql);
         if let Some(sql) = &count_sql {
@@ -1843,6 +1886,9 @@ impl TableXApp {
             self.note_table_sql(index, sql);
         }
         if let Some(sql) = &pk_sql {
+            self.note_table_sql(index, sql);
+        }
+        if let Some(sql) = &nullable_sql {
             self.note_table_sql(index, sql);
         }
         let max_rows = match mode {
@@ -1859,6 +1905,9 @@ impl TableXApp {
         }
         if let Some(sql) = pk_sql {
             self.engine.execute(pk_request, connection_id, sql, 32);
+        }
+        if let Some(sql) = nullable_sql {
+            self.engine.execute(nullable_request, connection_id, sql, 500);
         }
         self.request_tick();
     }
@@ -2612,6 +2661,41 @@ fn pk_names(result: &Option<ResultSet>) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+fn column_nullability(result: &Option<ResultSet>) -> HashMap<String, bool> {
+    let mut map = HashMap::new();
+    let Some(set) = result else {
+        return map;
+    };
+    let name_at = set
+        .columns
+        .iter()
+        .position(|column| column.name.eq_ignore_ascii_case("name"))
+        .unwrap_or(0);
+    let null_at = set.columns.iter().position(|column| {
+        let name = column.name.to_ascii_lowercase();
+        name == "nullable" || name == "is_nullable" || name == "notnull"
+    });
+    let Some(null_at) = null_at else {
+        return map;
+    };
+    for row in &set.rows {
+        let name = match row.get(name_at) {
+            Some(CellValue::Text(text)) if !text.is_empty() => text.clone(),
+            _ => continue,
+        };
+        let nullable = match row.get(null_at) {
+            Some(CellValue::Text(text)) => {
+                let lower = text.trim().to_ascii_lowercase();
+                lower == "yes" || lower == "true" || lower == "1" || lower.is_empty()
+            }
+            Some(CellValue::Null) => true,
+            None => true,
+        };
+        map.insert(name, nullable);
+    }
+    map
 }
 
 fn fill_sqlite_file_size(path: Option<&str>, meta: &mut TableMeta) {

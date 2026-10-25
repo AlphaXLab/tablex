@@ -6,6 +6,7 @@ mod app;
 mod grid;
 mod highlight;
 mod icons;
+mod temporal;
 mod theme;
 mod widgets;
 

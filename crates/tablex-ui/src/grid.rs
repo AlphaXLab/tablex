@@ -37,6 +37,22 @@ pub struct GridEdit {
     pub focus: bool,
 }
 
+/// Action chosen from the temporal cell ⌃⌄ menu.
+#[derive(Debug, Clone)]
+pub enum TemporalPick {
+    Null { row: usize, column: usize },
+    Default { row: usize, column: usize },
+    Now { row: usize, column: usize },
+    Manual { row: usize, column: usize, text: String },
+    DatePicker {
+        row: usize,
+        column: usize,
+        anchor: egui::Rect,
+        text: String,
+        type_name: String,
+    },
+}
+
 pub struct GridOutput {
     pub selected: Vec<usize>,
     pub anchor: usize,
@@ -45,6 +61,7 @@ pub struct GridOutput {
     pub started_edit: Option<(usize, usize, String)>,
     pub edit_commit: bool,
     pub edit_cancel: bool,
+    pub temporal_pick: Option<TemporalPick>,
 }
 
 pub fn data_grid(
@@ -58,6 +75,7 @@ pub fn data_grid(
     overlay: &HashMap<(usize, usize), CellValue>,
     edit: Option<&mut GridEdit>,
     editable: bool,
+    column_nullable: &[bool],
 ) -> GridOutput {
     let pal = theme::palette(ui.visuals().dark_mode);
     if result.columns.is_empty() && result.rows.is_empty() {
@@ -73,6 +91,7 @@ pub fn data_grid(
             started_edit: None,
             edit_commit: false,
             edit_cancel: false,
+            temporal_pick: None,
         };
     }
 
@@ -89,6 +108,7 @@ pub fn data_grid(
             started_edit: None,
             edit_commit: false,
             edit_cancel: false,
+            temporal_pick: None,
         };
     }
 
@@ -109,6 +129,7 @@ pub fn data_grid(
     let mut started_edit = None;
     let mut edit_commit = false;
     let mut edit_cancel = false;
+    let mut temporal_pick = None;
     let mut body_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(body_rect)
@@ -151,6 +172,7 @@ pub fn data_grid(
                 overlay,
                 edit,
                 editable,
+                column_nullable,
                 pal,
             );
             selection = rows.selected;
@@ -158,6 +180,7 @@ pub fn data_grid(
             started_edit = rows.started_edit;
             edit_commit = rows.edit_commit;
             edit_cancel = rows.edit_cancel;
+            temporal_pick = rows.temporal_pick;
             extend_sheet(ui, &widths, viewport.height(), row_count, pal);
         });
 
@@ -180,6 +203,7 @@ pub fn data_grid(
         started_edit,
         edit_commit,
         edit_cancel,
+        temporal_pick,
     }
 }
 
@@ -398,6 +422,7 @@ struct RowPick {
     started_edit: Option<(usize, usize, String)>,
     edit_commit: bool,
     edit_cancel: bool,
+    temporal_pick: Option<TemporalPick>,
 }
 
 fn body_rows(
@@ -413,6 +438,7 @@ fn body_rows(
     overlay: &HashMap<(usize, usize), CellValue>,
     mut edit: Option<&mut GridEdit>,
     editable: bool,
+    column_nullable: &[bool],
     pal: Palette,
 ) -> RowPick {
     let total = widths.iter().sum::<f32>();
@@ -422,6 +448,7 @@ fn body_rows(
         started_edit: None,
         edit_commit: false,
         edit_cancel: false,
+            temporal_pick: None,
     };
     if result.rows.is_empty() {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total.max(160.0), 36.0), Sense::hover());
@@ -558,28 +585,84 @@ fn body_rows(
                     }
                 }
             } else {
-                // Chevron hit-target only while the row is hovered — avoids N idle interacts.
-                let chevron_clicked = if temporal && response.hovered() {
-                    paint_temporal_chevron(
+                paint_cell(ui, cell_rect, cell, numeric, temporal, pal);
+                if temporal {
+                    let menu_id = ui.scope_id().with((
+                        "temporal-menu",
+                        tab_id,
+                        row_index,
+                        col_index,
+                    ));
+                    let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+                    let chevron = paint_temporal_chevron(
                         ui,
                         cell_rect,
                         tab_id,
                         row_index,
                         col_index,
                         pal,
-                    )
-                    .clicked()
-                } else {
-                    if temporal {
-                        // Still draw the affordance without a widget.
-                        paint_temporal_chevron_glyph(ui.painter(), cell_rect, pal.text_faint);
-                    }
-                    false
-                };
-                paint_cell(ui, cell_rect, cell, numeric, temporal, pal);
+                        response.hovered() || menu_open,
+                    );
+                    let text = match cell {
+                        CellValue::Null => String::new(),
+                        CellValue::Text(text) => text.clone(),
+                    };
+                    let type_name = result
+                        .columns
+                        .get(col_index)
+                        .map(|column| column.type_name.clone())
+                        .unwrap_or_default();
+                    let nullable = column_nullable.get(col_index).copied().unwrap_or(true);
+                    egui::Popup::menu(&chevron)
+                        .id(menu_id)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                        .align(egui::RectAlign::BOTTOM_END)
+                        .gap(2.0)
+                        .width(168.0)
+                        .show(|ui| {
+                            ui.set_min_width(156.0);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            if temporal_menu_row(ui, "NULL", editable && nullable) {
+                                pick.temporal_pick = Some(TemporalPick::Null {
+                                    row: row_index,
+                                    column: col_index,
+                                });
+                            }
+                            if temporal_menu_row(ui, "DEFAULT", editable) {
+                                pick.temporal_pick = Some(TemporalPick::Default {
+                                    row: row_index,
+                                    column: col_index,
+                                });
+                            }
+                            if temporal_menu_row(ui, "NOW()", editable) {
+                                pick.temporal_pick = Some(TemporalPick::Now {
+                                    row: row_index,
+                                    column: col_index,
+                                });
+                            }
+                            ui.separator();
+                            if temporal_menu_row(ui, "Date Picker…", editable) {
+                                pick.temporal_pick = Some(TemporalPick::DatePicker {
+                                    row: row_index,
+                                    column: col_index,
+                                    anchor: cell_rect,
+                                    text: text.clone(),
+                                    type_name: type_name.clone(),
+                                });
+                            }
+                            if temporal_menu_row(ui, "Manual input…", editable) {
+                                pick.temporal_pick = Some(TemporalPick::Manual {
+                                    row: row_index,
+                                    column: col_index,
+                                    text: text.clone(),
+                                });
+                            }
+                        });
+                }
                 let open_editor = editable
-                    && ((response.double_clicked() && pointer_col == Some(col_index))
-                        || chevron_clicked);
+                    && response.double_clicked()
+                    && pointer_col == Some(col_index)
+                    && pick.temporal_pick.is_none();
                 if open_editor {
                     let text = match cell {
                         CellValue::Null => String::new(),
@@ -591,10 +674,29 @@ fn body_rows(
             x += width;
         }
 
-        if response.clicked() && pick.started_edit.is_none() {
-            let (rows, next_anchor) = click_selection(selected, anchor, row_index, mods);
-            pick.selected = rows;
-            pick.anchor = next_anchor;
+        // Chevron / menu clicks must not replace the current row selection.
+        let menu_consumed = pick.temporal_pick.is_some() || pick.started_edit.is_some();
+        if response.clicked() && !menu_consumed {
+            let on_chevron = pointer.is_some_and(|pos| {
+                let mut x = rect.min.x + x_before;
+                for col_index in first_col..last_col {
+                    let width = widths[col_index];
+                    let cell_rect =
+                        Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(width, row_h));
+                    if col_kind.get(col_index).is_some_and(|(_, temporal)| *temporal)
+                        && temporal_chevron_rect(cell_rect).contains(pos)
+                    {
+                        return true;
+                    }
+                    x += width;
+                }
+                false
+            });
+            if !on_chevron {
+                let (rows, next_anchor) = click_selection(selected, anchor, row_index, mods);
+                pick.selected = rows;
+                pick.anchor = next_anchor;
+            }
         }
     }
 
@@ -794,6 +896,7 @@ fn paint_temporal_chevron(
     row: usize,
     column: usize,
     pal: Palette,
+    show: bool,
 ) -> egui::Response {
     let handle = temporal_chevron_rect(cell);
     let response = ui.interact(
@@ -802,13 +905,48 @@ fn paint_temporal_chevron(
             .with(("temporal-chevron", tab_id, row, column)),
         Sense::click(),
     );
-    let color = if response.hovered() {
-        pal.text
+    if show || response.hovered() {
+        let color = if response.hovered() {
+            pal.text
+        } else {
+            pal.text_faint
+        };
+        paint_temporal_chevron_glyph(ui.painter(), cell, color);
     } else {
-        pal.text_faint
+        paint_temporal_chevron_glyph(ui.painter(), cell, pal.text_faint);
+    }
+    response.on_hover_text("Date / time value")
+}
+
+fn temporal_menu_row(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let width = ui.available_width().max(140.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
     };
-    paint_temporal_chevron_glyph(ui.painter(), cell, color);
-    response.on_hover_text("Edit date/time")
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), sense);
+    let hot = enabled && response.hovered();
+    if hot {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), pal.accent);
+    }
+    let color = if !enabled {
+        pal.text_faint
+    } else if hot {
+        Color32::WHITE
+    } else {
+        pal.text
+    };
+    ui.painter().text(
+        rect.left_center() + egui::vec2(10.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        theme::ui(12.5),
+        color,
+    );
+    enabled && response.clicked()
 }
 
 fn is_temporal(type_name: &str) -> bool {
