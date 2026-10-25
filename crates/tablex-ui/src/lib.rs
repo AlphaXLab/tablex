@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod edit_keys;
 mod grid;
 mod highlight;
 mod icons;

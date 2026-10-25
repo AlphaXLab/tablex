@@ -206,26 +206,36 @@ impl StatusColor {
     }
 }
 
-/// How the password field is persisted. There is no OS keychain in this build —
-/// "store in config" writes the secret into `connections.json` (mode 0600).
+/// How the password field is persisted.
+///
+/// `store_in_config` writes the secret into `connections.json` (mode 0600).
+/// `keychain` keeps it beside that file on Linux (`keychain.json`, mode 0600)
+/// and in the macOS keychain via `security`. `ask_every_time` stores nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PasswordStorage {
     #[default]
     StoreInConfig,
     AskEveryTime,
+    Keychain,
 }
 
 impl PasswordStorage {
-    pub fn all() -> [Self; 2] {
-        [Self::StoreInConfig, Self::AskEveryTime]
+    pub fn all() -> [Self; 3] {
+        [Self::StoreInConfig, Self::AskEveryTime, Self::Keychain]
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::StoreInConfig => "Store in TableX config",
             Self::AskEveryTime => "Ask every time",
+            Self::Keychain => "Save in Keychain",
         }
+    }
+
+    /// Secrets with these modes are omitted from `connections.json`.
+    pub fn keeps_secrets_out_of_config(self) -> bool {
+        matches!(self, Self::AskEveryTime | Self::Keychain)
     }
 }
 
@@ -390,10 +400,10 @@ impl ConnectionConfig {
         config
     }
 
-    /// Config written to disk. Clears secrets when storage is ask-every-time.
+    /// Config written to disk. Clears secrets for ask-every-time and keychain.
     pub fn for_persistence(&self) -> Self {
         let mut config = self.clone();
-        if config.password_storage == PasswordStorage::AskEveryTime {
+        if config.password_storage.keeps_secrets_out_of_config() {
             config.password.clear();
             config.ssh_password.clear();
             config.ssh_passphrase.clear();
@@ -539,5 +549,13 @@ mod tests {
         assert!(saved.password.is_empty());
         assert!(saved.ssh_password.is_empty());
         assert!(saved.ssh_passphrase.is_empty());
+
+        config.password_storage = PasswordStorage::Keychain;
+        config.password = "db-secret".into();
+        let saved = config.for_persistence();
+        assert!(saved.password.is_empty());
+        assert!(saved.ssh_password.is_empty());
+        assert_eq!(saved.password_storage, PasswordStorage::Keychain);
+        assert_eq!(PasswordStorage::Keychain.label(), "Save in Keychain");
     }
 }

@@ -113,8 +113,11 @@ pub fn search_field(
         egui::pos2(rect.max.x - 8.0, rect.max.y - 2.0),
     );
     let mut child = ui.new_child(UiBuilder::new().max_rect(edit_rect));
+    let edit_id = child.make_persistent_id(("search-edit", hint));
+    let punched = crate::edit_keys::punch(child.ctx(), edit_id, text);
     let edit = child.add(
         egui::TextEdit::singleline(text)
+            .id(edit_id)
             .hint_text(hint)
             .frame(Frame::NONE)
             .font(egui::TextStyle::Body)
@@ -122,6 +125,7 @@ pub fn search_field(
             // desired size (that feedback loop grows side panels / windows).
             .desired_width(f32::INFINITY),
     );
+    crate::edit_keys::finish(child.ctx(), edit_id, edit.has_focus(), punched);
     if grab_focus {
         edit.request_focus();
     }

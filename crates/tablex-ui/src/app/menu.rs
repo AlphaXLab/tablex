@@ -401,7 +401,8 @@ impl TableXApp {
             self.apply_menu(MenuAction::Discard);
         } else if !editing && self.alt_delete() {
             self.open_truncate_confirm();
-        } else if !editing && self.take(cmd(Key::Delete)) {
+        } else if self.take(cmd(Key::Backspace)) || self.take(cmd(Key::Delete)) {
+            // ⌘⌫ / Ctrl+Backspace, and the old Ctrl+Del chord. Never DROP TABLE.
             self.apply_menu(MenuAction::Delete);
         }
         if self.take(cmd_alt(Key::Slash)) {
@@ -575,14 +576,12 @@ impl TableXApp {
             MenuAction::Commit => self.commit_table_edits(),
             MenuAction::Discard => self.discard_table_edits(),
             MenuAction::Preview => self.push_toast("Quick Look is not in this version yet."),
-            MenuAction::AddRow => self.push_toast(
-                "Adding rows is not in this version yet. TODO: inline insert and commit.",
-            ),
+            MenuAction::AddRow => self.stage_insert_row(),
             MenuAction::Duplicate => self.stub("Duplicate Rows"),
             MenuAction::Cut => self.stub("Cut"),
             MenuAction::Copy | MenuAction::CopyCells => self.copy_selected_row(),
             MenuAction::Paste | MenuAction::PasteCells => self.stub("Paste"),
-            MenuAction::Delete => self.open_delete_confirm(),
+            MenuAction::Delete => self.command_backspace(),
             MenuAction::SelectAll => self.stub("Select All"),
             MenuAction::LineComment => self.toggle_line_comment(),
             MenuAction::BlockComment => self.stub("Toggle Block Comment"),
@@ -599,10 +598,17 @@ impl TableXApp {
             MenuAction::FindNext => self.stub("Find Next"),
             MenuAction::FindPrev => self.stub("Find Previous"),
             MenuAction::FindItems | MenuAction::OpenAnything => self.focus_items(),
-            MenuAction::ToggleLeft => self.show_sidebar = !self.show_sidebar,
-            MenuAction::ToggleRight => self.show_inspector = !self.show_inspector,
+            MenuAction::ToggleLeft => {
+                self.show_sidebar = !self.show_sidebar;
+                self.persist_chrome();
+            }
+            MenuAction::ToggleRight => {
+                self.show_inspector = !self.show_inspector;
+                self.persist_chrome();
+            }
             MenuAction::ToggleBottom => {
                 self.show_log = !self.show_log;
+                self.persist_chrome();
                 self.push_toast(if self.show_log {
                     "Bottom sidebar is on."
                 } else {
@@ -724,7 +730,10 @@ impl TableXApp {
 
     fn focus_items(&mut self) {
         self.screen = Screen::Workspace;
-        self.show_sidebar = true;
+        if !self.show_sidebar {
+            self.show_sidebar = true;
+            self.persist_chrome();
+        }
         self.sidebar_tab = super::SidebarTab::Items;
         self.focus_item_search = true;
     }

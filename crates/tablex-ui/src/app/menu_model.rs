@@ -200,7 +200,7 @@ pub(super) fn workspace_menu(
                     MenuAction::PasteCells,
                 ),
                 MenuNode::Separator,
-                item("Delete", Some(cmd(Key::Delete)), MenuAction::Delete),
+                item("Delete", Some(cmd(Key::Backspace)), MenuAction::Delete),
                 item("Select All", Some(cmd(Key::A)), MenuAction::SelectAll),
                 MenuNode::Separator,
                 item(

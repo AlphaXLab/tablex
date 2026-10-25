@@ -57,6 +57,19 @@ struct StoreFile {
     /// When set, schema pickers include catalog schemas such as `pg_catalog`.
     #[serde(default)]
     show_system_schemas: bool,
+    /// Left sidebar visibility. Default on for older files.
+    #[serde(default = "default_true")]
+    show_sidebar: bool,
+    /// Right inspector starts hidden.
+    #[serde(default)]
+    show_inspector: bool,
+    /// Statement log under the table footer. Default on for older files.
+    #[serde(default = "default_true")]
+    show_log: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_version() -> u32 {
@@ -69,6 +82,9 @@ pub struct ConnectionStore {
     theme: ThemePreference,
     last_schemas: HashMap<Uuid, String>,
     show_system_schemas: bool,
+    show_sidebar: bool,
+    show_inspector: bool,
+    show_log: bool,
 }
 
 impl ConnectionStore {
@@ -81,6 +97,9 @@ impl ConnectionStore {
                 theme: ThemePreference::Dark,
                 last_schemas: HashMap::new(),
                 show_system_schemas: false,
+                show_sidebar: true,
+                show_inspector: false,
+                show_log: true,
             });
         }
         let text = fs::read_to_string(&path)?;
@@ -91,6 +110,9 @@ impl ConnectionStore {
             theme: file.theme,
             last_schemas: file.last_schemas,
             show_system_schemas: file.show_system_schemas,
+            show_sidebar: file.show_sidebar,
+            show_inspector: file.show_inspector,
+            show_log: file.show_log,
         })
     }
 
@@ -105,6 +127,9 @@ impl ConnectionStore {
             theme: ThemePreference::Dark,
             last_schemas: HashMap::new(),
             show_system_schemas: false,
+            show_sidebar: true,
+            show_inspector: false,
+            show_log: true,
         }
     }
 
@@ -124,6 +149,9 @@ impl ConnectionStore {
                 .collect(),
             last_schemas: self.last_schemas.clone(),
             show_system_schemas: self.show_system_schemas,
+            show_sidebar: self.show_sidebar,
+            show_inspector: self.show_inspector,
+            show_log: self.show_log,
         };
         let text = serde_json::to_string_pretty(&file)? + "\n";
         let tmp = self.path.with_extension("json.tmp");
@@ -175,6 +203,17 @@ impl ConnectionStore {
 
     pub fn set_show_system_schemas(&mut self, on: bool) {
         self.show_system_schemas = on;
+    }
+
+    /// `(sidebar, inspector, statement log)`.
+    pub fn chrome(&self) -> (bool, bool, bool) {
+        (self.show_sidebar, self.show_inspector, self.show_log)
+    }
+
+    pub fn set_chrome(&mut self, sidebar: bool, inspector: bool, log: bool) {
+        self.show_sidebar = sidebar;
+        self.show_inspector = inspector;
+        self.show_log = log;
     }
 
     pub fn path(&self) -> &Path {
@@ -276,5 +315,6 @@ mod tests {
         let legacy_store = ConnectionStore::load(&legacy_path).unwrap();
         assert!(legacy_store.last_schema(id).is_none());
         assert!(!legacy_store.show_system_schemas());
+        assert_eq!(legacy_store.chrome(), (true, false, true));
     }
 }

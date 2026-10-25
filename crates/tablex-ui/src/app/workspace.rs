@@ -158,6 +158,7 @@ impl TableXApp {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let chrome_before = (self.show_sidebar, self.show_inspector, self.show_log);
         let pal = theme::palette(ui.visuals().dark_mode);
         let theme_now = self.store.theme();
         let mut open_connections = false;
@@ -361,6 +362,9 @@ impl TableXApp {
 
         self.show_sidebar = sidebar;
         self.show_inspector = inspector;
+        if (self.show_sidebar, self.show_inspector, self.show_log) != chrome_before {
+            self.persist_chrome();
+        }
         if let Some(focus) = schema_pick {
             match focus {
                 Some(name) => {
@@ -672,9 +676,9 @@ impl TableXApp {
                             }
                         }
                     }
-                    // Bare names while one schema is selected. Qualify only when
-                    // rows from more than one schema are on screen together.
-                    let qualify = focus.is_none() && shown_schemas.len() > 1;
+                    // Item names are never schema-qualified. The schema picker
+                    // already says which schema is on screen.
+                    let qualify = sidebar_qualifies_names();
                     let active = self.tabs.get(self.active_tab).and_then(|tab| {
                         if tab.kind == TabKind::Table && tab.connection_id == Some(*connection_id) {
                             Some((tab.schema.clone(), tab.table.clone()))
@@ -1683,32 +1687,29 @@ impl TableXApp {
                                 .max(40.0);
                         // INFINITY fills the allocated region without reporting a
                         // larger desired width back into the panel (growth loop).
-                        let edit = if field.multiline {
-                            egui::TextEdit::multiline(&mut field.draft)
-                                .desired_rows(3)
-                                .desired_width(f32::INFINITY)
-                        } else {
-                            egui::TextEdit::singleline(&mut field.draft)
-                                .desired_width(f32::INFINITY)
-                        };
+                        let field_id = ui.make_persistent_id(("row-field", tab_id, &field.name));
+                        let punched = crate::edit_keys::punch(ui.ctx(), field_id, &mut field.draft);
                         let response = ui
                             .allocate_ui_with_layout(
                                 egui::vec2(width, if field.multiline { 54.0 } else { 24.0 }),
                                 Layout::top_down(egui::Align::Min),
                                 |ui| {
+                                    let widget = if field.multiline {
+                                        egui::TextEdit::multiline(&mut field.draft).desired_rows(3)
+                                    } else {
+                                        egui::TextEdit::singleline(&mut field.draft)
+                                    };
                                     ui.add(
-                                        edit.font(theme::mono(13.0))
+                                        widget
+                                            .font(theme::mono(13.0))
+                                            .desired_width(f32::INFINITY)
                                             .hint_text(
                                                 egui::RichText::new(&field.hint)
                                                     .color(pal.text_faint)
                                                     .size(13.0),
                                             )
                                             .interactive(editable)
-                                            .id(ui.make_persistent_id((
-                                                "row-field",
-                                                tab_id,
-                                                &field.name,
-                                            ))),
+                                            .id(field_id),
                                     )
                                 },
                             )
@@ -1720,6 +1721,7 @@ impl TableXApp {
                             response.request_focus();
                             clear_focus = true;
                         }
+                        crate::edit_keys::finish(ui.ctx(), field_id, response.has_focus(), punched);
                         if field.dirty {
                             ui.painter().rect_stroke(
                                 response.rect.expand(1.0),
@@ -2124,22 +2126,30 @@ impl TableXApp {
         }
         let tab = self.tabs.get(self.active_tab)?;
         let result = tab.result.as_ref()?;
+        let base = result.rows.len();
         let mut fields = Vec::new();
         for (col, column) in result.columns.iter().enumerate() {
             let mut values = Vec::new();
             let mut any_null = true;
             for row in rows {
-                let cell = result
-                    .rows
-                    .get(*row)
-                    .and_then(|cells| cells.get(col))
-                    .cloned()
-                    .unwrap_or(CellValue::Null);
-                let pending = tab
-                    .pending
-                    .get(row)
-                    .and_then(|cells| cells.get(&column.name))
-                    .cloned();
+                let (cell, pending) = if *row >= base {
+                    let map = tab.pending_inserts.get(*row - base);
+                    let pending = map.and_then(|cells| cells.get(&column.name)).cloned();
+                    (CellValue::Null, pending)
+                } else {
+                    let cell = result
+                        .rows
+                        .get(*row)
+                        .and_then(|cells| cells.get(col))
+                        .cloned()
+                        .unwrap_or(CellValue::Null);
+                    let pending = tab
+                        .pending
+                        .get(row)
+                        .and_then(|cells| cells.get(&column.name))
+                        .cloned();
+                    (cell, pending)
+                };
                 let value = pending.unwrap_or_else(|| table_sql::cell_pending(&cell));
                 any_null &= matches!(value, table_sql::PendingValue::Null);
                 values.push(value);
@@ -2150,11 +2160,7 @@ impl TableXApp {
             });
             let (draft, hint, copy, mut dirty) = match agreed {
                 Some(table_sql::Consensus::Same(value)) => {
-                    let dirty = rows.iter().any(|row| {
-                        tab.pending
-                            .get(row)
-                            .is_some_and(|cells| cells.contains_key(&column.name))
-                    });
+                    let dirty = rows.iter().any(|row| field_is_dirty(tab, base, *row, &column.name));
                     let copy = match &value {
                         table_sql::PendingValue::Null => "NULL".into(),
                         other => table_sql::pending_display(other),
@@ -2169,11 +2175,7 @@ impl TableXApp {
                     String::new(),
                     "(multiple values)".into(),
                     "(multiple values)".into(),
-                    rows.iter().any(|row| {
-                        tab.pending
-                            .get(row)
-                            .is_some_and(|cells| cells.contains_key(&column.name))
-                    }),
+                    rows.iter().any(|row| field_is_dirty(tab, base, *row, &column.name)),
                 ),
             };
             let draft = if let Some(edit) = live {
@@ -2211,6 +2213,7 @@ impl TableXApp {
             return;
         };
         let mut text = editor.text.clone();
+        let editor_key = (editor.tab_id, editor.column.clone());
         let mut apply = false;
         let mut close = false;
         let editable = !self.read_only;
@@ -2228,13 +2231,17 @@ impl TableXApp {
             .max_width(720.0)
             .title_frame(theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
-                ui.add(
+                let id = ui.make_persistent_id(("field-editor-body", editor_key.0, &editor_key.1));
+                let punched = crate::edit_keys::punch(ui.ctx(), id, &mut text);
+                let response = ui.add(
                     egui::TextEdit::multiline(&mut text)
+                        .id(id)
                         .desired_rows(12)
                         .desired_width(420.0)
                         .font(theme::mono(13.0))
                         .interactive(editable),
                 );
+                crate::edit_keys::finish(ui.ctx(), id, response.has_focus(), punched);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
@@ -2507,6 +2514,8 @@ impl TableXApp {
                     false,
                     &[],
                     true,
+                    &[],
+                    &std::collections::HashSet::new(),
                 );
                 value_action = output.value_action;
                 new_sel = output.selected;
@@ -2689,8 +2698,11 @@ impl TableXApp {
                         ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
                     }
                 };
+                let edit_id = ui.make_persistent_id(("sql-body", tab_id));
+                let punched =
+                    crate::edit_keys::punch(ui.ctx(), edit_id, &mut self.tabs[index].sql);
                 let edited = egui::TextEdit::multiline(&mut self.tabs[index].sql)
-                    .id_salt(("sql", tab_id))
+                    .id(edit_id)
                     .code_editor()
                     .frame(
                         Frame::new()
@@ -2701,7 +2713,15 @@ impl TableXApp {
                     .desired_width(ui.available_width().max(520.0))
                     .layouter(&mut layouter)
                     .show(ui);
-                if let Some(range) = edited.cursor_range {
+                crate::edit_keys::finish(
+                    ui.ctx(),
+                    edit_id,
+                    edited.response.has_focus(),
+                    punched,
+                );
+                if let Some(index_at) = punched {
+                    self.tabs[index].cursor = index_at;
+                } else if let Some(range) = edited.cursor_range {
                     self.tabs[index].cursor = range.primary.index.into();
                 }
             });
@@ -2731,7 +2751,9 @@ impl TableXApp {
             .pending
             .values()
             .map(|cells| cells.len())
-            .sum::<usize>();
+            .sum::<usize>()
+            + self.tabs[index].pending_deletes.len()
+            + self.tabs[index].pending_inserts.len();
         let mode = self.tabs[index].mode;
         let mut filters_open = self.tabs[index].filters_open;
         let mut columns_open = self.tabs[index].columns_open;
@@ -2841,6 +2863,23 @@ impl TableXApp {
         let edit_for_tab = grid_edit
             .as_mut()
             .filter(|edit| edit.tab_id == tab_id && mode == TableMode::Data);
+        let deleted = self.tabs[index].pending_deletes.clone();
+        let trailing = insert_display_rows(
+            self.tabs[index].result.as_ref(),
+            &self.tabs[index].pending_inserts,
+        );
+        let mut dirty = dirty;
+        if let Some(result) = self.tabs[index].result.as_ref() {
+            let base = result.rows.len();
+            for (offset, map) in self.tabs[index].pending_inserts.iter().enumerate() {
+                for name in map.keys() {
+                    if let Some(column) = result.columns.iter().position(|column| &column.name == name)
+                    {
+                        dirty.insert((base + offset, column));
+                    }
+                }
+            }
+        }
         if let Some(result) = self.tabs[index].result.as_ref() {
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -2861,6 +2900,8 @@ impl TableXApp {
                 mode == TableMode::Data && !self.read_only,
                 &column_meta,
                 true,
+                &trailing,
+                &deleted,
             );
             new_sel = output.selected;
             new_anchor = output.anchor;
@@ -3007,6 +3048,7 @@ impl TableXApp {
         let mut filters_clicked = false;
         let mut columns_clicked = false;
         let mut mode_pick = None;
+        let mut structure_pick = None;
         let mut add_clicked = false;
         let mut commit_clicked = false;
         let mut discard_clicked = false;
@@ -3029,7 +3071,10 @@ impl TableXApp {
                     mode
                 };
                 mode_pick = mode_control(ui, shown, allow_structure);
-                let add_label = match shown {
+                if allow_structure && matches!(mode, TableMode::Structure | TableMode::Index) {
+                    structure_pick = structure_page_control(ui, mode);
+                }
+                let add_label = match mode {
                     TableMode::Data => {
                         if is_redis {
                             "Key"
@@ -3037,7 +3082,8 @@ impl TableXApp {
                             "Row"
                         }
                     }
-                    TableMode::Structure | TableMode::Index => "Column",
+                    TableMode::Structure => "Column",
+                    TableMode::Index => "Index",
                 };
                 if allow_structure && plus_button(ui, add_label).clicked() {
                     add_clicked = true;
@@ -3184,7 +3230,7 @@ impl TableXApp {
             tab.limit_open = limit_open;
             tab.limit_draft = limit_draft.clone();
             tab.offset_draft = offset_draft.clone();
-            if let Some(next_mode) = mode_pick {
+            if let Some(next_mode) = mode_pick.or(structure_pick) {
                 if next_mode != tab.mode {
                     tab.mode = next_mode;
                     reload = true;
@@ -3312,17 +3358,19 @@ impl TableXApp {
             }
         }
         if add_clicked {
-            self.push_toast(match mode {
-                TableMode::Data => {
-                    "Adding rows is not in this version yet. TODO: inline insert and commit."
-                }
-                TableMode::Structure => {
-                    "Adding columns is not in this version yet. TODO: alter the table on commit."
-                }
-                TableMode::Index => {
-                    "Adding indexes is not in this version yet. TODO: create the index on commit."
-                }
-            });
+            if mode == TableMode::Data && !is_redis {
+                self.stage_insert_row();
+            } else {
+                self.push_toast(match mode {
+                    TableMode::Data => "Adding rows is not available for this engine.",
+                    TableMode::Structure => {
+                        "Adding columns is not in this version yet. TODO: alter the table on commit."
+                    }
+                    TableMode::Index => {
+                        "Adding indexes is not in this version yet. TODO: create the index on commit."
+                    }
+                });
+            }
         }
         if reload {
             self.reload_table(index);
@@ -4079,6 +4127,18 @@ pub(crate) fn sidebar_value_menu(
     crate::value_menu::items(spec)
 }
 
+fn field_is_dirty(tab: &super::Tab, base: usize, row: usize, column: &str) -> bool {
+    if row >= base {
+        tab.pending_inserts
+            .get(row - base)
+            .is_some_and(|cells| cells.contains_key(column))
+    } else {
+        tab.pending
+            .get(&row)
+            .is_some_and(|cells| cells.contains_key(column))
+    }
+}
+
 struct FieldRow {
     name: String,
     type_name: String,
@@ -4314,6 +4374,54 @@ fn pager_control(ui: &mut egui::Ui, can_prev: bool, can_next: bool, gear_open: b
         gear: hits.remove(0),
         next: hits.remove(0),
     }
+}
+
+fn structure_page_control(ui: &mut egui::Ui, current: TableMode) -> Option<TableMode> {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let pages = [TableMode::Structure, TableMode::Index];
+    let labels = ["Columns", "Indexes"];
+    let height = 28.0;
+    let seg = 84.0;
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(seg * pages.len() as f32, height), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), pal.input);
+    let mut picked = None;
+    for (index, mode) in pages.iter().enumerate() {
+        let piece = Rect::from_min_size(
+            egui::pos2(rect.min.x + seg * index as f32, rect.min.y),
+            egui::vec2(seg, height),
+        )
+        .shrink(2.0);
+        let response = ui.interact(
+            piece,
+            ui.scope_id().with(("structure-page", index)),
+            Sense::click(),
+        );
+        if *mode == current {
+            ui.painter()
+                .rect_filled(piece, CornerRadius::same(6), pal.elevated);
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(piece, CornerRadius::same(6), pal.hover);
+        }
+        let color = if *mode == current {
+            pal.text
+        } else {
+            pal.text_muted
+        };
+        ui.painter().text(
+            piece.center(),
+            Align2::CENTER_CENTER,
+            labels[index],
+            theme::semi(12.0),
+            color,
+        );
+        if response.clicked() {
+            picked = Some(*mode);
+        }
+    }
+    picked
 }
 
 fn mode_control(ui: &mut egui::Ui, current: TableMode, allow_structure: bool) -> Option<TableMode> {
@@ -4586,6 +4694,32 @@ fn footer_status(
         let end = offset + row_count as u64;
         format!("{start}-{end} of {total} rows")
     }
+}
+
+fn insert_display_rows(
+    result: Option<&tablex_core::ResultSet>,
+    inserts: &[std::collections::HashMap<String, table_sql::PendingValue>],
+) -> Vec<Vec<CellValue>> {
+    let Some(result) = result else {
+        return Vec::new();
+    };
+    inserts
+        .iter()
+        .map(|map| {
+            result
+                .columns
+                .iter()
+                .map(|column| match map.get(&column.name) {
+                    None | Some(table_sql::PendingValue::Null) => CellValue::Null,
+                    Some(table_sql::PendingValue::Text(text)) => CellValue::Text(text.clone()),
+                    Some(table_sql::PendingValue::Default) => CellValue::Text("DEFAULT".into()),
+                    Some(table_sql::PendingValue::Now) => CellValue::Text("NOW()".into()),
+                    Some(table_sql::PendingValue::Bool(true)) => CellValue::Text("TRUE".into()),
+                    Some(table_sql::PendingValue::Bool(false)) => CellValue::Text("FALSE".into()),
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn cell_overlay(
@@ -4903,7 +5037,7 @@ fn item_menu(
         ui.close();
         action = ItemAction::Truncate;
     }
-    if menu_row_hint(ui, "Delete…", delete_shortcut(), !read_only) {
+    if menu_row_hint(ui, "Delete…", "", !read_only) {
         ui.close();
         action = ItemAction::Delete;
     }
@@ -5015,14 +5149,6 @@ fn truncate_shortcut() -> &'static str {
         "⌥⌫"
     } else {
         "Alt+Del"
-    }
-}
-
-fn delete_shortcut() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌘⌫"
-    } else {
-        "Ctrl+Del"
     }
 }
 
@@ -5236,6 +5362,11 @@ mod tests {
 
     #[test]
     fn labels_are_bare_for_one_schema_and_qualified_for_many() {
+        assert!(!sidebar_qualifies_names());
+        assert_eq!(
+            relation_label("cms_service", "Access", sidebar_qualifies_names()),
+            "Access"
+        );
         assert_eq!(relation_label("cms_service", "Access", false), "Access");
         assert_eq!(
             relation_label("cms_service", "Access", true),
@@ -5674,6 +5805,10 @@ fn schema_noun(engine: EngineKind) -> &'static str {
         EngineKind::Mysql | EngineKind::Redis | EngineKind::Sqlite => "database",
         EngineKind::Postgres | EngineKind::SqlServer => "schema",
     }
+}
+
+fn sidebar_qualifies_names() -> bool {
+    false
 }
 
 fn relation_label(schema: &str, name: &str, qualify: bool) -> String {

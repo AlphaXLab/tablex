@@ -4,9 +4,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use tablex_core::{
-    demo_database_path, format_connect_error, parse_connection_url, qualified_name, quote_ident,
-    CellValue, ConnectionConfig, ConnectionStore, EngineKind, Environment, PasswordStorage,
-    RelationInfo, RelationKind, ResultSet, SshAuthMethod, SslMode, StatusColor, ThemePreference,
+    delete_connection_secrets, demo_database_path, format_connect_error, hydrate_connection,
+    parse_connection_url, qualified_name, quote_ident, sync_keychain, CellValue, ConnectionConfig,
+    ConnectionStore, EngineKind, Environment, PasswordStorage, RelationInfo, RelationKind,
+    ResultSet, SshAuthMethod, SslMode, StatusColor, ThemePreference,
 };
 use tablex_engine::{EngineEvent, EngineHandle};
 use uuid::Uuid;
@@ -379,6 +380,10 @@ struct Tab {
     hidden_columns: Vec<String>,
     /// Uncommitted cell edits, keyed by the row index in the current page.
     pending: HashMap<usize, HashMap<String, table_sql::PendingValue>>,
+    /// Loaded rows staged for DELETE until Commit.
+    pending_deletes: HashSet<usize>,
+    /// Rows staged for INSERT, appended after the loaded page.
+    pending_inserts: Vec<HashMap<String, table_sql::PendingValue>>,
     /// Undo / redo stack for `pending` mutations on this tab.
     pending_history: pending_history::PendingHistory,
     pk_columns: Vec<String>,
@@ -564,6 +569,7 @@ impl TableXApp {
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, store.theme());
         let show_system_schemas = store.show_system_schemas();
+        let (show_sidebar, show_inspector, show_log) = store.chrome();
         Self {
             ctx: cc.egui_ctx.clone(),
             store,
@@ -584,9 +590,9 @@ impl TableXApp {
             status,
             screen: Screen::Welcome,
             sidebar_tab: SidebarTab::Items,
-            show_sidebar: true,
-            // Inspector starts hidden; toolbar / View → Toggle Right Sidebar shows it.
-            show_inspector: false,
+            show_sidebar,
+            // Inspector starts hidden unless a previous session left it open.
+            show_inspector,
             collapsed_groups: HashSet::new(),
             show_tables: true,
             show_views: true,
@@ -605,7 +611,7 @@ impl TableXApp {
             group_draft: String::new(),
             focus_group_name: false,
             recent: Vec::new(),
-            show_log: true,
+            show_log,
             show_results: true,
             ui_zoom: 1.0,
             focus_item_search: false,
@@ -1000,6 +1006,8 @@ impl TableXApp {
                                     self.tabs.iter().position(|tab| tab.id == tab_id)
                                 {
                                     self.tabs[index].pending.clear();
+                                    self.tabs[index].pending_deletes.clear();
+                                    self.tabs[index].pending_inserts.clear();
                                     self.tabs[index].pending_history.clear();
                                     self.status = "Committed.".into();
                                     self.push_toast("Committed.");
@@ -1044,8 +1052,10 @@ impl TableXApp {
                     }
                     let mut discarded_edits = false;
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.request == request_id) {
-                        discarded_edits = !tab.pending.is_empty();
+                        discarded_edits = tab_has_staged_edits(tab);
                         tab.pending.clear();
+                        tab.pending_deletes.clear();
+                        tab.pending_inserts.clear();
                         tab.pending_history.clear();
                         tab.loading = false;
                         tab.error = None;
@@ -1238,6 +1248,8 @@ impl TableXApp {
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
+        let mut config = config;
+        hydrate_connection(self.store.path(), &mut config);
         self.form = FormState::from_config(&config);
         self.show_form = true;
     }
@@ -1252,11 +1264,19 @@ impl TableXApp {
             }
         };
         let id = config.id;
-        // Keep the typed password in memory for Ask every time during this session.
+        if config.password_storage == PasswordStorage::Keychain
+            && !sync_keychain(self.store.path(), &config)
+        {
+            self.form
+                .set_error("Could not save the password in the keychain.");
+        }
+        // Keep the typed password in memory for this session. Disk copy is cleared
+        // again inside ConnectionStore::save for ask-every-time and keychain.
         let mut stored = config.for_persistence();
-        if stored.password_storage == PasswordStorage::AskEveryTime {
-            // Preserve in-memory password for immediate Connect/Test after Save.
+        if stored.password_storage.keeps_secrets_out_of_config() {
             stored.password = config.password.clone();
+            stored.ssh_password = config.ssh_password.clone();
+            stored.ssh_passphrase = config.ssh_passphrase.clone();
         }
         self.store.upsert(stored);
         if let Err(err) = self.store.save() {
@@ -1461,6 +1481,8 @@ impl TableXApp {
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
+        let mut config = config;
+        hydrate_connection(self.store.path(), &mut config);
         self.form.pending_connect = false;
         self.form.pending_test = false;
         self.form.busy = false;
@@ -1487,6 +1509,7 @@ impl TableXApp {
     fn delete_connection(&mut self, id: Uuid) {
         self.engine.disconnect(id);
         self.live.remove(&id);
+        delete_connection_secrets(self.store.path(), id);
         self.store.remove(id);
         if let Err(err) = self.store.save() {
             self.status = format!("Could not update saved connections: {err}");
@@ -1663,6 +1686,8 @@ impl TableXApp {
             known_columns: Vec::new(),
             hidden_columns: Vec::new(),
             pending: HashMap::new(),
+            pending_deletes: HashSet::new(),
+            pending_inserts: Vec::new(),
             pending_history: pending_history::PendingHistory::default(),
             pk_columns: Vec::new(),
             pk_known: false,
@@ -1714,6 +1739,8 @@ impl TableXApp {
             known_columns: Vec::new(),
             hidden_columns: Vec::new(),
             pending: HashMap::new(),
+            pending_deletes: HashSet::new(),
+            pending_inserts: Vec::new(),
             pending_history: pending_history::PendingHistory::default(),
             pk_columns: Vec::new(),
             pk_known: false,
@@ -1777,6 +1804,8 @@ impl TableXApp {
             known_columns: Vec::new(),
             hidden_columns: Vec::new(),
             pending: HashMap::new(),
+            pending_deletes: HashSet::new(),
+            pending_inserts: Vec::new(),
             pending_history: pending_history::PendingHistory::default(),
             pk_columns: Vec::new(),
             pk_known: false,
@@ -2368,11 +2397,13 @@ impl TableXApp {
             self.push_toast("Read-only is on. This statement was not run.");
             return;
         }
-        if self.tabs[index].pending.is_empty() {
+        if !tab_has_staged_edits(&self.tabs[index]) {
             self.push_toast("Nothing to commit.");
             return;
         }
-        if !self.tabs[index].pk_known {
+        let needs_pk = !self.tabs[index].pending_deletes.is_empty()
+            || self.tabs[index].pending.values().any(|cells| !cells.is_empty());
+        if needs_pk && !self.tabs[index].pk_known {
             self.push_toast("Still reading the primary key for this table.");
             return;
         }
@@ -2396,9 +2427,25 @@ impl TableXApp {
         let schema = self.tabs[index].schema.clone();
         let table = self.tabs[index].table.clone();
         let pending = self.tabs[index].pending.clone();
+        let deletes = self.tabs[index].pending_deletes.clone();
+        let inserts = self.tabs[index].pending_inserts.clone();
         let mut statements = Vec::new();
+        let mut delete_rows: Vec<usize> = deletes.iter().copied().collect();
+        delete_rows.sort_unstable();
+        for row in delete_rows {
+            let Some(original) = result.rows.get(row) else {
+                continue;
+            };
+            match table_sql::delete_sql(engine, &schema, &table, &pk, &columns, original) {
+                Ok(sql) => statements.push(sql),
+                Err(err) => {
+                    self.push_toast(err.message());
+                    return;
+                }
+            }
+        }
         for (row, cells) in &pending {
-            if cells.is_empty() {
+            if cells.is_empty() || deletes.contains(row) {
                 continue;
             }
             let Some(original) = result.rows.get(*row) else {
@@ -2414,6 +2461,15 @@ impl TableXApp {
                 Ok(sql) => statements.push(sql),
                 Err(err) => {
                     self.push_toast(err.message());
+                    return;
+                }
+            }
+        }
+        for values in &inserts {
+            match table_sql::insert_row_sql(engine, &schema, &table, values) {
+                Some(sql) => statements.push(sql),
+                None => {
+                    self.push_toast("This engine cannot insert a staged row.");
                     return;
                 }
             }
@@ -2441,11 +2497,13 @@ impl TableXApp {
             self.push_toast("Nothing to discard.");
             return;
         };
-        if self.tabs[index].pending.is_empty() {
+        if !tab_has_staged_edits(&self.tabs[index]) {
             self.push_toast("Nothing to discard.");
             return;
         }
         self.tabs[index].pending.clear();
+        self.tabs[index].pending_deletes.clear();
+        self.tabs[index].pending_inserts.clear();
         self.tabs[index].pending_history.clear();
         self.push_toast("Discarded uncommitted edits.");
     }
@@ -2472,10 +2530,12 @@ impl TableXApp {
             return;
         };
         let tab = &mut self.tabs[index];
-        if !tab.pending_history.undo(&mut tab.pending) {
+        let mut rows = pending_history::capture_rows(&tab.pending_deletes, &tab.pending_inserts);
+        if !tab.pending_history.undo(&mut tab.pending, &mut rows) {
             self.push_toast("Nothing to undo.");
             return;
         }
+        pending_history::apply_rows(&mut tab.pending_deletes, &mut tab.pending_inserts, rows);
         self.status = "Undid pending edit.".into();
     }
 
@@ -2486,10 +2546,12 @@ impl TableXApp {
             return;
         };
         let tab = &mut self.tabs[index];
-        if !tab.pending_history.redo(&mut tab.pending) {
+        let mut rows = pending_history::capture_rows(&tab.pending_deletes, &tab.pending_inserts);
+        if !tab.pending_history.redo(&mut tab.pending, &mut rows) {
             self.push_toast("Nothing to redo.");
             return;
         }
+        pending_history::apply_rows(&mut tab.pending_deletes, &mut tab.pending_inserts, rows);
         self.status = "Redid pending edit.".into();
     }
 
@@ -2589,8 +2651,23 @@ impl TableXApp {
         let Some(col) = result.columns.iter().position(|item| item.name == column) else {
             return;
         };
-        let before = pending_history::snapshot_cells(&self.tabs[index].pending, rows, column);
+        let base = result.rows.len();
+        let rows_before = pending_history::capture_rows(
+            &self.tabs[index].pending_deletes,
+            &self.tabs[index].pending_inserts,
+        );
+        let base_rows: Vec<usize> = rows.iter().copied().filter(|row| *row < base).collect();
+        let before =
+            pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
         for &row in rows {
+            if row >= base {
+                let insert_at = row - base;
+                let Some(map) = self.tabs[index].pending_inserts.get_mut(insert_at) else {
+                    continue;
+                };
+                apply_insert_cell(map, column, &value);
+                continue;
+            }
             let original = result
                 .rows
                 .get(row)
@@ -2617,10 +2694,176 @@ impl TableXApp {
                     .insert(column.to_string(), value.clone());
             }
         }
-        let after = pending_history::snapshot_cells(&self.tabs[index].pending, rows, column);
+        let after = pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
+        let rows_after = pending_history::capture_rows(
+            &self.tabs[index].pending_deletes,
+            &self.tabs[index].pending_inserts,
+        );
         self.tabs[index]
             .pending_history
-            .push(pending_history::PendingEdit { before, after });
+            .push(pending_history::PendingEdit {
+                before,
+                after,
+                rows_before,
+                rows_after,
+            });
+    }
+
+    fn stage_insert_row(&mut self) {
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Open a table before adding a row.");
+            return;
+        };
+        let mode = self.tabs[index].mode;
+        let sql = self.tabs[index]
+            .connection_id
+            .and_then(|id| self.store.get(id))
+            .is_some_and(|config| config.engine.is_sql());
+        if mode != TableMode::Data || !sql {
+            self.push_toast(match mode {
+                TableMode::Data => "Adding rows is not available for this engine.",
+                TableMode::Structure => {
+                    "Adding columns is not in this version yet. TODO: alter the table on commit."
+                }
+                TableMode::Index => {
+                    "Adding indexes is not in this version yet. TODO: create the index on commit."
+                }
+            });
+            return;
+        }
+        if self.tabs[index].result.is_none() {
+            self.push_toast("Wait for the table to load.");
+            return;
+        }
+        let rows_before = pending_history::capture_rows(
+            &self.tabs[index].pending_deletes,
+            &self.tabs[index].pending_inserts,
+        );
+        self.tabs[index].pending_inserts.push(HashMap::new());
+        let rows_after = pending_history::capture_rows(
+            &self.tabs[index].pending_deletes,
+            &self.tabs[index].pending_inserts,
+        );
+        self.tabs[index]
+            .pending_history
+            .push(pending_history::PendingEdit {
+                before: Vec::new(),
+                after: Vec::new(),
+                rows_before,
+                rows_after,
+            });
+        let base = self.tabs[index]
+            .result
+            .as_ref()
+            .map(|set| set.rows.len())
+            .unwrap_or(0);
+        let row = base + self.tabs[index].pending_inserts.len() - 1;
+        let tab_id = self.tabs[index].id;
+        self.selected_rows.insert(tab_id, vec![row]);
+        self.selection_anchor.insert(tab_id, row);
+        self.status = "Row staged. Commit to insert it.".into();
+    }
+
+    fn stage_delete_selected(&mut self) {
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        let Some(index) = self.active_table_index() else {
+            return;
+        };
+        if self.tabs[index].mode != TableMode::Data {
+            return;
+        }
+        let sql = self.tabs[index]
+            .connection_id
+            .and_then(|id| self.store.get(id))
+            .is_some_and(|config| config.engine.is_sql());
+        if !sql {
+            return;
+        }
+        let tab_id = self.tabs[index].id;
+        let selected = self.selected_rows.get(&tab_id).cloned().unwrap_or_default();
+        if selected.is_empty() {
+            return;
+        }
+        let base = self.tabs[index]
+            .result
+            .as_ref()
+            .map(|set| set.rows.len())
+            .unwrap_or(0);
+        let rows_before = pending_history::capture_rows(
+            &self.tabs[index].pending_deletes,
+            &self.tabs[index].pending_inserts,
+        );
+        let mut drop_inserts = Vec::new();
+        for row in &selected {
+            if *row >= base {
+                drop_inserts.push(*row - base);
+            } else {
+                self.tabs[index].pending_deletes.insert(*row);
+            }
+        }
+        drop_inserts.sort_unstable();
+        drop_inserts.dedup();
+        for offset in drop_inserts.into_iter().rev() {
+            if offset < self.tabs[index].pending_inserts.len() {
+                self.tabs[index].pending_inserts.remove(offset);
+            }
+        }
+        let rows_after = pending_history::capture_rows(
+            &self.tabs[index].pending_deletes,
+            &self.tabs[index].pending_inserts,
+        );
+        self.tabs[index]
+            .pending_history
+            .push(pending_history::PendingEdit {
+                before: Vec::new(),
+                after: Vec::new(),
+                rows_before,
+                rows_after,
+            });
+        let kept: Vec<usize> = selected.into_iter().filter(|row| *row < base).collect();
+        if kept.is_empty() {
+            self.selected_rows.remove(&tab_id);
+            self.selection_anchor.remove(&tab_id);
+        } else {
+            self.selection_anchor.insert(tab_id, kept[0]);
+            self.selected_rows.insert(tab_id, kept);
+        }
+        self.status = "Delete staged. Commit to run it.".into();
+    }
+
+    fn persist_chrome(&mut self) {
+        self.store
+            .set_chrome(self.show_sidebar, self.show_inspector, self.show_log);
+        if let Err(err) = self.store.save() {
+            self.status = format!("Could not save layout: {err}");
+        }
+    }
+
+    fn command_backspace(&mut self) {
+        let text_focused = self.ctx.egui_wants_keyboard_input();
+        let table_data = self.active_table_index().is_some_and(|index| {
+            self.tabs[index].kind == TabKind::Table && self.tabs[index].mode == TableMode::Data
+        });
+        let rows_selected = self.active_table_index().is_some_and(|index| {
+            let id = self.tabs[index].id;
+            self.selected_rows
+                .get(&id)
+                .is_some_and(|rows| !rows.is_empty())
+        });
+        match crate::edit_keys::route_command_backspace(text_focused, table_data, rows_selected) {
+            crate::edit_keys::CommandBackspace::DeleteToLineStart => {
+                crate::edit_keys::arm(&self.ctx);
+            }
+            crate::edit_keys::CommandBackspace::StageDeleteRows => self.stage_delete_selected(),
+            crate::edit_keys::CommandBackspace::Ignore => {}
+        }
     }
 
     fn set_theme(&mut self, theme: ThemePreference) {
@@ -2789,6 +3032,25 @@ fn fill_sqlite_file_size(path: Option<&str>, meta: &mut TableMeta) {
     }
     if meta.total_size.is_none() {
         meta.total_size = Some(bytes);
+    }
+}
+
+fn tab_has_staged_edits(tab: &Tab) -> bool {
+    !tab.pending.is_empty() || !tab.pending_deletes.is_empty() || !tab.pending_inserts.is_empty()
+}
+
+fn apply_insert_cell(
+    map: &mut HashMap<String, table_sql::PendingValue>,
+    column: &str,
+    value: &table_sql::PendingValue,
+) {
+    match value {
+        table_sql::PendingValue::Null => {
+            map.remove(column);
+        }
+        other => {
+            map.insert(column.to_string(), other.clone());
+        }
     }
 }
 

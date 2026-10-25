@@ -294,7 +294,7 @@ pub fn show_date_picker(ui: &mut egui::Ui, state: &mut DatePickerState) -> DateP
                             },
                         );
                     }
-                    // Cancel left / OK right inside the fixed content width (no expand).
+                    // Cancel left. Today and OK sit together on the right.
                     ui.allocate_ui_with_layout(
                         egui::vec2(PICKER_CONTENT_W, 28.0),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -305,6 +305,7 @@ pub fn show_date_picker(ui: &mut egui::Ui, state: &mut DatePickerState) -> DateP
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
                                     let ok = ui.add(
                                         egui::Button::new(
                                             egui::RichText::new("OK").color(Color32::WHITE),
@@ -313,6 +314,13 @@ pub fn show_date_picker(ui: &mut egui::Ui, state: &mut DatePickerState) -> DateP
                                     );
                                     if ok.clicked() {
                                         outcome = DatePickerOutcome::Ok;
+                                    }
+                                    if ui.button("Today").clicked() {
+                                        let now = Local::now();
+                                        state.parts.date = Some(now.date_naive());
+                                        if state.parts.has_time {
+                                            state.parts.time = Some(now.time());
+                                        }
                                     }
                                 },
                             );
@@ -369,11 +377,6 @@ fn calendar_ui(ui: &mut egui::Ui, state: &mut DatePickerState, pal: Palette) {
                     state.parts.date = Some(date);
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Today").clicked() {
-                    state.parts.date = Some(today);
-                }
-            });
         },
     );
 

@@ -1647,6 +1647,8 @@ impl TableXApp {
             false,
             &[],
             false,
+            &[],
+            &std::collections::HashSet::new(),
         );
         self.import.preview_selected = output.selected;
         self.import.preview_anchor = output.anchor;
@@ -1699,6 +1701,7 @@ impl TableXApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            .title_frame(theme::sheet_title_frame(ctx))
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(460.0)
             .show(ctx, |ui| {
@@ -1741,6 +1744,7 @@ impl TableXApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            .title_frame(theme::sheet_title_frame(ctx))
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(640.0)
             .show(ctx, |ui| {

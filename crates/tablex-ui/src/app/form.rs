@@ -484,17 +484,10 @@ impl TableXApp {
         form_row(ui, label_w, "Host/Socket", |ui| {
             ui.horizontal(|ui| {
                 let host_w = (field_w - 120.0).max(160.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.form.host)
-                        .hint_text("127.0.0.1")
-                        .desired_width(host_w),
-                );
+                text_line(ui, "form-host", &mut self.form.host, "127.0.0.1", host_w);
                 ui.label(RichText::new("Port").color(pal.text_muted).size(12.5));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.form.port)
-                        .hint_text(self.form.engine.default_port().to_string())
-                        .desired_width(72.0),
-                );
+                let port_hint = self.form.engine.default_port().to_string();
+                text_line(ui, "form-port", &mut self.form.port, port_hint, 72.0);
             });
         });
 
@@ -504,11 +497,7 @@ impl TableXApp {
             "user name"
         };
         form_row(ui, label_w, "User", |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.form.username)
-                    .hint_text(user_hint)
-                    .desired_width(field_w),
-            );
+            text_line(ui, "form-user", &mut self.form.username, user_hint, field_w);
         });
 
         form_row(ui, label_w, "Password", |ui| {
@@ -519,12 +508,12 @@ impl TableXApp {
                 } else {
                     "password"
                 };
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.form.password)
-                        .password(true)
+                let pass_id = ui.make_persistent_id("form-password");
+                crate::edit_keys::show_singleline(ui, pass_id, &mut self.form.password, |edit| {
+                    edit.password(true)
                         .hint_text(pass_hint)
-                        .desired_width(pass_w),
-                );
+                        .desired_width(pass_w)
+                });
                 egui::ComboBox::from_id_salt("password-storage")
                     .selected_text(self.form.password_storage.label())
                     .width(190.0)
@@ -572,6 +561,17 @@ impl TableXApp {
             });
         });
     }
+}
+
+fn text_line(
+    ui: &mut egui::Ui,
+    salt: &str,
+    text: &mut String,
+    hint: impl Into<egui::WidgetText>,
+    width: f32,
+) -> egui::Response {
+    let id = ui.make_persistent_id(salt);
+    crate::edit_keys::show_singleline(ui, id, text, |edit| edit.hint_text(hint).desired_width(width))
 }
 
 fn form_row(ui: &mut egui::Ui, label_w: f32, label: &str, add: impl FnOnce(&mut egui::Ui)) {
