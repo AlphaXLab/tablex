@@ -2,8 +2,7 @@
 //! row selection for the inspector.
 //!
 //! Layout follows TablePlus: capped auto column widths with ellipsis, numeric
-//! right-align, dim right-aligned NULL, and a chevron affordance on temporal
-//! cells.
+//! right-align, dim right-aligned NULL, and a value-menu chevron on each cell.
 
 use std::collections::{HashMap, HashSet};
 
@@ -41,20 +40,23 @@ pub struct GridEdit {
     pub focus: bool,
 }
 
-/// Action chosen from the temporal cell ⌃⌄ menu.
+/// Action chosen from the shared cell value menu.
 #[derive(Debug, Clone)]
-pub enum TemporalPick {
-    Null { row: usize, column: usize },
-    Default { row: usize, column: usize },
-    Now { row: usize, column: usize },
-    Manual { row: usize, column: usize, text: String },
-    DatePicker {
-        row: usize,
-        column: usize,
-        anchor: egui::Rect,
-        text: String,
-        type_name: String,
-    },
+pub struct CellValueAction {
+    pub row: usize,
+    pub column: usize,
+    pub entry: crate::value_menu::ValueMenuEntry,
+    pub anchor: egui::Rect,
+    pub text: String,
+    pub type_name: String,
+    pub copy_text: String,
+}
+
+/// Grid call site for the shared value menu. The sidebar builds the same model.
+pub fn cell_value_menu(
+    spec: &crate::value_menu::ValueMenuSpec<'_>,
+) -> Vec<crate::value_menu::ValueMenuItem> {
+    crate::value_menu::items(spec)
 }
 
 pub struct GridOutput {
@@ -65,7 +67,7 @@ pub struct GridOutput {
     pub started_edit: Option<(usize, usize, String)>,
     pub edit_commit: bool,
     pub edit_cancel: bool,
-    pub temporal_pick: Option<TemporalPick>,
+    pub value_action: Option<CellValueAction>,
 }
 
 pub fn data_grid(
@@ -79,7 +81,8 @@ pub fn data_grid(
     overlay: &HashMap<(usize, usize), CellValue>,
     edit: Option<&mut GridEdit>,
     editable: bool,
-    column_nullable: &[bool],
+    column_meta: &[crate::value_menu::ColumnMeta],
+    value_menus: bool,
 ) -> GridOutput {
     let pal = theme::palette(ui.visuals().dark_mode);
     if result.columns.is_empty() && result.rows.is_empty() {
@@ -95,7 +98,7 @@ pub fn data_grid(
             started_edit: None,
             edit_commit: false,
             edit_cancel: false,
-            temporal_pick: None,
+            value_action: None,
         };
     }
 
@@ -112,7 +115,7 @@ pub fn data_grid(
             started_edit: None,
             edit_commit: false,
             edit_cancel: false,
-            temporal_pick: None,
+            value_action: None,
         };
     }
 
@@ -133,7 +136,7 @@ pub fn data_grid(
     let mut started_edit = None;
     let mut edit_commit = false;
     let mut edit_cancel = false;
-    let mut temporal_pick = None;
+    let mut value_action = None;
     let mut body_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(body_rect)
@@ -195,7 +198,8 @@ pub fn data_grid(
                 overlay,
                 edit,
                 editable,
-                column_nullable,
+                column_meta,
+                value_menus,
                 pal,
             );
             selection = rows.selected;
@@ -203,7 +207,7 @@ pub fn data_grid(
             started_edit = rows.started_edit;
             edit_commit = rows.edit_commit;
             edit_cancel = rows.edit_cancel;
-            temporal_pick = rows.temporal_pick;
+            value_action = rows.value_action;
             extend_sheet(ui, &widths, viewport.height(), row_count, pal);
         });
 
@@ -230,7 +234,7 @@ pub fn data_grid(
         started_edit,
         edit_commit,
         edit_cancel,
-        temporal_pick,
+        value_action,
     }
 }
 
@@ -519,7 +523,7 @@ struct RowPick {
     started_edit: Option<(usize, usize, String)>,
     edit_commit: bool,
     edit_cancel: bool,
-    temporal_pick: Option<TemporalPick>,
+    value_action: Option<CellValueAction>,
 }
 
 fn body_rows(
@@ -535,7 +539,8 @@ fn body_rows(
     overlay: &HashMap<(usize, usize), CellValue>,
     mut edit: Option<&mut GridEdit>,
     editable: bool,
-    column_nullable: &[bool],
+    column_meta: &[crate::value_menu::ColumnMeta],
+    value_menus: bool,
     pal: Palette,
 ) -> RowPick {
     let total = widths.iter().sum::<f32>();
@@ -545,7 +550,7 @@ fn body_rows(
         started_edit: None,
         edit_commit: false,
         edit_cancel: false,
-            temporal_pick: None,
+        value_action: None,
     };
     if result.rows.is_empty() {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total.max(160.0), 36.0), Sense::hover());
@@ -595,10 +600,7 @@ fn body_rows(
     }
 
     if first_row > 0 {
-        ui.allocate_exact_size(
-            egui::vec2(total, first_row as f32 * row_h),
-            Sense::hover(),
-        );
+        ui.allocate_exact_size(egui::vec2(total, first_row as f32 * row_h), Sense::hover());
     }
 
     let mods = ui.input(|input| input.modifiers);
@@ -608,8 +610,7 @@ fn body_rows(
         let row = &result.rows[row_index];
         // One interact per row — per-cell Sense::click was the main hover/scroll cost
         // on tiny tables (N_cols widgets × every frame while the pointer moves).
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(total, row_h), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(total, row_h), Sense::click());
         // Skip paint when the row misses the clip. `rect` is in ui coordinates.
         // `viewport` is only the scroll offset, so comparing the two hides every
         // row once the grid sits lower on the screen than it is tall.
@@ -696,25 +697,29 @@ fn body_rows(
                 }
             } else {
                 paint_cell(ui, cell_rect, cell, numeric, temporal, pal);
-                if temporal {
-                    let menu_id = ui.scope_id().with((
-                        "temporal-menu",
-                        tab_id,
-                        row_index,
-                        col_index,
-                    ));
-                    let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+                let menu_id = ui
+                    .scope_id()
+                    .with(("value-menu", tab_id, row_index, col_index));
+                let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+                let secondary =
+                    value_menus && response.secondary_clicked() && pointer_col == Some(col_index);
+                if secondary {
+                    egui::Popup::open_id(ui.ctx(), menu_id);
+                }
+                // Temporal cells always show the chevron. Other types show it on
+                // hover, while the menu is open, or after a right-click.
+                let show_chevron =
+                    value_menus && (temporal || response.hovered() || menu_open || secondary);
+                if show_chevron {
                     let chevron = paint_temporal_chevron(
-                        ui,
-                        cell_rect,
-                        tab_id,
-                        row_index,
-                        col_index,
-                        pal,
-                        response.hovered() || menu_open,
+                        ui, cell_rect, tab_id, row_index, col_index, pal, true,
                     );
                     let text = match cell {
                         CellValue::Null => String::new(),
+                        CellValue::Text(text) => text.clone(),
+                    };
+                    let copy_text = match cell {
+                        CellValue::Null => "NULL".to_string(),
                         CellValue::Text(text) => text.clone(),
                     };
                     let type_name = result
@@ -722,57 +727,42 @@ fn body_rows(
                         .get(col_index)
                         .map(|column| column.type_name.clone())
                         .unwrap_or_default();
-                    let nullable = column_nullable.get(col_index).copied().unwrap_or(true);
+                    let meta = column_meta.get(col_index).copied().unwrap_or_default();
+                    let model = cell_value_menu(&crate::value_menu::ValueMenuSpec {
+                        type_name: &type_name,
+                        nullable: meta.nullable,
+                        has_default: meta.has_default,
+                        editable,
+                    });
                     egui::Popup::menu(&chevron)
                         .id(menu_id)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
                         .align(egui::RectAlign::BOTTOM_END)
                         .gap(2.0)
-                        .width(168.0)
+                        .width(crate::value_menu::MENU_WIDTH)
                         .show(|ui| {
-                            ui.set_min_width(156.0);
+                            ui.set_min_width(crate::value_menu::MENU_MIN_WIDTH);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            if temporal_menu_row(ui, "NULL", editable && nullable) {
-                                pick.temporal_pick = Some(TemporalPick::Null {
+                            if let Some(entry) = crate::value_menu::show_value_menu(ui, &model) {
+                                pick.value_action = Some(CellValueAction {
                                     row: row_index,
                                     column: col_index,
-                                });
-                            }
-                            if temporal_menu_row(ui, "DEFAULT", editable) {
-                                pick.temporal_pick = Some(TemporalPick::Default {
-                                    row: row_index,
-                                    column: col_index,
-                                });
-                            }
-                            if temporal_menu_row(ui, "NOW()", editable) {
-                                pick.temporal_pick = Some(TemporalPick::Now {
-                                    row: row_index,
-                                    column: col_index,
-                                });
-                            }
-                            ui.separator();
-                            if temporal_menu_row(ui, "Date Picker…", editable) {
-                                pick.temporal_pick = Some(TemporalPick::DatePicker {
-                                    row: row_index,
-                                    column: col_index,
+                                    entry,
                                     anchor: cell_rect,
                                     text: text.clone(),
                                     type_name: type_name.clone(),
-                                });
-                            }
-                            if temporal_menu_row(ui, "Manual input…", editable) {
-                                pick.temporal_pick = Some(TemporalPick::Manual {
-                                    row: row_index,
-                                    column: col_index,
-                                    text: text.clone(),
+                                    copy_text: copy_text.clone(),
                                 });
                             }
                         });
                 }
+                let on_this_chevron = show_chevron
+                    && pointer.is_some_and(|pos| temporal_chevron_rect(cell_rect).contains(pos));
                 let open_editor = editable
                     && response.double_clicked()
                     && pointer_col == Some(col_index)
-                    && pick.temporal_pick.is_none();
+                    && pick.value_action.is_none()
+                    && !on_this_chevron;
                 if open_editor {
                     let text = match cell {
                         CellValue::Null => String::new(),
@@ -785,7 +775,7 @@ fn body_rows(
         }
 
         // Chevron / menu clicks must not replace the current row selection.
-        let menu_consumed = pick.temporal_pick.is_some() || pick.started_edit.is_some();
+        let menu_consumed = pick.value_action.is_some() || pick.started_edit.is_some();
         if response.clicked() && !menu_consumed {
             let on_chevron = pointer.is_some_and(|pos| {
                 let mut x = rect.min.x + x_before;
@@ -793,7 +783,11 @@ fn body_rows(
                     let width = widths[col_index];
                     let cell_rect =
                         Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(width, row_h));
-                    if col_kind.get(col_index).is_some_and(|(_, temporal)| *temporal)
+                    let temporal = col_kind
+                        .get(col_index)
+                        .is_some_and(|(_, temporal)| *temporal);
+                    if value_menus
+                        && (temporal || response.hovered())
                         && temporal_chevron_rect(cell_rect).contains(pos)
                     {
                         return true;
@@ -902,7 +896,10 @@ fn paint_cell(
     let chevron_reserve = if temporal { TEMPORAL_CHEVRON } else { 0.0 };
     let text_rect = Rect::from_min_max(
         egui::pos2(rect.min.x + CELL_PAD_X, rect.min.y),
-        egui::pos2((rect.max.x - CELL_PAD_X - chevron_reserve).max(rect.min.x + CELL_PAD_X), rect.max.y),
+        egui::pos2(
+            (rect.max.x - CELL_PAD_X - chevron_reserve).max(rect.min.x + CELL_PAD_X),
+            rect.max.y,
+        ),
     );
     let max_w = text_rect.width().max(4.0);
     let mut painter = ui.painter().clone();
@@ -1025,41 +1022,17 @@ fn paint_temporal_chevron(
     } else {
         paint_temporal_chevron_glyph(ui.painter(), cell, pal.text_faint);
     }
-    response.on_hover_text("Date / time value")
-}
-
-fn temporal_menu_row(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
-    let pal = theme::palette(ui.visuals().dark_mode);
-    let width = ui.available_width().max(140.0);
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), sense);
-    let hot = enabled && response.hovered();
-    if hot {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), pal.accent);
-    }
-    let color = if !enabled {
-        pal.text_faint
-    } else if hot {
-        Color32::WHITE
-    } else {
-        pal.text
-    };
-    ui.painter().text(
-        rect.left_center() + egui::vec2(10.0, 0.0),
-        Align2::LEFT_CENTER,
-        label,
-        theme::ui(12.5),
-        color,
-    );
-    enabled && response.clicked()
+    response.on_hover_text("Value actions")
 }
 
 fn is_temporal(type_name: &str) -> bool {
+    // Arrays stay arrays even when the element type is a timestamp.
+    if contains_ignore_ascii_case(type_name, "[]") {
+        return false;
+    }
+    if contains_ignore_ascii_case(type_name, "interval") {
+        return false;
+    }
     // Case-insensitive without allocating a lowered String.
     contains_ignore_ascii_case(type_name, "date") || contains_ignore_ascii_case(type_name, "time")
 }
@@ -1289,6 +1262,13 @@ mod tests {
         assert!(is_temporal("timestamptz"));
         assert!(is_temporal("DATE"));
         assert!(!is_temporal("varchar"));
+        assert!(!is_temporal("timestamp without time zone[]"));
+        assert!(!is_temporal("interval"));
+        assert_eq!(
+            is_temporal("timestamp without time zone"),
+            crate::value_menu::value_kind("timestamp without time zone")
+                == crate::value_menu::ValueKind::Temporal
+        );
     }
 
     #[test]
@@ -1498,9 +1478,8 @@ mod tests {
                 // Screen X of the first column boundary in header vs body.
                 let header_sep = header_rect.min.x - painted_x + widths[0];
                 let body_sep = body_rect.min.x - painted_x + widths[0];
-                let lag_if_post_end = (header_rect.min.x - out.state.clamped_offset().x + widths[0]
-                    - body_sep)
-                    .abs();
+                let lag_if_post_end =
+                    (header_rect.min.x - out.state.clamped_offset().x + widths[0] - body_sep).abs();
                 let misalign = (header_sep - body_sep).abs();
                 max_misalign = max_misalign.max(misalign);
                 samples.push((
@@ -1533,9 +1512,8 @@ mod tests {
         );
 
         // Frame log for the PR (before = post-end header, after = viewport sync).
-        let mut csv = String::from(
-            "frame,body_paint_x,post_end_x,after_misalign_px,before_misalign_px\n",
-        );
+        let mut csv =
+            String::from("frame,body_paint_x,post_end_x,after_misalign_px,before_misalign_px\n");
         for (frame, painted, post, after, before) in &samples {
             csv.push_str(&format!(
                 "{frame},{painted:.2},{post:.2},{after:.2},{before:.2}\n"
