@@ -18,6 +18,8 @@ use crate::exec::{self, bind_i64};
 pub struct PostgresSession {
     pool: PgPool,
     secret: String,
+    /// Schema applied with `SET search_path` before each ad-hoc statement.
+    search_path: std::sync::Mutex<Option<String>>,
 }
 
 impl PostgresSession {
@@ -56,6 +58,7 @@ impl PostgresSession {
         Ok(Self {
             pool,
             secret: config.password.clone(),
+            search_path: std::sync::Mutex::new(None),
         })
     }
 
@@ -174,13 +177,9 @@ impl DatabaseSession for PostgresSession {
 
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>> {
         let rows = sqlx::query(
-            "SELECT n.nspname AS name
-             FROM pg_namespace n
-             WHERE n.nspname NOT LIKE 'pg_toast%'
-               AND n.nspname NOT LIKE 'pg_temp%'
-               AND n.nspname <> 'pg_catalog'
-               AND n.nspname <> 'information_schema'
-             ORDER BY n.nspname",
+            "SELECT schema_name AS name
+             FROM information_schema.schemata
+             ORDER BY schema_name",
         )
         .fetch_all(&self.pool)
         .await
@@ -245,7 +244,44 @@ impl DatabaseSession for PostgresSession {
     }
 
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        let schema = self
+            .search_path
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if let Some(schema) = schema.filter(|name| !name.is_empty()) {
+            if let Some(prelude) = tablex_core::session_schema_sql(EngineKind::Postgres, &schema)? {
+                return exec::run_sql_with_prelude(
+                    &self.pool,
+                    &prelude,
+                    sql,
+                    max_rows.max(1),
+                    &self.secret,
+                    decode_row,
+                )
+                .await;
+            }
+        }
         exec::run_sql(&self.pool, sql, max_rows.max(1), &self.secret, decode_row).await
+    }
+
+    async fn set_default_schema(&self, schema: &str) -> Result<()> {
+        let schema = schema.trim();
+        if schema.is_empty() {
+            return Ok(());
+        }
+        let Some(prelude) = tablex_core::session_schema_sql(EngineKind::Postgres, schema)? else {
+            return Ok(());
+        };
+        *self
+            .search_path
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(schema.to_string());
+        sqlx::raw_sql(sqlx::AssertSqlSafe(prelude))
+            .execute(&self.pool)
+            .await
+            .map_err(|err| exec::sql_err(err, &self.secret))?;
+        Ok(())
     }
 
     async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {

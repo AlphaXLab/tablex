@@ -16,6 +16,7 @@ pub enum Icon {
     ChevronDown,
     ChevronRight,
     ChevronLeft,
+    ChevronsUpDown,
     Table,
     View,
     Function,

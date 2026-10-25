@@ -17,6 +17,8 @@ use crate::exec::{self, bind_i64};
 pub struct MysqlSession {
     pool: MySqlPool,
     secret: String,
+    /// Database applied with `USE` before each ad-hoc statement.
+    current_database: std::sync::Mutex<Option<String>>,
 }
 
 impl MysqlSession {
@@ -51,6 +53,7 @@ impl MysqlSession {
         Ok(Self {
             pool,
             secret: config.password.clone(),
+            current_database: std::sync::Mutex::new(None),
         })
     }
 
@@ -170,7 +173,6 @@ impl DatabaseSession for MysqlSession {
         let rows = sqlx::query(
             "SELECT schema_name AS name
              FROM information_schema.schemata
-             WHERE schema_name <> 'information_schema'
              ORDER BY schema_name",
         )
         .fetch_all(&self.pool)
@@ -229,7 +231,44 @@ impl DatabaseSession for MysqlSession {
     }
 
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        let database = self
+            .current_database
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if let Some(database) = database.filter(|name| !name.is_empty()) {
+            if let Some(prelude) = tablex_core::session_schema_sql(EngineKind::Mysql, &database)? {
+                return exec::run_sql_with_prelude(
+                    &self.pool,
+                    &prelude,
+                    sql,
+                    max_rows.max(1),
+                    &self.secret,
+                    decode_row,
+                )
+                .await;
+            }
+        }
         exec::run_sql(&self.pool, sql, max_rows.max(1), &self.secret, decode_row).await
+    }
+
+    async fn set_default_schema(&self, schema: &str) -> Result<()> {
+        let schema = schema.trim();
+        if schema.is_empty() {
+            return Ok(());
+        }
+        let Some(prelude) = tablex_core::session_schema_sql(EngineKind::Mysql, schema)? else {
+            return Ok(());
+        };
+        *self
+            .current_database
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(schema.to_string());
+        sqlx::raw_sql(sqlx::AssertSqlSafe(prelude))
+            .execute(&self.pool)
+            .await
+            .map_err(|err| exec::sql_err(err, &self.secret))?;
+        Ok(())
     }
 
     async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {

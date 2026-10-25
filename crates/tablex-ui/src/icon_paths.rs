@@ -21,6 +21,8 @@ const CHEVRONRIGHT: &[Mark] = &[Mark::D("m9 18 6-6-6-6")];
 
 const CHEVRONLEFT: &[Mark] = &[Mark::D("m15 18-6-6 6-6")];
 
+const CHEVRONS_UP_DOWN: &[Mark] = &[Mark::D("m7 15 5 5 5-5"), Mark::D("m7 9 5-5 5 5")];
+
 const TABLE: &[Mark] = &[
     Mark::D("M12 3v18"),
     Mark::Rect(3, 3, 18, 18, 2),
@@ -191,6 +193,7 @@ pub(super) fn marks(icon: Icon) -> &'static [Mark] {
         Icon::ChevronDown => CHEVRONDOWN,
         Icon::ChevronRight => CHEVRONRIGHT,
         Icon::ChevronLeft => CHEVRONLEFT,
+        Icon::ChevronsUpDown => CHEVRONS_UP_DOWN,
         Icon::Table => TABLE,
         Icon::View => VIEW,
         Icon::Function => FUNCTION,

@@ -34,6 +34,33 @@ pub fn qualified_name(engine: EngineKind, schema: &str, table: &str) -> Result<S
     Ok(format!("{}.{}", quote_ident(engine, schema)?, table))
 }
 
+/// Statement that makes `schema` the default for later unqualified SQL.
+///
+/// Postgres sets `search_path`. MySQL switches database (`USE`). Redis
+/// `SELECT`s the DB index. SQLite and SQL Server qualify names instead, so
+/// this returns `None`.
+pub fn session_schema_sql(engine: EngineKind, schema: &str) -> Result<Option<String>> {
+    let schema = schema.trim();
+    if schema.is_empty() {
+        return Ok(None);
+    }
+    match engine {
+        EngineKind::Postgres => Ok(Some(format!(
+            "SET search_path TO {}",
+            quote_ident(engine, schema)?
+        ))),
+        EngineKind::Mysql => Ok(Some(format!("USE {}", quote_ident(engine, schema)?))),
+        EngineKind::Redis => {
+            let db = schema.strip_prefix("db").unwrap_or(schema);
+            if db.is_empty() || !db.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(Error::msg("Redis DB must be an index from 0 to 15"));
+            }
+            Ok(Some(format!("SELECT {db}")))
+        }
+        EngineKind::Sqlite | EngineKind::SqlServer => Ok(None),
+    }
+}
+
 /// `SELECT *` page. Placeholders match the driver binding style.
 pub fn select_page_sql(engine: EngineKind, schema: &str, table: &str) -> Result<String> {
     let name = qualified_name(engine, schema, table)?;
@@ -66,10 +93,7 @@ mod tests {
             "\"a\"\"b\""
         );
         assert_eq!(quote_ident(EngineKind::Mysql, "a`b").unwrap(), "`a``b`");
-        assert_eq!(
-            quote_ident(EngineKind::SqlServer, "a]b").unwrap(),
-            "[a]]b]"
-        );
+        assert_eq!(quote_ident(EngineKind::SqlServer, "a]b").unwrap(), "[a]]b]");
         assert!(quote_ident(EngineKind::Sqlite, "").is_err());
         assert!(quote_ident(EngineKind::Sqlite, "a\0b").is_err());
     }
@@ -97,5 +121,30 @@ mod tests {
             "SELECT * FROM [dbo].[orders] ORDER BY (SELECT NULL) OFFSET @P1 ROWS FETCH NEXT @P2 ROWS ONLY"
         );
         assert!(select_page_sql(EngineKind::Redis, "0", "keys").is_err());
+    }
+
+    #[test]
+    fn session_schema_sql_matches_the_engine() {
+        assert_eq!(
+            session_schema_sql(EngineKind::Postgres, "public").unwrap(),
+            Some("SET search_path TO \"public\"".into())
+        );
+        assert_eq!(
+            session_schema_sql(EngineKind::Mysql, "shop").unwrap(),
+            Some("USE `shop`".into())
+        );
+        assert_eq!(
+            session_schema_sql(EngineKind::Redis, "db3").unwrap(),
+            Some("SELECT 3".into())
+        );
+        assert_eq!(
+            session_schema_sql(EngineKind::Sqlite, "main").unwrap(),
+            None
+        );
+        assert_eq!(
+            session_schema_sql(EngineKind::SqlServer, "dbo").unwrap(),
+            None
+        );
+        assert!(session_schema_sql(EngineKind::Redis, "db").is_err());
     }
 }

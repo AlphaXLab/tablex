@@ -65,7 +65,14 @@ pub struct TableXApp {
     kind_views: bool,
     kind_functions: bool,
     /// When set, the Items tree shows only this schema.
+    /// `None` while `schema_focus_for` is the focused connection means every schema.
     schema_focus: Option<String>,
+    /// Connection that `schema_focus` belongs to.
+    schema_focus_for: Option<Uuid>,
+    /// Last schema / database / Redis DB chosen per connection. Persisted.
+    schema_picks: HashMap<Uuid, String>,
+    /// Include catalog schemas (`pg_%`, `information_schema`, …) in the picker.
+    show_system_schemas: bool,
     /// Blocks statements that change data. Table browsing still runs.
     read_only: bool,
     /// Named folders in the Items tree, kept for this session.
@@ -206,9 +213,18 @@ struct SideQuery {
 }
 
 enum SideKind {
-    OverviewCount { schema: String, name: String },
-    OverviewMeta { schema: String, name: String },
-    OverviewDdl { schema: String, name: String },
+    OverviewCount {
+        schema: String,
+        name: String,
+    },
+    OverviewMeta {
+        schema: String,
+        name: String,
+    },
+    OverviewDdl {
+        schema: String,
+        name: String,
+    },
     CopyDdl,
     Catalog {
         schema: String,
@@ -216,8 +232,12 @@ enum SideKind {
         purpose: CatalogUse,
     },
     ExportColumns,
-    ExportData { index: usize },
-    ExportCatalog { index: usize },
+    ExportData {
+        index: usize,
+    },
+    ExportCatalog {
+        index: usize,
+    },
     /// Fill the Redis inspector body from GET / HGETALL / LRANGE / …
     RedisLoad,
 }
@@ -536,6 +556,7 @@ impl TableXApp {
         };
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, store.theme());
+        let show_system_schemas = store.show_system_schemas();
         Self {
             ctx: cc.egui_ctx.clone(),
             store,
@@ -567,6 +588,9 @@ impl TableXApp {
             kind_views: true,
             kind_functions: true,
             schema_focus: None,
+            schema_focus_for: None,
+            schema_picks: HashMap::new(),
+            show_system_schemas,
             read_only: false,
             item_groups: HashMap::new(),
             collapsed_item_groups: HashSet::new(),
@@ -782,6 +806,7 @@ impl TableXApp {
                         },
                     );
                     self.status = format!("Connected in {elapsed_ms} ms");
+                    self.adopt_connection_schema(connection_id);
                     let open_demo = self.demo_pending == Some(connection_id);
                     self.import.note_connected(elapsed_ms);
                     if self.form.pending_connect && self.form.id == connection_id {
@@ -804,19 +829,12 @@ impl TableXApp {
                         .is_some_and(|config| config.engine.is_redis())
                     {
                         self.sidebar_tab = SidebarTab::Items;
-                        let db = self
-                            .store
-                            .get(connection_id)
-                            .map(|config| {
-                                let trimmed = config.database.trim();
-                                if trimmed.is_empty() {
-                                    "0".to_string()
-                                } else {
-                                    trimmed.to_string()
-                                }
-                            })
-                            .unwrap_or_else(|| "0".into());
-                        self.open_table(connection_id, &format!("db{db}"), "keys");
+                        let schema = self
+                            .schema_picks
+                            .get(&connection_id)
+                            .cloned()
+                            .unwrap_or_else(|| "db0".into());
+                        self.open_table(connection_id, &schema, "keys");
                     }
                 }
                 EngineEvent::ConnectFailed {
@@ -911,6 +929,7 @@ impl TableXApp {
                         self.import.mark_loading_tables();
                     }
                     self.status = "Schemas refreshed".into();
+                    self.reconcile_schema(connection_id);
                 }
                 EngineEvent::Relations {
                     connection_id,
@@ -1167,7 +1186,10 @@ impl TableXApp {
                                 | tablex_core::ImportRunStatus::Cancelled
                         )
                     {
-                        self.push_log(format!("-- import: {message}"), status == tablex_core::ImportRunStatus::Error);
+                        self.push_log(
+                            format!("-- import: {message}"),
+                            status == tablex_core::ImportRunStatus::Error,
+                        );
                     } else if message.contains("skipped columns") {
                         self.push_log(format!("-- import: {message}"), false);
                     }
@@ -1351,7 +1373,10 @@ impl TableXApp {
                 config.create_if_missing = self.form.create_if_missing;
                 config.port = 0;
             }
-            EngineKind::Postgres | EngineKind::Mysql | EngineKind::SqlServer | EngineKind::Redis => {
+            EngineKind::Postgres
+            | EngineKind::Mysql
+            | EngineKind::SqlServer
+            | EngineKind::Redis => {
                 if self.form.host.trim().is_empty() {
                     return Err("Host is required".into());
                 }
@@ -1381,10 +1406,9 @@ impl TableXApp {
                     let db = if config.database.is_empty() {
                         0i64
                     } else {
-                        config
-                            .database
-                            .parse()
-                            .map_err(|_| "Redis DB index must be an integer from 0 to 15".to_string())?
+                        config.database.parse().map_err(|_| {
+                            "Redis DB index must be an integer from 0 to 15".to_string()
+                        })?
                     };
                     if !(0..=15).contains(&db) {
                         return Err("Redis DB index must be from 0 to 15".into());
@@ -1946,7 +1970,8 @@ impl TableXApp {
             self.engine.execute(pk_request, connection_id, sql, 32);
         }
         if let Some(sql) = nullable_sql {
-            self.engine.execute(nullable_request, connection_id, sql, 500);
+            self.engine
+                .execute(nullable_request, connection_id, sql, 500);
         }
         self.request_tick();
     }
@@ -2036,11 +2061,7 @@ impl TableXApp {
                 node.error = None;
             }
         }
-        if let Some(engine) = self
-            .store
-            .get(connection_id)
-            .map(|config| config.engine)
-        {
+        if let Some(engine) = self.store.get(connection_id).map(|config| config.engine) {
             let sql = relations_log_sql(engine, schema);
             self.log_on_connection(connection_id, &sql);
         }
@@ -2119,7 +2140,10 @@ impl TableXApp {
                 name,
                 purpose,
             } => {
-                let columns = result.as_ref().map(scripts::parse_columns).unwrap_or_default();
+                let columns = result
+                    .as_ref()
+                    .map(scripts::parse_columns)
+                    .unwrap_or_default();
                 if columns.is_empty() {
                     self.push_toast("No columns came back for that table.");
                     return;
@@ -2221,7 +2245,9 @@ impl TableXApp {
         if !ok {
             batch.failed = true;
             if batch.message.is_empty() {
-                batch.message = message.clone().unwrap_or_else(|| "The statement failed.".into());
+                batch.message = message
+                    .clone()
+                    .unwrap_or_else(|| "The statement failed.".into());
             }
         }
         batch.left = batch.left.saturating_sub(1);
@@ -2239,7 +2265,9 @@ impl TableXApp {
         for (schema, name) in &batch.deleted {
             self.close_tabs_for(connection_id, schema, name);
             if let Some(pins) = self.pinned_items.get_mut(&connection_id) {
-                pins.retain(|(pinned_schema, pinned_name)| pinned_schema != schema || pinned_name != name);
+                pins.retain(|(pinned_schema, pinned_name)| {
+                    pinned_schema != schema || pinned_name != name
+                });
             }
             self.sidebar_selected
                 .retain(|item| !item.same(schema, name));
@@ -2372,15 +2400,8 @@ impl TableXApp {
                 .iter()
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect();
-            match table_sql::update_sql(
-                engine,
-                &schema,
-                &table,
-                &pk,
-                &columns,
-                original,
-                &changes,
-            ) {
+            match table_sql::update_sql(engine, &schema, &table, &pk, &columns, original, &changes)
+            {
                 Ok(sql) if sql.is_empty() => {}
                 Ok(sql) => statements.push(sql),
                 Err(err) => {
@@ -2526,19 +2547,14 @@ impl TableXApp {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
-        let name = self.tabs[index].result.as_ref().and_then(|set| {
-            set.columns
-                .get(column)
-                .map(|column| column.name.clone())
-        });
+        let name = self.tabs[index]
+            .result
+            .as_ref()
+            .and_then(|set| set.columns.get(column).map(|column| column.name.clone()));
         let Some(name) = name else {
             return;
         };
-        let selected = self
-            .selected_rows
-            .get(&tab_id)
-            .cloned()
-            .unwrap_or_default();
+        let selected = self.selected_rows.get(&tab_id).cloned().unwrap_or_default();
         let targets = if selected.contains(&row) {
             selected
         } else {
@@ -2564,8 +2580,7 @@ impl TableXApp {
         let Some(col) = result.columns.iter().position(|item| item.name == column) else {
             return;
         };
-        let before =
-            pending_history::snapshot_cells(&self.tabs[index].pending, rows, column);
+        let before = pending_history::snapshot_cells(&self.tabs[index].pending, rows, column);
         for &row in rows {
             let original = result
                 .rows
@@ -3008,7 +3023,8 @@ fn beautify_sql(sql: &str) -> String {
                 ) && depth == 0
                     && !join_tail
                     && !by_tail;
-                let logic = matches!(upper.as_str(), "AND" | "OR") && depth == 0 && !line.trim().is_empty();
+                let logic =
+                    matches!(upper.as_str(), "AND" | "OR") && depth == 0 && !line.trim().is_empty();
                 if stacked || clause {
                     push_line(&mut lines, &mut line);
                     select_list = upper == "SELECT";

@@ -114,6 +114,32 @@ where
     Ok(StatementOutcome::from_parts(result, affected))
 }
 
+/// Run `prelude` and then `sql` on one pooled connection.
+///
+/// `SET search_path` and `USE` only stick to the connection that executed
+/// them, so the follow-up statement has to share that checkout.
+pub async fn run_sql_with_prelude<DB, F>(
+    pool: &Pool<DB>,
+    prelude: &str,
+    sql: &str,
+    max_rows: u64,
+    secret: &str,
+    decode_row: F,
+) -> Result<StatementOutcome>
+where
+    DB: sqlx::Database,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    DB::QueryResult: RowsAffected,
+    F: Fn(&DB::Row) -> Vec<CellValue>,
+{
+    let mut conn = pool.acquire().await.map_err(|err| sql_err(err, secret))?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(prelude.to_owned()))
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| sql_err(err, secret))?;
+    run_sql_on(&mut *conn, sql, max_rows, secret, decode_row).await
+}
+
 pub async fn run_page<DB, F>(
     pool: &Pool<DB>,
     sql: &str,
@@ -313,10 +339,7 @@ where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
     F: Fn(&DB::Row) -> Vec<CellValue> + Send + Sync,
 {
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|err| sql_err(err, secret))?;
+    let mut conn = pool.acquire().await.map_err(|err| sql_err(err, secret))?;
     let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
     let mut columns = Vec::new();
     let mut rows = Vec::new();
