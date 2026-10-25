@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use tablex_core::{
-    preview_query_sql, preview_table_sql, sheet_from_cells, CellValue, ConnectionConfig,
+    preview_query_sql, preview_table_sql, CellValue, ConnectionConfig,
     CsvOptions, DatabaseSession, EngineKind, ImportSourceReport, ImportSourceSpec, ParsedSheet,
     RelationInfo, SchemaInfo, StatementOutcome, IMPORT_PREVIEW_ROWS,
 };
@@ -97,6 +97,14 @@ pub enum EngineEvent {
         request_id: u64,
         message: String,
     },
+    /// Columns of one target table, for the column-map dialog.
+    TableDescribed {
+        request_id: u64,
+        connection_id: Uuid,
+        schema: String,
+        table: String,
+        columns: Vec<tablex_core::ColumnInfo>,
+    },
 }
 
 enum Job {
@@ -157,6 +165,12 @@ enum Job {
     },
     CancelImport {
         request_id: u64,
+    },
+    DescribeTable {
+        request_id: u64,
+        connection_id: Uuid,
+        schema: String,
+        table: String,
     },
 }
 
@@ -332,6 +346,21 @@ impl EngineHandle {
                 rollback_on_error,
                 cancel,
             },
+        });
+    }
+
+    pub fn describe_table(
+        &self,
+        request_id: u64,
+        connection_id: Uuid,
+        schema: impl Into<String>,
+        table: impl Into<String>,
+    ) {
+        self.send(Job::DescribeTable {
+            request_id,
+            connection_id,
+            schema: schema.into(),
+            table: table.into(),
         });
     }
 
@@ -828,12 +857,52 @@ async fn dispatch(
                 }
             }
         }
+        Job::DescribeTable {
+            request_id,
+            connection_id,
+            schema,
+            table,
+        } => match lookup(&sessions, connection_id).await {
+            Ok(session) => match session.list_columns(&schema, &table).await {
+                Ok(columns) => push(
+                    &events,
+                    EngineEvent::TableDescribed {
+                        request_id,
+                        connection_id,
+                        schema,
+                        table,
+                        columns,
+                    },
+                ),
+                Err(err) => push(
+                    &events,
+                    EngineEvent::Failed {
+                        connection_id,
+                        schema: Some(schema),
+                        message: err.to_string(),
+                    },
+                ),
+            },
+            Err(message) => push(
+                &events,
+                EngineEvent::Failed {
+                    connection_id,
+                    schema: Some(schema),
+                    message,
+                },
+            ),
+        },
     }
 }
 
 fn sheet_from_result(label: &str, set: tablex_core::ResultSet) -> ParsedSheet {
-    let columns = set.columns.into_iter().map(|column| column.name).collect();
-    let rows = set
+    // Keep the database's real column names. The column map matches them
+    // case-insensitively, and sanitizing here would hide the source name.
+    let mut columns: Vec<String> = set.columns.into_iter().map(|column| column.name).collect();
+    if columns.is_empty() {
+        columns.push("col_1".to_string());
+    }
+    let mut rows: Vec<Vec<Option<String>>> = set
         .rows
         .into_iter()
         .map(|row| {
@@ -845,7 +914,17 @@ fn sheet_from_result(label: &str, set: tablex_core::ResultSet) -> ParsedSheet {
                 .collect()
         })
         .collect();
-    sheet_from_cells(label, columns, rows, set.truncated)
+    let mut truncated = set.truncated;
+    if rows.len() > IMPORT_PREVIEW_ROWS {
+        rows.truncate(IMPORT_PREVIEW_ROWS);
+        truncated = true;
+    }
+    ParsedSheet {
+        source_label: label.to_string(),
+        columns,
+        rows,
+        truncated,
+    }
 }
 
 pub(crate) async fn lookup(

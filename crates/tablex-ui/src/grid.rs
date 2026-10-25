@@ -550,6 +550,16 @@ fn body_rows(
     let mut last_row = (((viewport.max.y / row_h).ceil() as isize) as usize)
         .saturating_add(1)
         .min(n_rows);
+    // A scroll offset from a longer result (switching the import preview)
+    // would allocate a spacer past the new rows and never paint them.
+    if first_row >= n_rows {
+        first_row = 0;
+        last_row = n_rows;
+        ui.scroll_to_rect(
+            Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1.0, row_h)),
+            Some(egui::Align::TOP),
+        );
+    }
     if let Some(edit) = edit.as_ref() {
         first_row = first_row.min(edit.row);
         last_row = last_row.max((edit.row + 1).min(n_rows));
@@ -584,8 +594,11 @@ fn body_rows(
         // on tiny tables (N_cols widgets × every frame while the pointer moves).
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(total, row_h), Sense::click());
-        // Skip paint when the allocated row misses the viewport (overscan edge).
-        if rect.max.y < viewport.min.y || rect.min.y > viewport.max.y {
+        // Skip paint when the row misses the clip. `rect` is in ui coordinates.
+        // `viewport` is only the scroll offset, so comparing the two hides every
+        // row once the grid sits lower on the screen than it is tall.
+        let clip = ui.clip_rect();
+        if rect.max.y < clip.min.y || rect.min.y > clip.max.y {
             continue;
         }
         let on = selected_set.contains(&row_index);

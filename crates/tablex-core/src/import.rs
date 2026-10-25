@@ -145,7 +145,7 @@ pub fn read_delimited_file_with(path: &Path, options: &CsvOptions) -> Result<Par
     }
     Ok(ParsedSheet {
         source_label: label,
-        columns: reader.sanitized_columns().to_vec(),
+        columns: reader.raw_columns().to_vec(),
         rows,
         truncated,
     })

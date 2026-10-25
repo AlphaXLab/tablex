@@ -9,6 +9,7 @@ description = "egui shell for TableX"
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 eframe = { version = "0.37", features = ["persistence"] }
+rfd = "0.15"
 tablex-core = { path = "../tablex-core" }
 tablex-engine = { path = "../tablex-engine" }
 uuid = { version = "1", features = ["v4"] }

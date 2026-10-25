@@ -1,21 +1,34 @@
 //! Import wizard: source on the left, target on the right, mapping underneath.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Frame, Margin, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind,
 };
 use tablex_core::{
-    script_for, CsvOptions, ImportAction, ImportRunStatus, ImportSourceSpec, ParsedSheet,
-    RelationKind, SourceKind, SourceRef, TableMapping,
+    script_for, CellValue, ColumnInfo, CsvOptions, ImportAction, ImportRunStatus, ImportSourceSpec,
+    ParsedSheet, RelationKind, ResultSet, SourceKind, SourceRef, TableMapping,
 };
 use uuid::Uuid;
 
+use crate::grid;
 use crate::highlight;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
+use super::files::pick_csv_files;
+use super::import_logic::{
+    action_for_target_name, apply_source_select, column_map_entries, default_column_map,
+    file_stem_label, included_column_count, is_delimited_file, partition_dropped,
+    validate_column_map, ColumnMapRow, ListedSource, SourceSelect,
+};
 use super::TableXApp;
+
+const PREVIEW_GRID: u64 = u64::MAX - 7;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DelimiterChoice {
@@ -64,9 +77,16 @@ enum DbMode {
     Query,
 }
 
+#[derive(Clone)]
+struct CsvFile {
+    path: String,
+    stem: String,
+}
+
 struct SourceTable {
     schema: String,
     name: String,
+    kind: RelationKind,
     checked: bool,
 }
 
@@ -76,12 +96,34 @@ struct UiMapping {
     target_table: String,
     columns: Vec<String>,
     rows: Vec<Vec<Option<String>>>,
-    preview: String,
+    truncated: bool,
     included: bool,
     origin: SourceRef,
     run_status: Option<ImportRunStatus>,
     rows_written: u64,
     run_message: String,
+    /// Confirmed map passed to the import job. `None` keeps the engine's own match.
+    column_map: Option<Vec<tablex_core::ColumnMapEntry>>,
+    /// Rows last saved from the column-map dialog, including unchecked ones.
+    map_rows: Option<Vec<ColumnMapRow>>,
+    /// Right-click Import creates this row. The first added file fills it.
+    template: bool,
+}
+
+#[derive(Clone)]
+struct ColumnMapDraft {
+    index: usize,
+    table: String,
+    rows: Vec<ColumnMapRow>,
+    error: Option<String>,
+    dirty: bool,
+    waiting: bool,
+}
+
+struct ImportLogLine {
+    at: String,
+    text: String,
+    failed: bool,
 }
 
 pub(super) struct ImportState {
@@ -92,26 +134,41 @@ pub(super) struct ImportState {
     trim_fields: bool,
     infer_types: bool,
     rollback_on_error: bool,
-    csv_paths: String,
+    csv_files: Vec<CsvFile>,
     source_connection: Option<Uuid>,
+    /// Empty means every database on the source connection.
+    source_database: String,
     db_mode: DbMode,
     query_sql: String,
     source_tables: Vec<SourceTable>,
     target_connection: Option<Uuid>,
     target_schema: String,
+    target_tables: Vec<String>,
+    target_columns: HashMap<String, Vec<ColumnInfo>>,
+    loaded_target: Option<Uuid>,
+    loaded_target_schema: String,
     mappings: Vec<UiMapping>,
+    preview_index: usize,
+    preview_selected: Vec<usize>,
+    preview_anchor: usize,
     script: String,
+    log: Vec<ImportLogLine>,
+    show_log: bool,
     error: Option<String>,
+    error_dialog: Option<String>,
+    column_map: Option<ColumnMapDraft>,
+    describe_request: u64,
     status: String,
     busy: bool,
     importing: bool,
     connecting: bool,
     awaiting_schemas: bool,
     request: u64,
-    /// When set, the first preview appends into this table.
+    /// When set, Import opens with a template row aimed at this table.
     preferred_table: Option<String>,
     /// Origins for the preview that is in flight, in sheet order.
     pending_origins: Vec<SourceRef>,
+    drop_hover: bool,
 }
 
 impl Default for ImportState {
@@ -124,16 +181,29 @@ impl Default for ImportState {
             trim_fields: false,
             infer_types: true,
             rollback_on_error: true,
-            csv_paths: String::new(),
+            csv_files: Vec::new(),
             source_connection: None,
+            source_database: String::new(),
             db_mode: DbMode::Tables,
             query_sql: "SELECT * FROM customers".into(),
             source_tables: Vec::new(),
             target_connection: None,
             target_schema: "main".into(),
+            target_tables: Vec::new(),
+            target_columns: HashMap::new(),
+            loaded_target: None,
+            loaded_target_schema: String::new(),
             mappings: Vec::new(),
+            preview_index: 0,
+            preview_selected: Vec::new(),
+            preview_anchor: 0,
             script: String::new(),
+            log: Vec::new(),
+            show_log: true,
             error: None,
+            error_dialog: None,
+            column_map: None,
+            describe_request: 0,
             status: "Choose a source, then preview it.".into(),
             busy: false,
             importing: false,
@@ -142,6 +212,7 @@ impl Default for ImportState {
             request: 0,
             preferred_table: None,
             pending_origins: Vec::new(),
+            drop_hover: false,
         }
     }
 }
@@ -157,6 +228,9 @@ impl ImportState {
         self.target_connection = connection;
         self.target_schema = schema.to_string();
         self.preferred_table = Some(table.to_string());
+        self.loaded_target = None;
+        self.loaded_target_schema.clear();
+        self.target_tables.clear();
     }
 }
 
@@ -204,6 +278,7 @@ impl ImportState {
 impl TableXApp {
     pub(super) fn open_import_kind(&mut self, kind: SourceKind) {
         self.import.preferred_table = None;
+        self.import.mappings.retain(|row| !row.template);
         self.import.source_kind = kind;
         self.open_import();
     }
@@ -221,9 +296,96 @@ impl TableXApp {
         if self.import.target_schema.trim().is_empty() {
             self.import.target_schema = self.suggested_schema();
         }
+        self.ensure_import_template();
+    }
+
+    /// Drag-and-drop of delimited files. On Import the files are appended.
+    /// Anywhere else, Import opens with those files and the current connection.
+    pub(super) fn handle_file_drops(&mut self, ctx: &egui::Context) {
+        self.import.drop_hover = ctx.input(|input| !input.raw.hovered_files.is_empty());
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let mut paths = Vec::new();
+        let mut nameless = false;
+        for file in dropped {
+            let path = file.path();
+            if path.as_os_str().is_empty() {
+                nameless = true;
+            } else {
+                paths.push(path.to_path_buf());
+            }
+        }
+        let (accepted, mut rejected) = partition_dropped(&paths);
+        if nameless {
+            rejected.push("dropped data had no file path".into());
+        }
+        if !rejected.is_empty() {
+            let noun = if rejected.len() == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            self.push_toast(format!(
+                "Skipped {} unsupported {noun}. Use CSV, TSV, or TXT.",
+                rejected.len()
+            ));
+        }
+        if accepted.is_empty() {
+            return;
+        }
+        if self.screen == super::Screen::Import {
+            self.import.source_kind = SourceKind::Csv;
+            self.add_csv_paths(accepted);
+            return;
+        }
+        if self
+            .focus_id()
+            .and_then(|id| self.store.get(id))
+            .is_some_and(|config| config.engine.is_redis())
+        {
+            self.push_toast("Import is not available for Redis connections.");
+            return;
+        }
+        self.import.preferred_table = None;
+        self.import.mappings.clear();
+        self.import.csv_files.clear();
+        self.import.column_map = None;
+        self.import.script.clear();
+        self.import.error = None;
+        self.import.source_kind = SourceKind::Csv;
+        self.import.target_connection = None;
+        self.import.target_schema = self.suggested_schema();
+        self.import.loaded_target = None;
+        self.import.loaded_target_schema.clear();
+        self.import.target_tables.clear();
+        self.import.target_columns.clear();
+        self.open_import();
+        self.add_csv_paths(accepted);
+    }
+
+    pub(super) fn paint_drop_overlay(&self, ui: &egui::Ui) {
+        if !self.import.drop_hover {
+            return;
+        }
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            Color32::from_black_alpha(170),
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Drop files to import",
+            theme::semi(28.0),
+            Color32::WHITE,
+        );
     }
 
     pub(super) fn show_import(&mut self, ui: &mut egui::Ui) {
+        self.ensure_target_tables();
         let pal = theme::palette(ui.visuals().dark_mode);
         let mut back = false;
         let mut workspace = false;
@@ -287,12 +449,25 @@ impl TableXApp {
                 );
             });
 
+        egui::Panel::bottom("import-log")
+            .resizable(self.import.show_log)
+            .default_size(if self.import.show_log { 160.0 } else { 32.0 })
+            // Keep a few log lines visible. A 32px strip hides every message.
+            .min_size(if self.import.show_log { 96.0 } else { 28.0 })
+            .max_size(if self.import.show_log { 280.0 } else { 36.0 })
+            .frame(
+                Frame::new()
+                    .fill(pal.chrome)
+                    .inner_margin(Margin::symmetric(12, 6)),
+            )
+            .show(ui, |ui| self.log_panel(ui));
+
         if !self.import.script.is_empty() {
             egui::Panel::bottom("import-script")
                 .resizable(true)
-                .default_size(196.0)
-                .min_size(120.0)
-                .max_size(360.0)
+                .default_size(160.0)
+                .min_size(100.0)
+                .max_size(320.0)
                 .frame(
                     Frame::new()
                         .fill(pal.chrome)
@@ -300,6 +475,18 @@ impl TableXApp {
                 )
                 .show(ui, |ui| self.script_panel(ui));
         }
+
+        egui::Panel::bottom("import-preview")
+            .resizable(true)
+            .default_size(220.0)
+            .min_size(120.0)
+            .max_size(420.0)
+            .frame(
+                Frame::new()
+                    .fill(pal.canvas)
+                    .inner_margin(Margin::symmetric(12, 8)),
+            )
+            .show(ui, |ui| self.preview_panel(ui));
 
         egui::CentralPanel::default()
             .frame(
@@ -312,30 +499,70 @@ impl TableXApp {
                     widgets::error_banner(ui, error);
                     ui.add_space(8.0);
                 }
-                ui.horizontal(|ui| {
+                // Backgrounds are reserved first, then stretched to the taller
+                // card after both have laid out. Nothing is fed back into the
+                // next frame, so hovering cannot grow the row.
+                let painter = ui.painter().clone();
+                let source_bg = painter.add(egui::Shape::Noop);
+                let target_bg = painter.add(egui::Shape::Noop);
+                let mut source_rect = Rect::NOTHING;
+                let mut target_rect = Rect::NOTHING;
+                let mut arrow_x = 0.0;
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let gap = 44.0;
                     let card_w = ((ui.available_width() - gap) * 0.5).max(240.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(card_w);
-                        self.source_card(
-                            ui,
-                            &mut preview,
-                            &mut connect_source,
-                            &mut refresh_tables,
-                        );
-                    });
+                    source_rect = ui
+                        .vertical(|ui| {
+                            ui.set_width(card_w);
+                            self.source_card(
+                                ui,
+                                &mut preview,
+                                &mut connect_source,
+                                &mut refresh_tables,
+                            );
+                        })
+                        .response
+                        .rect;
                     let (gap_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(gap, 28.0), Sense::hover());
-                    paint_flow_arrow(ui.painter(), gap_rect.center(), pal);
-                    ui.vertical(|ui| {
-                        ui.set_width(card_w);
-                        self.target_card(ui, &mut connect_target);
-                    });
+                        ui.allocate_exact_size(egui::vec2(gap, 1.0), Sense::hover());
+                    arrow_x = gap_rect.center().x;
+                    target_rect = ui
+                        .vertical(|ui| {
+                            ui.set_width(card_w);
+                            self.target_card(ui, &mut connect_target);
+                        })
+                        .response
+                        .rect;
                 });
+                let bottom = source_rect.bottom().max(target_rect.bottom());
+                let stroke = Stroke::new(1.0, pal.separator);
+                for (shape, rect) in [(source_bg, source_rect), (target_bg, target_rect)] {
+                    let stretched =
+                        Rect::from_min_max(rect.min, egui::pos2(rect.max.x, bottom));
+                    painter.set(
+                        shape,
+                        egui::epaint::RectShape::new(
+                            stretched,
+                            CornerRadius::same(theme::RADIUS_LG),
+                            pal.sidebar,
+                            stroke,
+                            StrokeKind::Inside,
+                        ),
+                    );
+                }
+                paint_flow_arrow(
+                    ui.painter(),
+                    egui::pos2(arrow_x, (source_rect.top() + bottom) * 0.5),
+                    pal,
+                );
                 ui.add_space(14.0);
                 self.mapping_grid(ui);
             });
+
+        let ctx = ui.ctx().clone();
+        self.show_column_map(&ctx);
+        self.show_error_dialog(&ctx);
 
         if back {
             self.screen = super::Screen::Welcome;
@@ -351,6 +578,8 @@ impl TableXApp {
         if connect_target {
             if let Some(id) = self.import_target_id() {
                 self.connect_for_import(id);
+                self.import.loaded_target = None;
+                self.import.loaded_target_schema.clear();
             }
         }
         if refresh_tables {
@@ -384,6 +613,7 @@ impl TableXApp {
         } else {
             format!("Preview loaded {rows} rows.")
         };
+        self.import_log(self.import.status.clone(), false);
     }
 
     pub(super) fn import_on_finished(
@@ -427,6 +657,7 @@ impl TableXApp {
                 self.import.error = Some(detail);
             }
         }
+        self.import_log(format!("Finished. {}", self.import.status), failed);
         self.status = self.import.status.clone();
     }
 
@@ -445,28 +676,60 @@ impl TableXApp {
             .import
             .mappings
             .iter_mut()
-            .filter(|row| row.included)
+            .filter(|row| row.included && !row.template)
             .nth(source_index)
         else {
             return;
         };
+        let previous = mapping.run_status;
+        let label = mapping.source_label.clone();
+        let target = mapping.target_table.clone();
+        let action = mapping.action;
+        let log_line = if status != previous.unwrap_or(ImportRunStatus::Queued) || previous.is_none()
+        {
+            Some(match status {
+                ImportRunStatus::Queued => format!("Queued {label}"),
+                ImportRunStatus::Running => match action {
+                    ImportAction::TruncateImport => format!("Truncating {target}"),
+                    ImportAction::DropCreate => format!("Dropping and creating {target}"),
+                    ImportAction::CreateOrAppend => {
+                        format!("Creating {target} if it is missing, then importing {label}")
+                    }
+                    ImportAction::Append => format!("Appending {label} into {target}"),
+                },
+                ImportRunStatus::Done => format!("{label}: {message}"),
+                ImportRunStatus::Error => format!("{label}: {message}"),
+                ImportRunStatus::Cancelled => format!("Cancelled {label}"),
+            })
+        } else if status == ImportRunStatus::Running
+            && !message.is_empty()
+            && message != mapping.run_message
+        {
+            Some(format!("{label}: {message}"))
+        } else {
+            None
+        };
+        let failed = status == ImportRunStatus::Error;
         mapping.run_status = Some(status);
         mapping.rows_written = rows_written;
         if !message.is_empty() {
             mapping.run_message = message.to_string();
         }
         self.import.status = match status {
-            ImportRunStatus::Queued => format!("Queued {}", mapping.source_label),
+            ImportRunStatus::Queued => format!("Queued {label}"),
             ImportRunStatus::Running => {
-                format!("Running {} · {rows_written} rows written", mapping.source_label)
+                format!("Running {label} · {rows_written} rows written")
             }
-            ImportRunStatus::Done => {
-                format!("Done {} · {rows_written} rows", mapping.source_label)
-            }
-            ImportRunStatus::Error => format!("Error in {}", mapping.source_label),
+            ImportRunStatus::Done => format!("Done {label} · {rows_written} rows"),
+            ImportRunStatus::Error => format!("Error in {label}"),
             ImportRunStatus::Cancelled => "Import cancelled".into(),
         };
         self.status = self.import.status.clone();
+        if let Some(line) = log_line {
+            if !line.ends_with(": ") && !line.ends_with(':') {
+                self.import_log(line, failed);
+            }
+        }
     }
 
     pub(super) fn import_on_failed(&mut self, request_id: u64, message: String) {
@@ -476,7 +739,54 @@ impl TableXApp {
         self.import.busy = false;
         self.import.importing = false;
         self.import.error = Some(message.clone());
-        self.import.status = message;
+        self.import.status = message.clone();
+        self.import_log(message, true);
+    }
+
+    pub(super) fn import_on_described(
+        &mut self,
+        request_id: u64,
+        connection_id: Uuid,
+        schema: &str,
+        table: &str,
+        columns: Vec<ColumnInfo>,
+    ) {
+        if self.import.describe_request != 0 && request_id != self.import.describe_request {
+            return;
+        }
+        if self.import_target_id() != Some(connection_id) {
+            return;
+        }
+        if !self.import.target_schema.eq_ignore_ascii_case(schema) {
+            return;
+        }
+        self.import
+            .target_columns
+            .insert(table.to_ascii_lowercase(), columns.clone());
+        let Some(mut draft) = self.import.column_map.clone() else {
+            return;
+        };
+        if !draft.table.eq_ignore_ascii_case(table) {
+            return;
+        }
+        draft.waiting = false;
+        if draft.dirty {
+            for row in &mut draft.rows {
+                if let Some(column) = columns
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(row.target.trim()))
+                {
+                    row.type_name = column.type_name.clone();
+                }
+            }
+        } else if let Some(mapping) = self.import.mappings.get(draft.index) {
+            let source_columns = mapping.columns.clone();
+            let source_rows = mapping.rows.clone();
+            let types = self.inferred_types_of(&source_columns, &source_rows);
+            draft.rows = default_column_map(&source_columns, &types, Some(&columns));
+            draft.error = None;
+        }
+        self.import.column_map = Some(draft);
     }
 
     pub(super) fn import_note_relations(
@@ -485,6 +795,24 @@ impl TableXApp {
         schema: &str,
         relations: &[tablex_core::RelationInfo],
     ) {
+        if self.import_target_id() == Some(connection_id)
+            && self.import.target_schema.eq_ignore_ascii_case(schema)
+        {
+            for relation in relations {
+                if relation.kind != RelationKind::Table {
+                    continue;
+                }
+                if !self
+                    .import
+                    .target_tables
+                    .iter()
+                    .any(|name| name == &relation.name)
+                {
+                    self.import.target_tables.push(relation.name.clone());
+                }
+            }
+            self.import.target_tables.sort();
+        }
         let Some(source) = self.import_source_id() else {
             return;
         };
@@ -492,7 +820,7 @@ impl TableXApp {
             return;
         }
         for relation in relations {
-            if relation.kind != RelationKind::Table {
+            if relation.kind != RelationKind::Table && relation.kind != RelationKind::View {
                 continue;
             }
             let known = self
@@ -504,7 +832,8 @@ impl TableXApp {
                 self.import.source_tables.push(SourceTable {
                     schema: schema.to_string(),
                     name: relation.name.clone(),
-                    checked: true,
+                    kind: relation.kind,
+                    checked: relation.kind == RelationKind::Table,
                 });
             }
         }
@@ -538,7 +867,9 @@ impl TableXApp {
         let target = self
             .import
             .mappings
-            .first()
+            .iter()
+            .find(|mapping| !mapping.template)
+            .or_else(|| self.import.mappings.first())
             .map(|mapping| mapping.target_table.as_str())
             .unwrap_or("database");
         format!("{source}  →  {target}")
@@ -552,7 +883,7 @@ impl TableXApp {
         refresh_tables: &mut bool,
     ) {
         let pal = theme::palette(ui.visuals().dark_mode);
-        card(ui, pal, |ui| {
+        card(ui, |ui| {
             section_title(ui, Icon::Table, "Source", pal);
             ui.add_space(8.0);
             let mut kind = self.import.source_kind;
@@ -598,12 +929,46 @@ impl TableXApp {
     fn csv_fields(&mut self, ui: &mut egui::Ui, preview: &mut bool) {
         let pal = theme::palette(ui.visuals().dark_mode);
         field_label(ui, "Files", pal);
-        ui.add(
-            egui::TextEdit::multiline(&mut self.import.csv_paths)
-                .hint_text("One file path per line")
-                .desired_rows(4)
-                .desired_width(f32::INFINITY),
-        );
+        if self.import.csv_files.is_empty() {
+            ui.label(widgets::faint(
+                "No files yet. Add files or drop them on the window.",
+                pal,
+            ));
+        } else {
+            let mut remove = None;
+            ScrollArea::vertical()
+                .id_salt("import-file-list")
+                .max_height(96.0)
+                .show(ui, |ui| {
+                    for (index, file) in self.import.csv_files.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&file.stem).color(pal.text).size(13.0));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("✕")
+                                        .on_hover_text(format!("Remove {}", file.path))
+                                        .clicked()
+                                    {
+                                        remove = Some(index);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                });
+            if let Some(index) = remove {
+                self.remove_csv_file(index);
+            }
+        }
+        ui.add_space(6.0);
+        if quiet_button(ui, Icon::Plus, "Add files…").clicked() {
+            match pick_csv_files() {
+                Some(paths) if !paths.is_empty() => self.add_csv_paths(paths),
+                _ => {}
+            }
+        }
         ui.add_space(8.0);
         field_label(ui, "Delimiter", pal);
         let mut delimiter = self.import.delimiter;
@@ -654,6 +1019,32 @@ impl TableXApp {
             ));
         });
         ui.add_space(8.0);
+        field_label(ui, "Database", pal);
+        let schemas = source_id
+            .and_then(|id| self.live.get(&id))
+            .map(|live| {
+                live.schemas
+                    .iter()
+                    .map(|schema| schema.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut database = self.import.source_database.clone();
+        egui::ComboBox::from_id_salt("import-source-database")
+            .selected_text(if database.is_empty() {
+                "All databases".to_string()
+            } else {
+                database.clone()
+            })
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut database, String::new(), "All databases");
+                for name in &schemas {
+                    ui.selectable_value(&mut database, name.clone(), name);
+                }
+            });
+        self.import.source_database = database;
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui
                 .selectable_label(self.import.db_mode == DbMode::Tables, "Copy tables")
@@ -672,7 +1063,7 @@ impl TableXApp {
         match self.import.db_mode {
             DbMode::Tables => {
                 ui.horizontal(|ui| {
-                    if quiet_button(ui, Icon::Refresh, "Load tables").clicked() {
+                    if quiet_button(ui, Icon::Refresh, "Load").clicked() {
                         *refresh_tables = true;
                     }
                     if quiet_button(ui, Icon::Search, "Preview selected").clicked() {
@@ -680,9 +1071,33 @@ impl TableXApp {
                     }
                 });
                 ui.add_space(6.0);
-                if self.import.source_tables.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if quiet_button(ui, Icon::Table, "All tables").clicked() {
+                        self.apply_source_buttons(SourceSelect::AllTables);
+                    }
+                    if quiet_button(ui, Icon::View, "All views").clicked() {
+                        self.apply_source_buttons(SourceSelect::AllViews);
+                    }
+                    if quiet_button(ui, Icon::Trash, "Remove all").clicked() {
+                        self.apply_source_buttons(SourceSelect::RemoveAll);
+                    }
+                });
+                ui.add_space(6.0);
+                let database = self.import.source_database.clone();
+                let visible = self
+                    .import
+                    .source_tables
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, table)| {
+                        database.is_empty() || table.schema.eq_ignore_ascii_case(&database)
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                if visible.is_empty() {
                     ui.label(widgets::faint(
-                        "Load tables from the source connection.",
+                        "Load tables and views from the source connection.",
                         pal,
                     ));
                 }
@@ -693,14 +1108,18 @@ impl TableXApp {
                     .map(|table| table.checked)
                     .collect::<Vec<_>>();
                 ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                    for (index, table) in self.import.source_tables.iter().enumerate() {
-                        let label = if table.schema.is_empty()
+                    for index in visible {
+                        let table = &self.import.source_tables[index];
+                        let mut label = if table.schema.is_empty()
                             || table.schema.eq_ignore_ascii_case("main")
                         {
                             table.name.clone()
                         } else {
                             format!("{}.{}", table.schema, table.name)
                         };
+                        if table.kind == RelationKind::View {
+                            label.push_str("  ·  view");
+                        }
                         ui.checkbox(&mut checks[index], label);
                     }
                 });
@@ -726,7 +1145,7 @@ impl TableXApp {
 
     fn target_card(&mut self, ui: &mut egui::Ui, connect_target: &mut bool) {
         let pal = theme::palette(ui.visuals().dark_mode);
-        card(ui, pal, |ui| {
+        card(ui, |ui| {
             section_title(ui, Icon::Import, "Target", pal);
             ui.add_space(8.0);
             field_label(ui, "Connection", pal);
@@ -759,11 +1178,16 @@ impl TableXApp {
                 })
                 .unwrap_or_default();
             if schemas.is_empty() {
+                let mut schema = self.import.target_schema.clone();
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.import.target_schema)
+                    egui::TextEdit::singleline(&mut schema)
                         .hint_text("main")
                         .desired_width(f32::INFINITY),
                 );
+                if schema != self.import.target_schema {
+                    self.import.target_schema = schema;
+                    self.forget_target_catalog();
+                }
             } else {
                 let mut schema = self.import.target_schema.clone();
                 egui::ComboBox::from_id_salt("import-schema")
@@ -778,23 +1202,18 @@ impl TableXApp {
                             ui.selectable_value(&mut schema, name.clone(), name);
                         }
                     });
-                self.import.target_schema = schema;
+                if schema != self.import.target_schema {
+                    self.import.target_schema = schema;
+                    self.forget_target_catalog();
+                }
             }
             ui.add_space(10.0);
             ui.checkbox(
                 &mut self.import.rollback_on_error,
                 "Rollback table on error",
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Create table/append creates a missing table and otherwise appends. Append data errors when the table is missing. Truncate and import clears the table inside the transaction (DELETE on MySQL, where TRUNCATE would commit immediately) so a failed import restores the original rows. Drop and create cannot be undone on MySQL.",
-                )
-                .color(pal.text_muted)
-                .size(12.0),
             )
             .on_hover_text(
-                "Drop and create cannot be undone on MySQL. MySQL commits DROP and CREATE immediately, so rollback only undoes rows inserted after the new table exists.",
+                "Create or append keeps existing rows. Append errors if the table is missing. Truncate and import clears rows inside the transaction (DELETE on MySQL, where TRUNCATE would commit immediately) so a failed import restores them. Drop and create cannot be undone on MySQL.",
             );
         });
     }
@@ -834,10 +1253,12 @@ impl TableXApp {
         if source {
             if picked != self.import.source_connection {
                 self.import.source_tables.clear();
+                self.import.source_database.clear();
             }
             self.import.source_connection = picked;
-        } else {
+        } else if picked != self.import.target_connection {
             self.import.target_connection = picked;
+            self.forget_target_catalog();
         }
     }
 
@@ -858,32 +1279,38 @@ impl TableXApp {
             });
         });
         ui.add_space(6.0);
-        let header = ui.available_width();
-        paint_map_header(ui, header, pal);
+        map_header(ui, pal);
         if self.import.mappings.is_empty() {
-            ui.add_space(18.0);
+            ui.add_space(12.0);
             ui.label(widgets::faint(
-                "Preview a source to fill this grid. Each row is one file, table, or query.",
+                "Add files or preview a source. Each row is one file, table, or query.",
                 pal,
             ));
             return;
         }
         let count = self.import.mappings.len();
+        let tables = self.import.target_tables.clone();
+        let mut remove_index = None;
+        let mut open_map = None;
+        let mut show_error = None;
+        let mut describe = None;
         ScrollArea::vertical()
             .id_salt("import-map")
             .auto_shrink([false, false])
-            .max_height(ui.available_height())
+            .max_height(ui.available_height().max(80.0))
             .show(ui, |ui| {
                 for index in 0..count {
                     let mut included = self.import.mappings[index].included;
                     let mut action = self.import.mappings[index].action;
                     let mut target = self.import.mappings[index].target_table.clone();
+                    let before = target.clone();
                     let source = self.import.mappings[index].source_label.clone();
-                    let preview = self.import.mappings[index].preview.clone();
-                    let columns = self.import.mappings[index].columns.join(", ");
+                    let columns_label = columns_link_text(&self.import.mappings[index]);
                     let status = status_text(&self.import.mappings[index]);
+                    let status_kind = self.import.mappings[index].run_status;
+                    let message = self.import.mappings[index].run_message.clone();
                     let width = ui.available_width();
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 32.0), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 34.0), Sense::hover());
                     if index % 2 == 1 {
                         ui.painter()
                             .rect_filled(rect, CornerRadius::ZERO, pal.zebra);
@@ -896,13 +1323,21 @@ impl TableXApp {
                     let mut child = ui.new_child(
                         egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(4.0, 2.0))),
                     );
+                    let mut picked = None;
                     child.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         ui.checkbox(&mut included, "");
-                        ui.set_min_width(0.0);
-                        labeled_clip(ui, &source, 150.0, pal.text);
+                        if ui
+                            .small_button("✕")
+                            .on_hover_text("Remove this source")
+                            .clicked()
+                        {
+                            remove_index = Some(index);
+                        }
+                        labeled_clip(ui, &source, 120.0, pal.text);
                         egui::ComboBox::from_id_salt(("import-action", index))
                             .selected_text(action.label())
-                            .width(168.0)
+                            .width(148.0)
                             .show_ui(ui, |ui| {
                                 for option in ImportAction::all() {
                                     ui.selectable_value(&mut action, option, option.label());
@@ -910,18 +1345,373 @@ impl TableXApp {
                             });
                         ui.add(
                             egui::TextEdit::singleline(&mut target)
-                                .desired_width(140.0)
-                                .font(egui::TextStyle::Monospace),
+                                .desired_width(120.0)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("table"),
                         );
-                        labeled_clip(ui, &preview, 160.0, pal.text_muted);
-                        labeled_clip(ui, &status, 150.0, status_color(self.import.mappings[index].run_status, pal));
-                        labeled_clip(ui, &columns, ui.available_width().max(80.0), pal.text_faint);
+                        let menu = ui.add_sized(
+                            [22.0, 22.0],
+                            egui::Button::new("▾").frame(true),
+                        );
+                        egui::Popup::menu(&menu).show(|ui| {
+                            ui.set_min_width(180.0);
+                            if tables.is_empty() {
+                                ui.label("No tables in this schema yet");
+                            }
+                            for name in &tables {
+                                if ui.button(name).clicked() {
+                                    picked = Some(name.clone());
+                                }
+                            }
+                        });
+                        let preview_on = self.import.preview_index == index;
+                        if ui.radio(preview_on, "").on_hover_text("Show in the preview").clicked()
+                        {
+                            self.import.preview_index = index;
+                        }
+                        let status_text = RichText::new(status).color(status_color(status_kind, pal));
+                        let status_response = ui.add(egui::Button::new(status_text).frame(false));
+                        if status_kind == Some(ImportRunStatus::Error) {
+                            status_response.clone().on_hover_text(
+                                "Click to read the full error",
+                            );
+                            if status_response.clicked() {
+                                show_error = Some(if message.is_empty() {
+                                    "The import failed.".to_string()
+                                } else {
+                                    message.clone()
+                                });
+                            }
+                        }
+                        if ui.link(columns_label).clicked() {
+                            open_map = Some(index);
+                        }
                     });
+                    if let Some(name) = picked {
+                        target = name;
+                        action = ImportAction::Append;
+                        describe = Some(target.clone());
+                    } else if target != before {
+                        action = action_for_target_name(&target, &tables);
+                    }
                     self.import.mappings[index].included = included;
                     self.import.mappings[index].action = action;
                     self.import.mappings[index].target_table = target;
                 }
             });
+        if let Some(index) = remove_index {
+            self.remove_mapping(index);
+        }
+        if let Some(index) = open_map {
+            self.open_column_map(index);
+        }
+        if let Some(message) = show_error {
+            self.import.error_dialog = Some(message);
+        }
+        if let Some(table) = describe {
+            self.request_target_columns(&table);
+        }
+    }
+
+    fn preview_panel(&mut self, ui: &mut egui::Ui) {
+        let pal = theme::palette(ui.visuals().dark_mode);
+        let index = self
+            .import
+            .preview_index
+            .min(self.import.mappings.len().saturating_sub(1));
+        let heading = self
+            .import
+            .mappings
+            .get(index)
+            .map(|mapping| {
+                if mapping.truncated {
+                    format!("Preview · {} · first 100 rows", mapping.source_label)
+                } else if mapping.columns.is_empty() {
+                    format!("Preview · {}", mapping.source_label)
+                } else {
+                    format!(
+                        "Preview · {} · {} rows",
+                        mapping.source_label,
+                        mapping.rows.len()
+                    )
+                }
+            })
+            .unwrap_or_else(|| "Preview".to_string());
+        ui.label(
+            RichText::new(heading)
+                .font(theme::semi(13.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let Some(mapping) = self.import.mappings.get(index) else {
+            ui.label(widgets::faint(
+                "Pick a source with the preview radio to see its first 100 rows.",
+                pal,
+            ));
+            return;
+        };
+        if mapping.columns.is_empty() {
+            ui.label(widgets::faint(
+                "This source has not been read yet.",
+                pal,
+            ));
+            return;
+        }
+        let result = preview_result(mapping);
+        let selected = self.import.preview_selected.clone();
+        let anchor = self.import.preview_anchor;
+        let output = grid::data_grid(
+            ui,
+            PREVIEW_GRID,
+            &result,
+            &selected,
+            anchor,
+            None,
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+            None,
+            false,
+            &[],
+        );
+        self.import.preview_selected = output.selected;
+        self.import.preview_anchor = output.anchor;
+    }
+
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
+        let pal = theme::palette(ui.visuals().dark_mode);
+        ui.horizontal(|ui| {
+            if ui.selectable_label(self.import.show_log, "Log").clicked() {
+                self.import.show_log = !self.import.show_log;
+            }
+            ui.label(widgets::faint(
+                format!("{} lines", self.import.log.len()),
+                pal,
+            ));
+        });
+        if !self.import.show_log {
+            return;
+        }
+        if self.import.log.is_empty() {
+            ui.label(widgets::faint(
+                "Start, table created, truncated, row counts, errors, and finished.",
+                pal,
+            ));
+            return;
+        }
+        ScrollArea::vertical()
+            .id_salt("import-log-scroll")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in &self.import.log {
+                    let color = if line.failed { pal.danger } else { pal.text };
+                    ui.label(
+                        RichText::new(format!("{}  {}", line.at, line.text))
+                            .font(theme::mono(12.0))
+                            .color(color),
+                    );
+                }
+            });
+    }
+
+    fn show_error_dialog(&mut self, ctx: &egui::Context) {
+        let Some(message) = self.import.error_dialog.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Import error")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(message);
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        if !open || close {
+            self.import.error_dialog = None;
+        }
+    }
+
+    fn show_column_map(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.import.column_map.clone() else {
+            return;
+        };
+        let Some(mapping) = self.import.mappings.get(draft.index) else {
+            self.import.column_map = None;
+            return;
+        };
+        let source_label = mapping.source_label.clone();
+        let source_columns = mapping.columns.clone();
+        let source_rows = mapping.rows.clone();
+        let mut open = true;
+        let mut close = false;
+        let mut ok = false;
+        let mut reset = false;
+        let existing_names = self
+            .existing_columns_for(&draft.table)
+            .map(|columns| columns.into_iter().map(|column| column.name).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let suggestions = if existing_names.is_empty() {
+            source_columns.clone()
+        } else {
+            existing_names
+        };
+        egui::Window::new(format!("Column map · {source_label}"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(640.0)
+            .show(ctx, |ui| {
+                ui.label(widgets::faint(
+                    "Unchecked columns are not inserted. Type is the inferred type, or the existing target type.",
+                    theme::palette(ui.visuals().dark_mode),
+                ));
+                if draft.waiting {
+                    ui.label("Loading target columns…");
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(theme::palette(ui.visuals().dark_mode).danger, error);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    header_cell(ui, "Use", 36.0);
+                    header_cell(ui, "Source column", 150.0);
+                    header_cell(ui, "Target column", 170.0);
+                    header_cell(ui, "Type", 140.0);
+                });
+                let mut remove_row = None;
+                ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    for index in 0..draft.rows.len() {
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut draft.rows[index].include, "").changed() {
+                                draft.dirty = true;
+                            }
+                            let mut source = draft.rows[index].source.clone();
+                            egui::ComboBox::from_id_salt(("map-source", index))
+                                .selected_text(if source.is_empty() {
+                                    "source".to_string()
+                                } else {
+                                    source.clone()
+                                })
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for name in &source_columns {
+                                        ui.selectable_value(&mut source, name.clone(), name);
+                                    }
+                                });
+                            if source != draft.rows[index].source {
+                                draft.rows[index].source = source;
+                                draft.dirty = true;
+                            }
+                            let mut target = draft.rows[index].target.clone();
+                            ui.add(
+                                egui::TextEdit::singleline(&mut target)
+                                    .desired_width(110.0)
+                                    .hint_text("target"),
+                            );
+                            let choices = target_choices(&suggestions, &target);
+                            egui::ComboBox::from_id_salt(("map-target", index))
+                                .selected_text("▾")
+                                .width(36.0)
+                                .show_ui(ui, |ui| {
+                                    for name in &choices {
+                                        ui.selectable_value(&mut target, name.clone(), name);
+                                    }
+                                });
+                            if target != draft.rows[index].target {
+                                draft.rows[index].target = target;
+                                draft.dirty = true;
+                                if let Some(column) = self
+                                    .existing_columns_for(&draft.table)
+                                    .and_then(|columns| {
+                                        columns.into_iter().find(|column| {
+                                            column.name.eq_ignore_ascii_case(
+                                                draft.rows[index].target.trim(),
+                                            )
+                                        })
+                                    })
+                                {
+                                    draft.rows[index].type_name = column.type_name;
+                                }
+                            }
+                            let type_name = if draft.rows[index].type_name.is_empty() {
+                                "—".to_string()
+                            } else {
+                                draft.rows[index].type_name.clone()
+                            };
+                            labeled_clip(
+                                ui,
+                                &type_name,
+                                120.0,
+                                theme::palette(ui.visuals().dark_mode).text_muted,
+                            );
+                            if ui.small_button("✕").clicked() {
+                                remove_row = Some(index);
+                            }
+                        });
+                    }
+                });
+                if let Some(index) = remove_row {
+                    draft.rows.remove(index);
+                    draft.dirty = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Add column").clicked() {
+                        draft.rows.push(ColumnMapRow {
+                            include: true,
+                            source: String::new(),
+                            target: String::new(),
+                            type_name: String::new(),
+                        });
+                        draft.dirty = true;
+                    }
+                    if ui.button("Reset").clicked() {
+                        reset = true;
+                    }
+                    if ui.button("OK").clicked() {
+                        ok = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if reset {
+            let types = self.inferred_types_of(&source_columns, &source_rows);
+            let existing = self.existing_columns_for(&draft.table);
+            draft.waiting = self.table_known(&draft.table) && existing.is_none();
+            draft.rows = default_column_map(&source_columns, &types, existing.as_deref());
+            draft.error = None;
+            draft.dirty = false;
+        }
+        if ok {
+            match validate_column_map(&draft.rows) {
+                Ok(()) => {
+                    let count = included_column_count(&draft.rows);
+                    if let Some(mapping) = self.import.mappings.get_mut(draft.index) {
+                        mapping.column_map = Some(column_map_entries(&draft.rows));
+                        mapping.map_rows = Some(draft.rows.clone());
+                    }
+                    self.import.column_map = None;
+                    self.import_log(format!("Column map saved ({count} columns)."), false);
+                    return;
+                }
+                Err(message) => draft.error = Some(message),
+            }
+        }
+        if !open || close {
+            self.import.column_map = None;
+            return;
+        }
+        self.import.column_map = Some(draft);
     }
 
     fn script_panel(&mut self, ui: &mut egui::Ui) {
@@ -959,33 +1749,7 @@ impl TableXApp {
     fn import_preview(&mut self) {
         self.import.error = None;
         match self.import.source_kind {
-            SourceKind::Csv => {
-                let paths = self
-                    .import
-                    .csv_paths
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>();
-                if paths.is_empty() {
-                    self.import.error = Some("Add at least one CSV path.".into());
-                    return;
-                }
-                let request = self.alloc_request();
-                self.import.request = request;
-                self.import.busy = true;
-                self.import.pending_origins = paths
-                    .iter()
-                    .map(|path| SourceRef::Csv { path: path.clone() })
-                    .collect();
-                self.import.status = "Reading files…".into();
-                let mut options = self.csv_options();
-                options.delimiter = self.import.delimiter.byte();
-                options.has_header = self.import.has_header;
-                self.engine.preview_csv_with(request, paths, options);
-                self.request_tick();
-            }
+            SourceKind::Csv => self.import_preview_csv(),
             SourceKind::Database => {
                 let Some(id) = self.import_source_id() else {
                     self.import.error = Some("Choose a source connection.".into());
@@ -1018,13 +1782,13 @@ impl TableXApp {
                             .import
                             .source_tables
                             .iter()
-                            .filter(|table| table.checked)
+                            .filter(|table| table.checked && self.source_visible(table))
                             .map(|table| (table.schema.clone(), table.name.clone()))
                             .collect::<Vec<_>>();
                         if tables.is_empty() {
                             self.import.busy = false;
                             self.import.error =
-                                Some("Select at least one table, or load them first.".into());
+                                Some("Select at least one table or view, or load them first.".into());
                             return;
                         }
                         self.import.status = "Reading source tables…".into();
@@ -1105,6 +1869,14 @@ impl TableXApp {
         self.import.importing = true;
         self.import.error = None;
         self.import.status = format!("Importing {} source(s)…", sources.len());
+        self.import_log(
+            format!(
+                "Import started, {} source(s) into {}.",
+                sources.len(),
+                self.import.target_schema
+            ),
+            false,
+        );
         self.push_log(
             format!(
                 "-- import into {} ({} source(s))",
@@ -1129,6 +1901,7 @@ impl TableXApp {
         }
         self.engine.cancel_import(self.import.request);
         self.import.status = "Stopping…".into();
+        self.import_log("Stop requested.", false);
         self.request_tick();
     }
 
@@ -1146,13 +1919,13 @@ impl TableXApp {
         self.import
             .mappings
             .iter()
-            .filter(|row| row.included)
+            .filter(|row| row.included && !row.template)
             .map(|row| ImportSourceSpec {
                 label: row.source_label.clone(),
                 source: row.origin.clone(),
                 target_table: row.target_table.clone(),
                 action: row.action,
-                column_map: None,
+                column_map: row.column_map.clone(),
                 csv: self.csv_options(),
             })
             .collect()
@@ -1167,7 +1940,7 @@ impl TableXApp {
             self.import.error = Some("Connect the source before loading tables.".into());
             return;
         }
-        let schemas = self
+        let mut schemas = self
             .live
             .get(&id)
             .map(|live| {
@@ -1177,6 +1950,9 @@ impl TableXApp {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        if !self.import.source_database.trim().is_empty() {
+            schemas.retain(|schema| schema.eq_ignore_ascii_case(self.import.source_database.trim()));
+        }
         if schemas.is_empty() {
             self.engine.refresh_schemas(id);
             self.import.awaiting_schemas = true;
@@ -1188,63 +1964,86 @@ impl TableXApp {
         for schema in schemas {
             self.load_schema(id, &schema);
         }
-        self.import.status = "Loading tables…".into();
+        self.import.status = "Loading tables and views…".into();
         self.request_tick();
     }
 
     fn apply_sheets(&mut self, sheets: Vec<ParsedSheet>) {
-        let preferred = self.import.preferred_table.clone();
         let origins = std::mem::take(&mut self.import.pending_origins);
-        let mut next = Vec::new();
         for (index, sheet) in sheets.into_iter().enumerate() {
-            let previous = self
+            let origin = origins.get(index).cloned().unwrap_or(SourceRef::Csv {
+                path: String::new(),
+            });
+            if let Some(row) = self
                 .import
                 .mappings
-                .iter()
-                .find(|row| row.source_label == sheet.source_label);
+                .iter_mut()
+                .find(|row| row.origin == origin)
+            {
+                let columns_changed = row.columns != sheet.columns;
+                row.source_label = sheet.source_label;
+                row.columns = sheet.columns;
+                row.rows = sheet.rows;
+                row.truncated = sheet.truncated;
+                row.template = false;
+                if columns_changed {
+                    row.column_map = None;
+                    row.map_rows = None;
+                }
+                continue;
+            }
+            if let Some(row) = self.import.mappings.iter_mut().find(|row| row.template) {
+                row.template = false;
+                row.source_label = sheet.source_label;
+                row.columns = sheet.columns;
+                row.rows = sheet.rows;
+                row.truncated = sheet.truncated;
+                row.origin = origin;
+                continue;
+            }
             let forced = index == 0
-                && preferred
+                && self
+                    .import
+                    .preferred_table
                     .as_ref()
-                    .is_some_and(|name| !name.trim().is_empty());
+                    .is_some_and(|name| !name.trim().is_empty())
+                && self.import.mappings.is_empty();
             let target_table = if forced {
-                preferred.clone().unwrap_or_default()
+                self.import.preferred_table.clone().unwrap_or_default()
             } else {
-                previous
-                    .map(|row| row.target_table.clone())
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| fallback_table_name(&sheet.source_label))
+                fallback_table_name(&sheet.source_label)
             };
-            let preview = sheet.preview_text();
-            next.push(UiMapping {
+            self.import.mappings.push(UiMapping {
                 source_label: sheet.source_label,
                 action: if forced {
                     ImportAction::Append
                 } else {
-                    previous
-                        .map(|row| row.action)
-                        .unwrap_or(ImportAction::CreateOrAppend)
+                    ImportAction::CreateOrAppend
                 },
                 target_table,
                 columns: sheet.columns,
                 rows: sheet.rows,
-                preview,
-                included: previous.map(|row| row.included).unwrap_or(true),
-                origin: origins.get(index).cloned().unwrap_or(SourceRef::Csv {
-                    path: String::new(),
-                }),
+                truncated: sheet.truncated,
+                included: true,
+                origin,
                 run_status: None,
                 rows_written: 0,
                 run_message: String::new(),
+                column_map: None,
+                map_rows: None,
+                template: false,
             });
         }
-        self.import.mappings = next;
+        if self.import.preview_index >= self.import.mappings.len() {
+            self.import.preview_index = 0;
+        }
     }
 
     fn mappings_for_script(&self) -> Vec<TableMapping> {
         self.import
             .mappings
             .iter()
-            .filter(|row| row.included)
+            .filter(|row| row.included && !row.template && !row.columns.is_empty())
             .map(|row| TableMapping {
                 source_label: row.source_label.clone(),
                 action: row.action,
@@ -1302,22 +2101,398 @@ impl TableXApp {
             }
         }
     }
+
+    fn ensure_import_template(&mut self) {
+        let Some(table) = self.import.preferred_table.clone() else {
+            return;
+        };
+        if let Some(row) = self.import.mappings.iter_mut().find(|row| row.template) {
+            row.target_table = table;
+            row.action = ImportAction::Append;
+            return;
+        }
+        self.import.mappings.insert(0, template_mapping(&table));
+    }
+
+    fn add_csv_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut added = false;
+        for path in paths {
+            if !is_delimited_file(&path) {
+                continue;
+            }
+            let text = path.display().to_string();
+            if self.import.csv_files.iter().any(|file| file.path == text) {
+                continue;
+            }
+            let stem = file_stem_label(&path);
+            self.import.csv_files.push(CsvFile {
+                path: text.clone(),
+                stem: stem.clone(),
+            });
+            let origin = SourceRef::Csv { path: text };
+            if let Some(row) = self.import.mappings.iter_mut().find(|row| row.template) {
+                row.template = false;
+                row.source_label = stem;
+                row.origin = origin;
+                row.included = true;
+            } else {
+                self.import.mappings.push(new_csv_mapping(stem, origin));
+            }
+            added = true;
+        }
+        if added {
+            self.import_preview_csv();
+        }
+    }
+
+    fn import_preview_csv(&mut self) {
+        let paths = self
+            .import
+            .csv_files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            self.import.error = Some("Add at least one file.".into());
+            return;
+        }
+        let request = self.alloc_request();
+        self.import.request = request;
+        self.import.busy = true;
+        self.import.pending_origins = paths
+            .iter()
+            .map(|path| SourceRef::Csv { path: path.clone() })
+            .collect();
+        self.import.status = "Reading files…".into();
+        self.engine
+            .preview_csv_with(request, paths, self.csv_options());
+        self.request_tick();
+    }
+
+    fn remove_csv_file(&mut self, index: usize) {
+        let Some(file) = self.import.csv_files.get(index).cloned() else {
+            return;
+        };
+        self.import.csv_files.remove(index);
+        if let Some(pos) = self.import.mappings.iter().position(|row| {
+            matches!(&row.origin, SourceRef::Csv { path } if path == &file.path)
+        }) {
+            self.remove_mapping(pos);
+        }
+    }
+
+    fn remove_mapping(&mut self, index: usize) {
+        let Some(row) = self.import.mappings.get(index) else {
+            return;
+        };
+        if let SourceRef::Csv { path } = &row.origin {
+            if !path.is_empty() {
+                self.import.csv_files.retain(|file| &file.path != path);
+            }
+        }
+        self.import.mappings.remove(index);
+        if self.import.mappings.is_empty() {
+            self.import.preview_index = 0;
+        } else if self.import.preview_index >= self.import.mappings.len() {
+            self.import.preview_index = self.import.mappings.len() - 1;
+        }
+        if self
+            .import
+            .column_map
+            .as_ref()
+            .is_some_and(|draft| draft.index == index)
+        {
+            self.import.column_map = None;
+        } else if let Some(draft) = self.import.column_map.as_mut() {
+            if draft.index > index {
+                draft.index -= 1;
+            }
+        }
+    }
+
+    fn apply_source_buttons(&mut self, select: SourceSelect) {
+        let database = self.import.source_database.clone();
+        let mut listed = self
+            .import
+            .source_tables
+            .iter()
+            .map(|table| ListedSource {
+                schema: table.schema.clone(),
+                name: table.name.clone(),
+                kind: table.kind,
+                checked: table.checked,
+            })
+            .collect::<Vec<_>>();
+        let filter = if database.trim().is_empty() {
+            None
+        } else {
+            Some(database.as_str())
+        };
+        apply_source_select(&mut listed, select, filter);
+        for (table, listed) in self.import.source_tables.iter_mut().zip(listed) {
+            table.checked = listed.checked;
+        }
+    }
+
+    fn source_visible(&self, table: &SourceTable) -> bool {
+        self.import.source_database.trim().is_empty()
+            || table
+                .schema
+                .eq_ignore_ascii_case(self.import.source_database.trim())
+    }
+
+    fn forget_target_catalog(&mut self) {
+        self.import.target_tables.clear();
+        self.import.target_columns.clear();
+        self.import.loaded_target = None;
+        self.import.loaded_target_schema.clear();
+    }
+
+    fn ensure_target_tables(&mut self) {
+        let Some(id) = self.import_target_id() else {
+            return;
+        };
+        if !self.is_connected(id) {
+            return;
+        }
+        let schema = self.import.target_schema.trim().to_string();
+        if schema.is_empty() {
+            return;
+        }
+        if self.import.loaded_target == Some(id) && self.import.loaded_target_schema == schema {
+            return;
+        }
+        if let Some(relations) = self.live.get(&id).and_then(|live| {
+            live.schemas
+                .iter()
+                .find(|node| node.name == schema)
+                .and_then(|node| node.relations.clone())
+        }) {
+            self.import_note_relations(id, &schema, &relations);
+            self.import.loaded_target = Some(id);
+            self.import.loaded_target_schema = schema;
+            return;
+        }
+        self.load_schema(id, &schema);
+        self.import.loaded_target = Some(id);
+        self.import.loaded_target_schema = schema;
+    }
+
+    fn open_column_map(&mut self, index: usize) {
+        let (table, columns, rows, saved, template) = {
+            let Some(mapping) = self.import.mappings.get(index) else {
+                return;
+            };
+            (
+                mapping.target_table.clone(),
+                mapping.columns.clone(),
+                mapping.rows.clone(),
+                mapping.map_rows.clone(),
+                mapping.template,
+            )
+        };
+        if template || columns.is_empty() {
+            self.import.error = Some("Preview this source before mapping columns.".into());
+            return;
+        }
+        let known = self.table_known(&table);
+        let cached = self.existing_columns_for(&table);
+        let types = self.inferred_types_of(&columns, &rows);
+        let waiting = known && cached.is_none() && saved.is_none();
+        let map_rows = if let Some(saved) = saved.clone() {
+            saved
+        } else {
+            default_column_map(&columns, &types, cached.as_deref())
+        };
+        self.import.column_map = Some(ColumnMapDraft {
+            index,
+            table: table.clone(),
+            rows: map_rows,
+            error: None,
+            dirty: saved.is_some(),
+            waiting,
+        });
+        if known && cached.is_none() {
+            self.request_target_columns(&table);
+        }
+    }
+
+    fn request_target_columns(&mut self, table: &str) {
+        let Some(id) = self.import_target_id() else {
+            return;
+        };
+        if !self.is_connected(id) {
+            return;
+        }
+        let Some(real) = self
+            .import
+            .target_tables
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(table.trim()))
+            .cloned()
+        else {
+            return;
+        };
+        if self
+            .import
+            .target_columns
+            .contains_key(&real.to_ascii_lowercase())
+        {
+            return;
+        }
+        let request = self.alloc_request();
+        self.import.describe_request = request;
+        let schema = self.import.target_schema.trim().to_string();
+        self.engine.describe_table(request, id, schema, real);
+        self.request_tick();
+    }
+
+    fn table_known(&self, table: &str) -> bool {
+        self.import
+            .target_tables
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(table.trim()))
+    }
+
+    fn existing_columns_for(&self, table: &str) -> Option<Vec<ColumnInfo>> {
+        if !self.table_known(table) {
+            return None;
+        }
+        self.import
+            .target_columns
+            .get(&table.trim().to_ascii_lowercase())
+            .cloned()
+    }
+
+    fn inferred_types_of(&self, columns: &[String], rows: &[Vec<Option<String>>]) -> Vec<String> {
+        let engine = self
+            .import_target_engine()
+            .unwrap_or(tablex_core::EngineKind::Sqlite);
+        let infer = self.import.infer_types;
+        columns
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let samples = rows
+                    .iter()
+                    .filter_map(|row| row.get(index))
+                    .filter_map(|cell| cell.as_deref());
+                tablex_core::infer_column_type(engine, infer, samples)
+            })
+            .collect()
+    }
+
+    fn import_log(&mut self, text: impl Into<String>, failed: bool) {
+        let text = text.into();
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.import.log.push(ImportLogLine {
+            at: clock_now(),
+            text: text.to_string(),
+            failed,
+        });
+        if self.import.log.len() > 400 {
+            let extra = self.import.log.len() - 400;
+            self.import.log.drain(0..extra);
+        }
+    }
+}
+
+fn template_mapping(table: &str) -> UiMapping {
+    UiMapping {
+        source_label: "(add a file)".into(),
+        action: ImportAction::Append,
+        target_table: table.to_string(),
+        columns: Vec::new(),
+        rows: Vec::new(),
+        truncated: false,
+        included: true,
+        origin: SourceRef::Csv {
+            path: String::new(),
+        },
+        run_status: None,
+        rows_written: 0,
+        run_message: String::new(),
+        column_map: None,
+        map_rows: None,
+        template: true,
+    }
+}
+
+fn new_csv_mapping(stem: String, origin: SourceRef) -> UiMapping {
+    UiMapping {
+        target_table: fallback_table_name(&stem),
+        source_label: stem,
+        action: ImportAction::CreateOrAppend,
+        columns: Vec::new(),
+        rows: Vec::new(),
+        truncated: false,
+        included: true,
+        origin,
+        run_status: None,
+        rows_written: 0,
+        run_message: String::new(),
+        column_map: None,
+        map_rows: None,
+        template: false,
+    }
+}
+
+fn preview_result(mapping: &UiMapping) -> ResultSet {
+    ResultSet {
+        columns: mapping
+            .columns
+            .iter()
+            .map(|name| ColumnInfo {
+                name: name.clone(),
+                type_name: String::new(),
+            })
+            .collect(),
+        rows: mapping
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| match cell {
+                        Some(text) => CellValue::Text(text.clone()),
+                        None => CellValue::Null,
+                    })
+                    .collect()
+            })
+            .collect(),
+        truncated: mapping.truncated,
+    }
+}
+
+fn columns_link_text(mapping: &UiMapping) -> String {
+    match &mapping.map_rows {
+        Some(rows) => format!("({} columns)", included_column_count(rows)),
+        None => "(copy from source)".into(),
+    }
+}
+
+fn target_choices(suggestions: &[String], current: &str) -> Vec<String> {
+    let mut choices = suggestions.to_vec();
+    let current = current.trim();
+    if !current.is_empty()
+        && !choices
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(current))
+    {
+        choices.insert(0, current.to_string());
+    }
+    choices
 }
 
 fn status_text(mapping: &UiMapping) -> String {
     match mapping.run_status {
-        None => String::new(),
+        None => "—".into(),
         Some(ImportRunStatus::Queued) => "Queued".into(),
         Some(ImportRunStatus::Running) => format!("Running · {} written", mapping.rows_written),
         Some(ImportRunStatus::Done) => format!("Done · {} rows", mapping.rows_written),
-        Some(ImportRunStatus::Error) => {
-            let detail = mapping.run_message.chars().take(48).collect::<String>();
-            if detail.is_empty() {
-                "Error".into()
-            } else {
-                format!("Error · {detail}")
-            }
-        }
+        Some(ImportRunStatus::Error) => "Error".into(),
         Some(ImportRunStatus::Cancelled) => "Cancelled".into(),
     }
 }
@@ -1351,11 +2526,23 @@ fn fallback_table_name(label: &str) -> String {
     }
 }
 
-fn card(ui: &mut egui::Ui, pal: Palette, body: impl FnOnce(&mut egui::Ui)) {
+fn clock_now() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let tod = dur.as_secs() % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+/// Inner padding for an import card. The fill and border are painted by the
+/// row so both cards share one height.
+fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
-        .fill(pal.sidebar)
-        .stroke(Stroke::new(1.0, pal.separator))
-        .corner_radius(theme::RADIUS_LG)
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, body);
 }
@@ -1373,34 +2560,26 @@ fn field_label(ui: &mut egui::Ui, text: &str, pal: Palette) {
     ui.add_space(2.0);
 }
 
-fn paint_map_header(ui: &mut egui::Ui, width: f32, pal: Palette) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::hover());
+fn map_header(ui: &mut egui::Ui, pal: Palette) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 26.0), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, pal.header);
-    ui.painter().hline(
-        rect.x_range(),
-        rect.bottom(),
-        Stroke::new(1.0, pal.grid_line),
-    );
-    let labels = ["", "Source", "Action", "Target", "Preview", "Status", "Columns"];
-    let mut x = rect.left() + 8.0;
-    let stops = [
-        28.0,
-        140.0,
-        176.0,
-        148.0,
-        168.0,
-        158.0,
-        rect.right() - x - 28.0 - 140.0 - 176.0 - 148.0 - 168.0 - 158.0,
+    let labels = [
+        (8.0, ""),
+        (150.0, "Source"),
+        (156.0, "Action"),
+        (150.0, "Target"),
+        (70.0, "Preview"),
+        (120.0, "Status"),
+        (120.0, "Columns"),
     ];
-    for (label, width) in labels.iter().zip(stops) {
-        if x >= rect.right() {
-            break;
-        }
+    let mut x = rect.left() + 8.0;
+    for (width, label) in labels {
         ui.painter().text(
             egui::pos2(x, rect.center().y),
             Align2::LEFT_CENTER,
-            *label,
+            label,
             theme::semi(11.5),
             pal.text_muted,
         );
@@ -1408,8 +2587,20 @@ fn paint_map_header(ui: &mut egui::Ui, width: f32, pal: Palette) {
     }
 }
 
+fn header_cell(ui: &mut egui::Ui, text: &str, width: f32) {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
+    ui.painter().text(
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        text,
+        theme::semi(11.5),
+        pal.text_muted,
+    );
+}
+
 fn labeled_clip(ui: &mut egui::Ui, text: &str, width: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width.max(40.0), 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width.max(24.0), 22.0), Sense::hover());
     let mut painter = ui.painter().clone();
     painter.shrink_clip_rect(rect);
     painter.text(
