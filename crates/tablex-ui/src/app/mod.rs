@@ -2667,6 +2667,7 @@ impl eframe::App for TableXApp {
         self.handle_menu_shortcuts();
         self.sync_selection();
         self.show_menu_bar(ui);
+        self.show_fullscreen_reveal_spacer(ui);
         match self.screen {
             Screen::Welcome => self.show_welcome(ui),
             Screen::Workspace => self.show_workspace(ui),
@@ -2681,6 +2682,24 @@ impl eframe::App for TableXApp {
 }
 
 impl TableXApp {
+    /// macOS full screen: when the menu bar is revealed, AppKit slides its title bar
+    /// down over the window. The host measures that overlap and stores it under
+    /// `tablex.fullscreen_top_inset`; reserve it so the toolbar moves down with it.
+    fn show_fullscreen_reveal_spacer(&self, ui: &mut egui::Ui) {
+        let id = egui::Id::unique("tablex.fullscreen_top_inset");
+        let inset: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
+        if inset <= 0.5 {
+            return;
+        }
+        let pal = crate::theme::palette(ui.visuals().dark_mode);
+        egui::Panel::top("fullscreen-reveal-spacer")
+            .resizable(false)
+            .exact_size(inset)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(pal.chrome))
+            .show(ui, |_| {});
+    }
+
     /// Keep traffic lights vertically centered in the unified toolbar row.
     /// AppKit resets their position on layout passes, so this runs every frame.
     #[cfg(target_os = "macos")]

@@ -19,8 +19,8 @@
 use eframe::Frame;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSApplication, NSColor, NSView, NSWindow, NSWindowButton, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSTitlebarSeparatorStyle,
+    NSApplication, NSColor, NSTitlebarSeparatorStyle, NSView, NSWindow, NSWindowButton,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{NSProcessInfo, NSString};
 use raw_window_handle::{AppKitWindowHandle, HasWindowHandle, RawWindowHandle};
@@ -138,10 +138,7 @@ fn should_hide_titlebar_fill(class_name: &str, tahoe: bool) -> bool {
 }
 
 fn class_name(view: &NSView) -> String {
-    view.class()
-        .name()
-        .to_string_lossy()
-        .into_owned()
+    view.class().name().to_string_lossy().into_owned()
 }
 
 /// Retitle the application menu after muda installs it.
@@ -176,4 +173,47 @@ fn ns_window_from_handle(handle: AppKitWindowHandle) -> Option<objc2::rc::Retain
     // SAFETY: pointer from the windowing system; valid for the window lifetime.
     let ns_view = unsafe { ns_view_ptr.as_ref()? };
     ns_view.window()
+}
+
+/// egui temp-data key that `tablex-ui` reads for the full-screen reveal inset.
+pub const FULLSCREEN_TOP_INSET_ID: &str = "tablex.fullscreen_top_inset";
+
+/// In native full screen, AppKit shows the title bar in a separate window that slides
+/// down over our content when the menu bar is revealed. Measure how far it overlaps the
+/// main window (AppKit points) so the UI can push the toolbar below it, like TablePlus.
+pub fn fullscreen_top_inset(frame: &Frame) -> f32 {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return 0.0;
+    };
+    let Ok(handle) = frame.window_handle() else {
+        return 0.0;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return 0.0;
+    };
+    let Some(main) = ns_window_from_handle(appkit) else {
+        return 0.0;
+    };
+    if !main.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        return 0.0;
+    }
+    let main_frame = main.frame();
+    let main_top = main_frame.origin.y + main_frame.size.height;
+    let app = NSApplication::sharedApplication(mtm);
+    let mut inset: f64 = 0.0;
+    for w in app.windows().iter() {
+        if std::ptr::eq(&*w, &*main) || !w.isVisible() {
+            continue;
+        }
+        let name = w.class().name().to_string_lossy().into_owned();
+        if !name.contains("FullScreen") {
+            continue;
+        }
+        let f = w.frame();
+        let overlap = main_top - f.origin.y;
+        if overlap > 0.0 && overlap < 200.0 && f.size.width >= main_frame.size.width * 0.5 {
+            inset = inset.max(overlap);
+        }
+    }
+    inset as f32
 }
