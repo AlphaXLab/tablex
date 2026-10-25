@@ -7,11 +7,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui::scroll_area::ScrollBarVisibility;
+use eframe::egui::scroll_area::{DragScroll, ScrollBarVisibility, ScrollSource};
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Rangef, Rect, ScrollArea,
-    Sense, Stroke, StrokeKind, UiBuilder,
+    Sense, Stroke, StrokeKind, UiBuilder, Vec2,
 };
 use tablex_core::{CellValue, ColumnInfo, ResultSet};
 
@@ -27,6 +27,10 @@ const COL_DRAG_MAX: f32 = 640.0;
 const COL_FIT_MAX: f32 = 420.0;
 const CELL_PAD_X: f32 = 8.0;
 const TEMPORAL_CHEVRON: f32 = 14.0;
+/// Idle time after the last non-zero scroll delta before releasing axis lock.
+const SCROLL_GESTURE_IDLE: f32 = 0.12;
+/// How much larger the dominant axis must be to lock a fresh gesture.
+const SCROLL_AXIS_LOCK_RATIO: f32 = 1.15;
 
 pub struct GridEdit {
     pub tab_id: u64,
@@ -115,6 +119,11 @@ pub fn data_grid(
             .layout(Layout::top_down(egui::Align::Min)),
     );
     body_ui.shrink_clip_rect(body_rect);
+    // TablePlus-style hard edges: no rubber-band past row 0 / column 0.
+    body_ui.spacing_mut().scroll.kinetic.rubber_band = false;
+    // Lock mostly-vertical trackpad flicks to Y so the sheet doesn't drift sideways.
+    let pointer_in_grid = ui.rect_contains_pointer(area);
+    apply_scroll_axis_lock(&mut body_ui, tab_id, pointer_in_grid);
     let row_count = result.rows.len();
     // Column type flags once per frame (not per cell) — avoids to_ascii_lowercase allocs.
     let col_kind: Vec<(bool, bool)> = result
@@ -136,6 +145,12 @@ pub fn data_grid(
         // lerps the offset and reads as steppy on high-refresh displays when
         // fresh deltas arrive every frame.
         .animated(false)
+        // Drag stays reserved for row selection and column resize (drag_to_scroll false).
+        .scroll_source(ScrollSource {
+            scroll_bar: true,
+            drag: DragScroll::Never,
+            mouse_wheel: true,
+        })
         .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
         .show_viewport(&mut body_ui, |ui, viewport| {
             let rows = body_rows(
@@ -161,13 +176,19 @@ pub fn data_grid(
             extend_sheet(ui, &widths, viewport.height(), row_count, pal);
         });
 
+    // With rubber-band off, clamped == drawn offset. Keep header X in lockstep.
+    let scroll_x = output.state.clamped_offset().x;
+    debug_assert!(
+        (scroll_x - output.state.unclamped_offset().x).abs() < 0.5,
+        "grid body overscrolled; header would desync"
+    );
     let header_clicked = paint_header(
         ui,
         header_rect,
         tab_id,
         result,
         &mut widths,
-        output.state.clamped_offset().x,
+        scroll_x,
         sort,
         pal,
     );
@@ -180,6 +201,66 @@ pub fn data_grid(
         started_edit,
         edit_commit,
         edit_cancel,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScrollAxisLock {
+    #[default]
+    None,
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrollGestureLock {
+    lock: ScrollAxisLock,
+    idle: f32,
+}
+
+/// Prefer the dominant scroll axis for the life of a trackpad gesture so a
+/// mostly-vertical flick cannot creep sideways (macOS table view behavior).
+fn apply_scroll_axis_lock(ui: &mut egui::Ui, tab_id: u64, active: bool) {
+    let id = ui.scope_id().with(("grid-scroll-axis", tab_id));
+    let mut state = ui
+        .data(|data| data.get_temp::<ScrollGestureLock>(id))
+        .unwrap_or_default();
+    if !active {
+        state = ScrollGestureLock::default();
+        ui.data_mut(|data| data.insert_temp(id, state));
+        return;
+    }
+    let dt = ui.input(|input| input.stable_dt).min(0.1);
+    ui.input_mut(|input| {
+        let delta = input.smooth_scroll_delta;
+        if delta == Vec2::ZERO {
+            state.idle += dt;
+            if state.idle >= SCROLL_GESTURE_IDLE {
+                state.lock = ScrollAxisLock::None;
+            }
+            return;
+        }
+        state.idle = 0.0;
+        if state.lock == ScrollAxisLock::None {
+            state.lock = dominant_scroll_axis(delta);
+        }
+        match state.lock {
+            ScrollAxisLock::Vertical => input.smooth_scroll_delta.x = 0.0,
+            ScrollAxisLock::Horizontal => input.smooth_scroll_delta.y = 0.0,
+            ScrollAxisLock::None => {}
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(id, state));
+}
+
+fn dominant_scroll_axis(delta: Vec2) -> ScrollAxisLock {
+    let ax = delta.x.abs();
+    let ay = delta.y.abs();
+    if ay >= ax * SCROLL_AXIS_LOCK_RATIO || ay >= ax {
+        // Prefer vertical when equal — tables scroll mainly on Y.
+        ScrollAxisLock::Vertical
+    } else {
+        ScrollAxisLock::Horizontal
     }
 }
 
@@ -955,6 +1036,82 @@ mod tests {
         assert!(first <= 2, "first={first}");
         assert!(last >= 5, "last={last}");
         assert!((before - first as f32 * 100.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn dominant_scroll_axis_prefers_vertical_and_locks_clear_winners() {
+        assert_eq!(
+            dominant_scroll_axis(egui::vec2(2.0, 10.0)),
+            ScrollAxisLock::Vertical
+        );
+        assert_eq!(
+            dominant_scroll_axis(egui::vec2(10.0, 2.0)),
+            ScrollAxisLock::Horizontal
+        );
+        // Ties and near-ties stay vertical so tables don't drift sideways.
+        assert_eq!(
+            dominant_scroll_axis(egui::vec2(5.0, 5.0)),
+            ScrollAxisLock::Vertical
+        );
+        assert_eq!(
+            dominant_scroll_axis(egui::vec2(5.0, 5.5)),
+            ScrollAxisLock::Vertical
+        );
+    }
+
+    #[test]
+    fn scroll_area_without_rubber_band_clamps_trackpad_overscroll() {
+        use eframe::egui::{MouseWheelSource, MouseWheelUnit, TouchPhase};
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style.spacing.scroll.kinetic.rubber_band = false;
+        });
+        let mut offset = egui::vec2(-1.0, -1.0);
+        for _ in 0..4 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 240.0),
+                )),
+                ..Default::default()
+            };
+            // Pull past the top-left edge the way a Mac trackpad does.
+            input.events.push(egui::Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: egui::vec2(40.0, 40.0),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Trackpad,
+                modifiers: egui::Modifiers::default(),
+            });
+            let mut full = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().scroll.kinetic.rubber_band = false;
+                let out = ScrollArea::both()
+                    .id_salt("clamp-probe")
+                    .scroll_source(ScrollSource {
+                        scroll_bar: true,
+                        drag: DragScroll::Never,
+                        mouse_wheel: true,
+                    })
+                    .animated(false)
+                    .show(ui, |ui| {
+                        ui.allocate_exact_size(egui::vec2(800.0, 800.0), Sense::hover());
+                    });
+                offset = out.state.unclamped_offset();
+                assert_eq!(
+                    out.state.clamped_offset(),
+                    out.state.unclamped_offset(),
+                    "drawn offset must stay clamped for header sync"
+                );
+                assert!(
+                    out.state.overscroll() == Vec2::ZERO,
+                    "overscroll={:?}",
+                    out.state.overscroll()
+                );
+            });
+            full.textures_delta.clear();
+        }
+        assert!(offset.x >= 0.0 && offset.y >= 0.0, "offset={offset:?}");
     }
 
     #[test]
