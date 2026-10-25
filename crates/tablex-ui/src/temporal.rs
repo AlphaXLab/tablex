@@ -213,82 +213,121 @@ pub enum DatePickerOutcome {
     Ok,
 }
 
+/// Day cell size — seven of these define the popover content width.
+const DAY_W: f32 = 32.0;
+const DAY_H: f32 = 26.0;
+const DAY_LABEL_H: f32 = 18.0;
+/// Shrink-wrapped content width: calendar grid only (no gaps between day cells).
+const PICKER_CONTENT_W: f32 = DAY_W * 7.0;
+const PICKER_PAD: f32 = 10.0;
+
+fn lock_picker_width(ui: &mut egui::Ui) {
+    // Pin min == max so right_to_left / hover cannot grow the frame across frames.
+    ui.set_min_width(PICKER_CONTENT_W);
+    ui.set_max_width(PICKER_CONTENT_W);
+    ui.set_width(PICKER_CONTENT_W);
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_PICKER_WIDTH: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
 /// Paint a small calendar + optional time editor near `state.anchor`.
 pub fn show_date_picker(ui: &mut egui::Ui, state: &mut DatePickerState) -> DatePickerOutcome {
     let pal = theme::palette(ui.visuals().dark_mode);
     let mut outcome = DatePickerOutcome::None;
     let id = ui.scope_id().with(("date-picker", state.tab_id, state.row, state.column));
     let screen = ui.ctx().content_rect();
-    let size = egui::vec2(280.0, if state.parts.has_time { 320.0 } else { 260.0 });
+    // Shrink-wrap to the calendar grid. Without an explicit default_size, Area uses
+    // Spacing::default_area_size (600×400), and right_to_left rows stretch to that.
+    let outer_w = PICKER_CONTENT_W + PICKER_PAD * 2.0;
+    let outer_h = if state.parts.has_time { 300.0 } else { 240.0 };
     let mut pos = egui::pos2(state.anchor.left(), state.anchor.bottom() + 4.0);
-    if pos.x + size.x > screen.right() {
-        pos.x = (screen.right() - size.x - 8.0).max(screen.left() + 8.0);
+    if pos.x + outer_w > screen.right() {
+        pos.x = (screen.right() - outer_w - 8.0).max(screen.left() + 8.0);
     }
-    if pos.y + size.y > screen.bottom() {
-        pos.y = (state.anchor.top() - size.y - 4.0).max(screen.top() + 8.0);
+    if pos.y + outer_h > screen.bottom() {
+        pos.y = (state.anchor.top() - outer_h - 4.0).max(screen.top() + 8.0);
     }
 
-    let mut open = true;
-    egui::Area::new(id)
+    let area = egui::Area::new(id)
         .order(Order::Foreground)
         .fixed_pos(pos)
+        .default_size(egui::vec2(outer_w, outer_h))
         .constrain_to(screen)
         .show(ui.ctx(), |ui| {
+            // Area itself must not offer spare horizontal room to children.
+            ui.set_min_width(outer_w);
+            ui.set_max_width(outer_w);
+            ui.set_width(outer_w);
             Frame::popup(ui.style())
-                .inner_margin(Margin::same(10))
+                .inner_margin(Margin::same(PICKER_PAD as i8))
                 .corner_radius(CornerRadius::same(8))
                 .stroke(Stroke::new(1.0, pal.separator))
                 .fill(pal.elevated)
                 .show(ui, |ui| {
-                    ui.set_min_width(size.x - 20.0);
+                    lock_picker_width(ui);
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
                     if state.parts.has_date {
                         calendar_ui(ui, state, pal);
-                        ui.add_space(6.0);
                     }
                     if state.parts.has_time {
                         time_ui(ui, state, pal);
-                        ui.add_space(6.0);
                     }
                     if !state.parts.tz.is_empty() {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("TZ")
-                                    .color(pal.text_muted)
-                                    .size(12.0),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.parts.tz)
-                                    .desired_width(80.0)
-                                    .font(egui::FontId::monospace(12.0)),
-                            );
-                        });
-                        ui.add_space(4.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(PICKER_CONTENT_W, 24.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    egui::RichText::new("TZ")
+                                        .color(pal.text_muted)
+                                        .size(12.0),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.parts.tz)
+                                        .desired_width(72.0)
+                                        .font(egui::FontId::monospace(12.0)),
+                                );
+                            },
+                        );
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            outcome = DatePickerOutcome::Cancel;
-                            open = false;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let ok = ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new("OK").color(Color32::WHITE),
-                                )
-                                .fill(pal.accent),
-                            );
-                            if ok.clicked() {
-                                outcome = DatePickerOutcome::Ok;
-                                open = false;
+                    // Cancel left / OK right inside the fixed content width (no expand).
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(PICKER_CONTENT_W, 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            if ui.button("Cancel").clicked() {
+                                outcome = DatePickerOutcome::Cancel;
                             }
-                        });
-                    });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let ok = ui.add(
+                                        egui::Button::new(
+                                            egui::RichText::new("OK").color(Color32::WHITE),
+                                        )
+                                        .fill(pal.accent),
+                                    );
+                                    if ok.clicked() {
+                                        outcome = DatePickerOutcome::Ok;
+                                    }
+                                },
+                            );
+                        },
+                    );
                 });
         });
+    #[cfg(test)]
+    LAST_PICKER_WIDTH.with(|cell| cell.set(area.response.rect.width()));
+    #[cfg(not(test))]
+    let _ = area;
 
     if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
         outcome = DatePickerOutcome::Cancel;
     }
-    let _ = open;
     outcome
 }
 
@@ -298,40 +337,45 @@ fn calendar_ui(ui: &mut egui::Ui, state: &mut DatePickerState, pal: Palette) {
     let mut year = current.year();
     let mut month = current.month();
 
-    ui.horizontal(|ui| {
-        if ui.small_button("‹").clicked() {
-            if month == 1 {
-                month = 12;
-                year -= 1;
-            } else {
-                month -= 1;
+    ui.allocate_ui_with_layout(
+        egui::vec2(PICKER_CONTENT_W, 24.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui.small_button("‹").clicked() {
+                if month == 1 {
+                    month = 12;
+                    year -= 1;
+                } else {
+                    month -= 1;
+                }
+                if let Some(date) = NaiveDate::from_ymd_opt(year, month, 1) {
+                    state.parts.date = Some(date);
+                }
             }
-            if let Some(date) = NaiveDate::from_ymd_opt(year, month, 1) {
-                state.parts.date = Some(date);
+            ui.label(
+                egui::RichText::new(format!("{} {}", month_name(month), year))
+                    .color(pal.text)
+                    .size(13.0),
+            );
+            if ui.small_button("›").clicked() {
+                if month == 12 {
+                    month = 1;
+                    year += 1;
+                } else {
+                    month += 1;
+                }
+                if let Some(date) = NaiveDate::from_ymd_opt(year, month, 1) {
+                    state.parts.date = Some(date);
+                }
             }
-        }
-        ui.label(
-            egui::RichText::new(format!("{} {}", month_name(month), year))
-                .color(pal.text)
-                .size(13.0),
-        );
-        if ui.small_button("›").clicked() {
-            if month == 12 {
-                month = 1;
-                year += 1;
-            } else {
-                month += 1;
-            }
-            if let Some(date) = NaiveDate::from_ymd_opt(year, month, 1) {
-                state.parts.date = Some(date);
-            }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Today").clicked() {
-                state.parts.date = Some(today);
-            }
-        });
-    });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Today").clicked() {
+                    state.parts.date = Some(today);
+                }
+            });
+        },
+    );
 
     let current = state.parts.date.unwrap_or(today);
     year = current.year();
@@ -341,8 +385,9 @@ fn calendar_ui(ui: &mut egui::Ui, state: &mut DatePickerState, pal: Palette) {
     let days_in_month = days_in_month(year, month);
 
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         for label in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 18.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(DAY_W, DAY_LABEL_H), Sense::hover());
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -359,9 +404,10 @@ fn calendar_ui(ui: &mut egui::Ui, state: &mut DatePickerState, pal: Palette) {
             break;
         }
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             for _ in 0..7 {
                 let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(32.0, 26.0), Sense::click());
+                    ui.allocate_exact_size(egui::vec2(DAY_W, DAY_H), Sense::click());
                 if day >= 1 && day <= days_in_month as i32 {
                     let selected = state.parts.date.is_some_and(|date| {
                         date.year() == year && date.month() == month && date.day() == day as u32
@@ -401,31 +447,42 @@ fn time_ui(ui: &mut egui::Ui, state: &mut DatePickerState, pal: Palette) {
     let mut hour = time.hour();
     let mut minute = time.minute();
     let mut second = time.second();
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Time").color(pal.text_muted).size(12.0));
-        ui.add(egui::DragValue::new(&mut hour).range(0..=23).prefix(""));
-        ui.label(":");
-        ui.add(egui::DragValue::new(&mut minute).range(0..=59));
-        ui.label(":");
-        ui.add(egui::DragValue::new(&mut second).range(0..=59));
-        if state.parts.frac_digits > 0 {
-            let nanos = time.nanosecond();
-            let scale = 10u32.pow(9u32.saturating_sub(state.parts.frac_digits as u32));
-            let mut frac = nanos / scale.max(1);
-            let max = 10u32.pow(state.parts.frac_digits as u32) - 1;
-            ui.label(".");
+    ui.allocate_ui_with_layout(
+        egui::vec2(PICKER_CONTENT_W, 26.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.label(egui::RichText::new("Time").color(pal.text_muted).size(12.0));
             ui.add(
-                egui::DragValue::new(&mut frac)
-                    .range(0..=max)
+                egui::DragValue::new(&mut hour)
+                    .range(0..=23)
+                    .prefix("")
                     .min_decimals(0),
             );
-            let nanos = frac.saturating_mul(scale);
-            state.parts.time =
-                NaiveTime::from_hms_nano_opt(hour, minute, second, nanos).or(state.parts.time);
-            return;
-        }
-        state.parts.time = NaiveTime::from_hms_opt(hour, minute, second).or(state.parts.time);
-    });
+            ui.label(":");
+            ui.add(egui::DragValue::new(&mut minute).range(0..=59).min_decimals(0));
+            ui.label(":");
+            ui.add(egui::DragValue::new(&mut second).range(0..=59).min_decimals(0));
+            if state.parts.frac_digits > 0 {
+                let nanos = time.nanosecond();
+                let scale = 10u32.pow(9u32.saturating_sub(state.parts.frac_digits as u32));
+                let mut frac = nanos / scale.max(1);
+                let max = 10u32.pow(state.parts.frac_digits as u32) - 1;
+                ui.label(".");
+                ui.add(
+                    egui::DragValue::new(&mut frac)
+                        .range(0..=max)
+                        .min_decimals(0),
+                );
+                let nanos = frac.saturating_mul(scale);
+                state.parts.time =
+                    NaiveTime::from_hms_nano_opt(hour, minute, second, nanos).or(state.parts.time);
+            } else {
+                state.parts.time =
+                    NaiveTime::from_hms_opt(hour, minute, second).or(state.parts.time);
+            }
+        },
+    );
 }
 
 fn month_name(month: u32) -> &'static str {
@@ -459,6 +516,63 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_content_width_matches_seven_day_cells() {
+        assert!((PICKER_CONTENT_W - DAY_W * 7.0).abs() < f32::EPSILON);
+        // Compact: calendar grid + padding only (~244 pt outer), not the old ~280+ stretch.
+        assert!(PICKER_CONTENT_W + PICKER_PAD * 2.0 < 260.0);
+    }
+
+    #[test]
+    fn date_picker_area_does_not_grow_across_frames() {
+        let ctx = egui::Context::default();
+        let mut state = DatePickerState {
+            tab_id: 1,
+            row: 0,
+            column: 0,
+            type_name: "timestamp".into(),
+            parts: parse_temporal("2024-06-15 12:30:45.724", "timestamp"),
+            anchor: Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(100.0, 28.0)),
+        };
+        let expected = PICKER_CONTENT_W + PICKER_PAD * 2.0;
+        let mut widths = Vec::new();
+        for i in 0..6 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                // Nudge pointer so hover/repaint paths run without stretching layout.
+                events: if i > 0 {
+                    vec![egui::Event::PointerMoved(egui::pos2(
+                        50.0 + i as f32,
+                        80.0,
+                    ))]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| {
+                let _ = show_date_picker(ui, &mut state);
+            });
+            full.textures_delta.clear();
+            widths.push(LAST_PICKER_WIDTH.with(|cell| cell.get()));
+        }
+        // First frame is egui's sizing pass; stable width is what matters.
+        let first = widths[1];
+        assert!(
+            (first - expected).abs() < 8.0,
+            "picker should shrink-wrap near {expected}, got {first}; widths={widths:?}"
+        );
+        for w in &widths[1..] {
+            assert!(
+                (*w - first).abs() < 1.0,
+                "picker width drifted across frames: {widths:?}"
+            );
+        }
+    }
 
     #[test]
     fn parse_preserves_fractional_seconds_and_offset() {
