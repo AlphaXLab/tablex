@@ -30,6 +30,12 @@ const SIDEBAR_MAX: f32 = 400.0;
 const INSPECTOR_DEFAULT: f32 = 280.0;
 const INSPECTOR_MIN: f32 = 200.0;
 const INSPECTOR_MAX: f32 = 420.0;
+/// Extra inset per tree nesting level so child icons sit under/right of the
+/// parent icon (not the chevron), similar to TablePlus / Finder (~16–20 pt).
+const TREE_LEVEL_INDENT: f32 = 18.0;
+/// Base icon x for a depth-0 row; children add `depth * TREE_LEVEL_INDENT`.
+const TREE_ROW_ICON_X: f32 = 18.0;
+const TREE_ROW_TEXT_X: f32 = 38.0;
 
 /// Pin panel content to the allocated width so widgets cannot grow [`PanelState`].
 fn lock_panel_width(ui: &mut egui::Ui) {
@@ -673,7 +679,7 @@ impl TableXApp {
                                     }
                                 }
                                 if now {
-                                    ui.label(widgets::faint("Empty", pal));
+                                    tree_child_faint(ui, "Empty", pal, 1);
                                 }
                             }
                             if show_functions {
@@ -698,7 +704,7 @@ impl TableXApp {
                                 );
                                 if tables_open {
                                     if tables.is_empty() && load.is_empty() {
-                                        ui.label(widgets::faint("No tables", pal));
+                                        tree_child_faint(ui, "No tables", pal, 1);
                                     }
                                     for (schema, name, label) in &tables {
                                         paint_relation(
@@ -717,10 +723,12 @@ impl TableXApp {
                                             &mut anchor,
                                             &mut open_relation,
                                             &mut menu_action,
+                                            1,
                                         );
                                     }
                                     if !load.is_empty() {
                                         ui.horizontal(|ui| {
+                                            ui.add_space(tree_child_text_x(1));
                                             ui.spinner();
                                             ui.label(widgets::faint("Loading…", pal));
                                         });
@@ -737,7 +745,7 @@ impl TableXApp {
                                 );
                                 if views_open {
                                     if views.is_empty() {
-                                        ui.label(widgets::faint("No views", pal));
+                                        tree_child_faint(ui, "No views", pal, 1);
                                     }
                                     for (schema, name, label) in &views {
                                         paint_relation(
@@ -756,6 +764,7 @@ impl TableXApp {
                                             &mut anchor,
                                             &mut open_relation,
                                             &mut menu_action,
+                                            1,
                                         );
                                     }
                                 }
@@ -4130,6 +4139,7 @@ fn paint_relation(
     anchor: &mut Option<(String, String)>,
     open_relation: &mut Option<(String, String)>,
     menu_action: &mut ItemAction,
+    depth: u8,
 ) {
     let selected = selection.iter().any(|item| item.same(schema, name));
     let on = if selection.is_empty() {
@@ -4139,7 +4149,7 @@ fn paint_relation(
     } else {
         selected
     };
-    let response = relation_row(ui, icon, label, on);
+    let response = relation_row(ui, icon, label, on, depth);
     let item = SidebarItem {
         schema: schema.to_string(),
         name: name.to_string(),
@@ -4456,7 +4466,24 @@ fn overview_line(ui: &mut egui::Ui, label: &str, value: &str) {
     });
 }
 
-fn relation_row(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
+fn tree_child_text_x(depth: u8) -> f32 {
+    TREE_ROW_TEXT_X + f32::from(depth) * TREE_LEVEL_INDENT
+}
+
+fn tree_child_faint(ui: &mut egui::Ui, text: &str, pal: theme::Palette, depth: u8) {
+    ui.horizontal(|ui| {
+        ui.add_space(tree_child_text_x(depth));
+        ui.label(widgets::faint(text, pal));
+    });
+}
+
+fn relation_row(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    depth: u8,
+) -> egui::Response {
     let pal = theme::palette(ui.visuals().dark_mode);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::click());
@@ -4471,10 +4498,13 @@ fn relation_row(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> e
         ui.painter()
             .rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
     }
+    let indent = f32::from(depth) * TREE_LEVEL_INDENT;
+    let icon_x = TREE_ROW_ICON_X + indent;
+    let text_x = TREE_ROW_TEXT_X + indent;
     let mut painter = ui.painter().clone();
     painter.shrink_clip_rect(rect);
     let icon_rect = Rect::from_min_size(
-        rect.min + egui::vec2(18.0, (rect.height() - 16.0) * 0.5),
+        rect.min + egui::vec2(icon_x, (rect.height() - 16.0) * 0.5),
         egui::vec2(16.0, 16.0),
     );
     let icon_color = if selected || matches!(icon, Icon::Table) {
@@ -4483,9 +4513,9 @@ fn relation_row(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> e
         pal.text_muted
     };
     icons::paint(&painter, icon_rect, icon, icon_color);
-    painter.shrink_clip_rect(rect.shrink2(egui::vec2(38.0, 0.0)));
+    painter.shrink_clip_rect(rect.shrink2(egui::vec2(text_x, 0.0)));
     painter.text(
-        rect.left_center() + egui::vec2(38.0, 0.0),
+        rect.left_center() + egui::vec2(text_x, 0.0),
         Align2::LEFT_CENTER,
         label,
         theme::ui(12.5),
@@ -4546,7 +4576,7 @@ mod tests {
                 egui::pos2(body.right(), body.top() + 8.0),
             );
             let mut row_ui = host.new_child(UiBuilder::new().max_rect(escaped));
-            let _ = relation_row(&mut row_ui, Icon::Table, "schema.customers", true);
+            let _ = relation_row(&mut row_ui, Icon::Table, "schema.customers", true, 1);
         });
         let mut saw = false;
         for clipped in &full.shapes {
