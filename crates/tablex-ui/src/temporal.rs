@@ -4,7 +4,9 @@
 //! `timestamptz` like `2025-04-22 02:50:27.724123+00` round-trips cleanly.
 
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-use eframe::egui::{self, Align2, Color32, CornerRadius, Frame, Margin, Order, Rect, Sense, Stroke};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Frame, Margin, Order, Rect, Sense, Stroke,
+};
 
 use crate::theme::{self, Palette};
 
@@ -237,7 +239,9 @@ thread_local! {
 pub fn show_date_picker(ui: &mut egui::Ui, state: &mut DatePickerState) -> DatePickerOutcome {
     let pal = theme::palette(ui.visuals().dark_mode);
     let mut outcome = DatePickerOutcome::None;
-    let id = ui.scope_id().with(("date-picker", state.tab_id, state.row, state.column));
+    let id = ui
+        .scope_id()
+        .with(("date-picker", state.tab_id, state.row, state.column));
     let screen = ui.ctx().content_rect();
     // Shrink-wrap to the calendar grid. Without an explicit default_size, Area uses
     // Spacing::default_area_size (600×400), and right_to_left rows stretch to that.
@@ -282,9 +286,7 @@ pub fn show_date_picker(ui: &mut egui::Ui, state: &mut DatePickerState) -> DateP
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(
-                                    egui::RichText::new("TZ")
-                                        .color(pal.text_muted)
-                                        .size(12.0),
+                                    egui::RichText::new("TZ").color(pal.text_muted).size(12.0),
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut state.parts.tz)
@@ -413,11 +415,17 @@ fn calendar_ui(ui: &mut egui::Ui, state: &mut DatePickerState, pal: Palette) {
                         date.year() == year && date.month() == month && date.day() == day as u32
                     });
                     if selected {
-                        ui.painter()
-                            .rect_filled(rect.shrink(2.0), CornerRadius::same(4), pal.accent);
+                        ui.painter().rect_filled(
+                            rect.shrink(2.0),
+                            CornerRadius::same(4),
+                            pal.accent,
+                        );
                     } else if response.hovered() {
-                        ui.painter()
-                            .rect_filled(rect.shrink(2.0), CornerRadius::same(4), pal.hover);
+                        ui.painter().rect_filled(
+                            rect.shrink(2.0),
+                            CornerRadius::same(4),
+                            pal.hover,
+                        );
                     }
                     let color = if selected { Color32::WHITE } else { pal.text };
                     ui.painter().text(
@@ -460,9 +468,17 @@ fn time_ui(ui: &mut egui::Ui, state: &mut DatePickerState, pal: Palette) {
                     .min_decimals(0),
             );
             ui.label(":");
-            ui.add(egui::DragValue::new(&mut minute).range(0..=59).min_decimals(0));
+            ui.add(
+                egui::DragValue::new(&mut minute)
+                    .range(0..=59)
+                    .min_decimals(0),
+            );
             ui.label(":");
-            ui.add(egui::DragValue::new(&mut second).range(0..=59).min_decimals(0));
+            ui.add(
+                egui::DragValue::new(&mut second)
+                    .range(0..=59)
+                    .min_decimals(0),
+            );
             if state.parts.frac_digits > 0 {
                 let nanos = time.nanosecond();
                 let scale = 10u32.pow(9u32.saturating_sub(state.parts.frac_digits as u32));
@@ -503,7 +519,8 @@ fn month_name(month: u32) -> &'static str {
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {
-    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or_else(|| Local::now().date_naive());
+    let first =
+        NaiveDate::from_ymd_opt(year, month, 1).unwrap_or_else(|| Local::now().date_naive());
     let next = if month == 12 {
         NaiveDate::from_ymd_opt(year + 1, 1, 1)
     } else {
@@ -545,10 +562,7 @@ mod tests {
                 )),
                 // Nudge pointer so hover/repaint paths run without stretching layout.
                 events: if i > 0 {
-                    vec![egui::Event::PointerMoved(egui::pos2(
-                        50.0 + i as f32,
-                        80.0,
-                    ))]
+                    vec![egui::Event::PointerMoved(egui::pos2(50.0 + i as f32, 80.0))]
                 } else {
                     vec![]
                 },
@@ -581,7 +595,10 @@ mod tests {
         assert_eq!(parts.tz, "+00");
         assert!(parts.has_date && parts.has_time);
         let formatted = format_temporal(&parts);
-        assert!(formatted.starts_with("2025-04-22 02:50:27.724123"), "{formatted}");
+        assert!(
+            formatted.starts_with("2025-04-22 02:50:27.724123"),
+            "{formatted}"
+        );
         assert!(formatted.ends_with("+00"), "{formatted}");
     }
 

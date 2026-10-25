@@ -187,9 +187,7 @@ async fn authenticate_agent(session: &mut Handle<SshHandler>, ssh_user: &str) ->
         return Err(Error::msg("SSH: SSH agent has no identities"));
     }
     for identity in identities {
-        let (agent_back, result) = session
-            .authenticate_future(ssh_user, identity, agent)
-            .await;
+        let (agent_back, result) = session.authenticate_future(ssh_user, identity, agent).await;
         agent = agent_back;
         match result {
             Ok(true) => return Ok(true),

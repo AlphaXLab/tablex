@@ -6,12 +6,11 @@ use std::time::{Duration, Instant};
 
 use tablex_core::{
     action_setup_sql, ddl_inside_transaction, dropped_column_message, implicit_commit_statement,
-    infer_column_type, insert_sql,
-    map_column_type, match_table_name, name_for_new_table, output_file_name, page_query_sql,
-    plan_columns, preserve_or_map, stream_table_sql, text_fallback, BatchCursor, ColumnInfo,
-    ColumnPlan, DatabaseSession, EngineKind, FileCursor, FileSink, ImportAction, ImportRunStatus,
-    ImportSourceReport, ImportSourceSpec, ImportTxn, OutputFormat, RelationKind, ResultBatch,
-    SourceRef, IMPORT_BATCH_ROWS, IMPORT_INFER_ROWS,
+    infer_column_type, insert_sql, map_column_type, match_table_name, name_for_new_table,
+    output_file_name, page_query_sql, plan_columns, preserve_or_map, stream_table_sql,
+    text_fallback, BatchCursor, ColumnInfo, ColumnPlan, DatabaseSession, EngineKind, FileCursor,
+    FileSink, ImportAction, ImportRunStatus, ImportSourceReport, ImportSourceSpec, ImportTxn,
+    OutputFormat, RelationKind, ResultBatch, SourceRef, IMPORT_BATCH_ROWS, IMPORT_INFER_ROWS,
 };
 use uuid::Uuid;
 
@@ -280,10 +279,7 @@ async fn import_one(
     // DELETE, including MySQL "truncate and import", runs inside the transaction.
     let (outside, inside) = split_setup(engine, setup);
     if let Err(message) = exec_on_session(target, &outside).await {
-        return OneOutcome::Failed {
-            rows: 0,
-            message,
-        };
+        return OneOutcome::Failed { rows: 0, message };
     }
     let mut txn = match target.begin().await {
         Ok(txn) => txn,
@@ -296,10 +292,7 @@ async fn import_one(
     };
     if let Err(message) = exec_on_txn(&mut txn, &inside).await {
         let _ = txn.rollback().await;
-        return OneOutcome::Failed {
-            rows: 0,
-            message,
-        };
+        return OneOutcome::Failed { rows: 0, message };
     }
     let mut txn = txn;
 
@@ -341,10 +334,7 @@ async fn import_one(
                 Ok(None) => break,
                 Err(message) => {
                     let _ = txn.rollback().await;
-                    return OneOutcome::Failed {
-                        rows: 0,
-                        message,
-                    };
+                    return OneOutcome::Failed { rows: 0, message };
                 }
             }
         };
@@ -509,12 +499,9 @@ async fn prepare_source(
                 catalog,
                 order,
             )
-                .await
+            .await
         }
-        SourceRef::Query {
-            connection_id,
-            sql,
-        } => {
+        SourceRef::Query { connection_id, sql } => {
             let source = lookup_source(sessions, *connection_id).await?;
             let sql = tablex_core::strip_sql(sql);
             if sql.is_empty() {
@@ -545,7 +532,10 @@ async fn open_db(
     if same && source_engine == EngineKind::SqlServer {
         let names = if names.is_empty() {
             let meta = format!("SELECT TOP (0) * FROM ({sql}) AS _tx_src");
-            let outcome = source.execute(&meta, 1).await.map_err(|err| err.to_string())?;
+            let outcome = source
+                .execute(&meta, 1)
+                .await
+                .map_err(|err| err.to_string())?;
             outcome
                 .result
                 .map(|set| set.columns.into_iter().map(|column| column.name).collect())
@@ -604,7 +594,11 @@ fn split_batch(
     known_names: Vec<String>,
 ) -> (Vec<String>, Vec<String>, Vec<Vec<Option<String>>>) {
     let names = if known_names.is_empty() {
-        batch.columns.iter().map(|column| column.name.clone()).collect()
+        batch
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect()
     } else {
         known_names
     };
@@ -688,7 +682,11 @@ async fn pull_more(
             return Ok(None);
         };
         if prepared.source_names.is_empty() {
-            prepared.source_names = set.columns.iter().map(|column| column.name.clone()).collect();
+            prepared.source_names = set
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect();
         }
         let rows = set
             .rows
@@ -753,12 +751,11 @@ async fn write_batch(
         return Ok(0);
     }
     let _ = savepoint(txn, engine, "tx_batch").await;
-    let sql = insert_sql(engine, schema, table, columns, types, rows).map_err(|err| {
-        WriteError::Row {
+    let sql =
+        insert_sql(engine, schema, table, columns, types, rows).map_err(|err| WriteError::Row {
             number: already_written + 1,
             message: err.to_string(),
-        }
-    })?;
+        })?;
     match txn.execute(&sql, 1).await {
         Ok(_) => {
             let _ = release_savepoint(txn, engine, "tx_batch").await;
@@ -775,11 +772,18 @@ async fn write_batch(
         }
         let number = already_written + offset as u64 + 1;
         let _ = savepoint(txn, engine, "tx_row").await;
-        let one = insert_sql(engine, schema, table, columns, types, std::slice::from_ref(row))
-            .map_err(|err| WriteError::Row {
-                number,
-                message: err.to_string(),
-            })?;
+        let one = insert_sql(
+            engine,
+            schema,
+            table,
+            columns,
+            types,
+            std::slice::from_ref(row),
+        )
+        .map_err(|err| WriteError::Row {
+            number,
+            message: err.to_string(),
+        })?;
         match txn.execute(&one, 1).await {
             Ok(_) => {
                 let _ = release_savepoint(txn, engine, "tx_row").await;
@@ -797,7 +801,11 @@ async fn write_batch(
     Ok(written)
 }
 
-async fn savepoint(txn: &mut Box<dyn ImportTxn>, engine: EngineKind, name: &str) -> Result<(), String> {
+async fn savepoint(
+    txn: &mut Box<dyn ImportTxn>,
+    engine: EngineKind,
+    name: &str,
+) -> Result<(), String> {
     let sql = match engine {
         EngineKind::SqlServer => format!("SAVE TRANSACTION {name}"),
         _ => format!("SAVEPOINT {name}"),
@@ -966,14 +974,7 @@ async fn run_file_export(
             "",
         );
         let outcome = export_one(
-            &job,
-            index,
-            source,
-            &directory,
-            format,
-            sql_engine,
-            &sessions,
-            &events,
+            &job, index, source, &directory, format, sql_engine, &sessions, &events,
         )
         .await;
         let elapsed_ms = source_started.elapsed().as_millis();
@@ -1035,8 +1036,13 @@ async fn export_one(
         };
     }
     let file_name = output_file_name(&spec.target_table, format);
-    let mut sink = match FileSink::create(directory, &file_name, format, &plan.target_columns, sql_engine)
-    {
+    let mut sink = match FileSink::create(
+        directory,
+        &file_name,
+        format,
+        &plan.target_columns,
+        sql_engine,
+    ) {
         Ok(sink) => sink,
         Err(err) => {
             return OneOutcome::Failed {

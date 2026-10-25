@@ -453,11 +453,8 @@ impl TableXApp {
             return;
         }
         let rect = ui.max_rect();
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::ZERO,
-            Color32::from_black_alpha(170),
-        );
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(170));
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -621,8 +618,7 @@ impl TableXApp {
                 let bottom = source_rect.bottom().max(target_rect.bottom());
                 let stroke = Stroke::new(1.0, pal.separator);
                 for (shape, rect) in [(source_bg, source_rect), (target_bg, target_rect)] {
-                    let stretched =
-                        Rect::from_min_max(rect.min, egui::pos2(rect.max.x, bottom));
+                    let stretched = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, bottom));
                     painter.set(
                         shape,
                         egui::epaint::RectShape::new(
@@ -768,30 +764,30 @@ impl TableXApp {
         let label = mapping.source_label.clone();
         let target = mapping.target_table.clone();
         let action = mapping.action;
-        let log_line = if status != previous.unwrap_or(ImportRunStatus::Queued) || previous.is_none()
-        {
-            Some(match status {
-                ImportRunStatus::Queued => format!("Queued {label}"),
-                ImportRunStatus::Running => match action {
-                    ImportAction::TruncateImport => format!("Truncating {target}"),
-                    ImportAction::DropCreate => format!("Dropping and creating {target}"),
-                    ImportAction::CreateOrAppend => {
-                        format!("Creating {target} if it is missing, then importing {label}")
-                    }
-                    ImportAction::Append => format!("Appending {label} into {target}"),
-                },
-                ImportRunStatus::Done => format!("{label}: {message}"),
-                ImportRunStatus::Error => format!("{label}: {message}"),
-                ImportRunStatus::Cancelled => format!("Cancelled {label}"),
-            })
-        } else if status == ImportRunStatus::Running
-            && !message.is_empty()
-            && message != mapping.run_message
-        {
-            Some(format!("{label}: {message}"))
-        } else {
-            None
-        };
+        let log_line =
+            if status != previous.unwrap_or(ImportRunStatus::Queued) || previous.is_none() {
+                Some(match status {
+                    ImportRunStatus::Queued => format!("Queued {label}"),
+                    ImportRunStatus::Running => match action {
+                        ImportAction::TruncateImport => format!("Truncating {target}"),
+                        ImportAction::DropCreate => format!("Dropping and creating {target}"),
+                        ImportAction::CreateOrAppend => {
+                            format!("Creating {target} if it is missing, then importing {label}")
+                        }
+                        ImportAction::Append => format!("Appending {label} into {target}"),
+                    },
+                    ImportRunStatus::Done => format!("{label}: {message}"),
+                    ImportRunStatus::Error => format!("{label}: {message}"),
+                    ImportRunStatus::Cancelled => format!("Cancelled {label}"),
+                })
+            } else if status == ImportRunStatus::Running
+                && !message.is_empty()
+                && message != mapping.run_message
+            {
+                Some(format!("{label}: {message}"))
+            } else {
+                None
+            };
         let failed = status == ImportRunStatus::Error;
         mapping.run_status = Some(status);
         mapping.rows_written = rows_written;
@@ -1515,17 +1511,17 @@ impl TableXApp {
                             egui::TextEdit::singleline(&mut target)
                                 .desired_width(120.0)
                                 .font(egui::TextStyle::Monospace)
-                                .hint_text(if matches!(self.import.target_kind, TargetKind::Files(_)) {
-                                    "file"
-                                } else {
-                                    "table"
-                                }),
+                                .hint_text(
+                                    if matches!(self.import.target_kind, TargetKind::Files(_)) {
+                                        "file"
+                                    } else {
+                                        "table"
+                                    },
+                                ),
                         );
                         if matches!(self.import.target_kind, TargetKind::Database) {
-                            let menu = ui.add_sized(
-                                [22.0, 22.0],
-                                egui::Button::new("▾").frame(true),
-                            );
+                            let menu =
+                                ui.add_sized([22.0, 22.0], egui::Button::new("▾").frame(true));
                             egui::Popup::menu(&menu).show(|ui| {
                                 ui.set_min_width(180.0);
                                 if tables.is_empty() {
@@ -1539,16 +1535,20 @@ impl TableXApp {
                             });
                         }
                         let preview_on = self.import.preview_index == index;
-                        if ui.radio(preview_on, "").on_hover_text("Show in the preview").clicked()
+                        if ui
+                            .radio(preview_on, "")
+                            .on_hover_text("Show in the preview")
+                            .clicked()
                         {
                             self.import.preview_index = index;
                         }
-                        let status_text = RichText::new(status).color(status_color(status_kind, pal));
+                        let status_text =
+                            RichText::new(status).color(status_color(status_kind, pal));
                         let status_response = ui.add(egui::Button::new(status_text).frame(false));
                         if status_kind == Some(ImportRunStatus::Error) {
-                            status_response.clone().on_hover_text(
-                                "Click to read the full error",
-                            );
+                            status_response
+                                .clone()
+                                .on_hover_text("Click to read the full error");
                             if status_response.clicked() {
                                 show_error = Some(if message.is_empty() {
                                     "The import failed.".to_string()
@@ -1625,10 +1625,7 @@ impl TableXApp {
             return;
         };
         if mapping.columns.is_empty() {
-            ui.label(widgets::faint(
-                "This source has not been read yet.",
-                pal,
-            ));
+            ui.label(widgets::faint("This source has not been read yet.", pal));
             return;
         }
         let result = preview_result(mapping);
@@ -1730,7 +1727,12 @@ impl TableXApp {
         let mut reset = false;
         let existing_names = self
             .existing_columns_for(&draft.table)
-            .map(|columns| columns.into_iter().map(|column| column.name).collect::<Vec<_>>())
+            .map(|columns| {
+                columns
+                    .into_iter()
+                    .map(|column| column.name)
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         let suggestions = if existing_names.is_empty() {
             source_columns.clone()
@@ -1986,8 +1988,9 @@ impl TableXApp {
                         }
                         if tables.is_empty() {
                             self.import.busy = false;
-                            self.import.error =
-                                Some("Select at least one table or view, or load them first.".into());
+                            self.import.error = Some(
+                                "Select at least one table or view, or load them first.".into(),
+                            );
                             return;
                         }
                         self.import.status = "Reading source tables…".into();
@@ -2019,10 +2022,13 @@ impl TableXApp {
                 return true;
             }
         }
-        let Some(engine) = self.import_target_engine().or(match self.import.target_kind {
-            TargetKind::Files(_) => Some(tablex_core::EngineKind::Postgres),
-            TargetKind::Database => None,
-        }) else {
+        let Some(engine) = self
+            .import_target_engine()
+            .or(match self.import.target_kind {
+                TargetKind::Files(_) => Some(tablex_core::EngineKind::Postgres),
+                TargetKind::Database => None,
+            })
+        else {
             self.import.error = Some("Choose a target connection.".into());
             return false;
         };
@@ -2115,7 +2121,10 @@ impl TableXApp {
             TargetKind::Files(format) => {
                 let sql_engine = self
                     .import_target_engine()
-                    .or_else(|| self.import_source_id().and_then(|id| self.store.get(id).map(|config| config.engine)))
+                    .or_else(|| {
+                        self.import_source_id()
+                            .and_then(|id| self.store.get(id).map(|config| config.engine))
+                    })
                     .unwrap_or(tablex_core::EngineKind::Postgres);
                 self.engine.run_export_files(
                     request,
@@ -2181,7 +2190,11 @@ impl TableXApp {
     }
 
     pub(super) fn open_connection_import(&mut self, id: uuid::Uuid) {
-        if self.store.get(id).is_some_and(|config| config.engine.is_redis()) {
+        if self
+            .store
+            .get(id)
+            .is_some_and(|config| config.engine.is_redis())
+        {
             self.push_toast("Import is not available for Redis connections.");
             return;
         }
@@ -2195,7 +2208,11 @@ impl TableXApp {
     }
 
     pub(super) fn open_connection_export(&mut self, id: uuid::Uuid) {
-        if self.store.get(id).is_some_and(|config| config.engine.is_redis()) {
+        if self
+            .store
+            .get(id)
+            .is_some_and(|config| config.engine.is_redis())
+        {
             self.push_toast("Export is not available for Redis connections.");
             return;
         }
@@ -2208,7 +2225,12 @@ impl TableXApp {
         self.open_import();
     }
 
-    pub(super) fn open_table_export(&mut self, connection_id: uuid::Uuid, schema: &str, name: &str) {
+    pub(super) fn open_table_export(
+        &mut self,
+        connection_id: uuid::Uuid,
+        schema: &str,
+        name: &str,
+    ) {
         self.selected = Some(connection_id);
         self.import.source_kind = SourceKind::Database;
         self.import.source_connection = Some(connection_id);
@@ -2416,7 +2438,8 @@ impl TableXApp {
             })
             .unwrap_or_default();
         if !self.import.source_database.trim().is_empty() {
-            schemas.retain(|schema| schema.eq_ignore_ascii_case(self.import.source_database.trim()));
+            schemas
+                .retain(|schema| schema.eq_ignore_ascii_case(self.import.source_database.trim()));
         }
         if schemas.is_empty() {
             self.engine.refresh_schemas(id);
@@ -2621,7 +2644,9 @@ impl TableXApp {
                     row.target_table = target;
                     row.included = true;
                 } else {
-                    self.import.mappings.push(new_file_mapping(label, target, origin));
+                    self.import
+                        .mappings
+                        .push(new_file_mapping(label, target, origin));
                 }
                 added = true;
             }
@@ -2658,11 +2683,7 @@ impl TableXApp {
                 path,
                 root: self.import.json_root.clone(),
             },
-            SourceRef::Excel {
-                path,
-                sheet,
-                ..
-            } => SourceRef::Excel {
+            SourceRef::Excel { path, sheet, .. } => SourceRef::Excel {
                 path,
                 sheet,
                 skip_rows: self.import.excel_skip_rows,
@@ -2702,7 +2723,10 @@ impl TableXApp {
         let skip = self.import.excel_skip_rows;
         let item = self.import.xml_item.clone();
         let refresh = |origin: &SourceRef| match origin.clone() {
-            SourceRef::Json { path, .. } => SourceRef::Json { path, root: root.clone() },
+            SourceRef::Json { path, .. } => SourceRef::Json {
+                path,
+                root: root.clone(),
+            },
             SourceRef::Excel { path, sheet, .. } => SourceRef::Excel {
                 path,
                 sheet,
@@ -3165,12 +3189,7 @@ fn clock_now() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let tod = dur.as_secs() % 86_400;
-    format!(
-        "{:02}:{:02}:{:02}",
-        tod / 3600,
-        (tod % 3600) / 60,
-        tod % 60
-    )
+    format!("{:02}:{:02}:{:02}", tod / 3600, (tod % 3600) / 60, tod % 60)
 }
 
 /// Inner padding for an import card. The fill and border are painted by the

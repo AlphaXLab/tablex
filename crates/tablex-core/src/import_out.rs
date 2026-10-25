@@ -104,7 +104,10 @@ pub fn output_file_name(target: &str, format: OutputFormat) -> String {
     {
         clean
     } else if clean.contains('.') {
-        let stem = clean.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&clean);
+        let stem = clean
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .unwrap_or(&clean);
         format!("{stem}.{ext}")
     } else {
         format!("{clean}.{ext}")
@@ -194,8 +197,11 @@ impl FileSink {
                     .csv
                     .as_mut()
                     .ok_or_else(|| Error::msg("CSV writer is closed"))?;
-                let fields = (0..self.columns.len())
-                    .map(|index| row.get(index).and_then(|cell| cell.clone()).unwrap_or_default());
+                let fields = (0..self.columns.len()).map(|index| {
+                    row.get(index)
+                        .and_then(|cell| cell.clone())
+                        .unwrap_or_default()
+                });
                 writer
                     .write_record(fields)
                     .map_err(|err| Error::msg(err.to_string()))?;
@@ -296,7 +302,10 @@ impl FileSink {
     }
 }
 
-fn json_object(columns: &[String], row: &[Option<String>]) -> serde_json::Map<String, serde_json::Value> {
+fn json_object(
+    columns: &[String],
+    row: &[Option<String>],
+) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     for (index, column) in columns.iter().enumerate() {
         let value = match row.get(index) {
@@ -491,7 +500,8 @@ mod tests {
             EngineKind::Postgres,
         )
         .unwrap();
-        sink.write_batch(&[vec![Some("Ada".into())], vec![None]]).unwrap();
+        sink.write_batch(&[vec![Some("Ada".into())], vec![None]])
+            .unwrap();
         let path = sink.finish().unwrap();
         let text = std::fs::read_to_string(path).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();

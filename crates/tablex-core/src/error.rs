@@ -80,7 +80,11 @@ fn clean_driver_message(message: &str) -> String {
 
     // Drop "at line N" / "at /path/…" / "of /path/file.rs:123" style noise.
     if let Some(idx) = find_location_noise(&text) {
-        text = text[..idx].trim_end().trim_end_matches(':').trim().to_string();
+        text = text[..idx]
+            .trim_end()
+            .trim_end_matches(':')
+            .trim()
+            .to_string();
     }
 
     // Collapse whitespace.
@@ -117,7 +121,9 @@ fn find_location_noise(text: &str) -> Option<usize> {
 fn connect_error_title(detail: &str) -> String {
     let lower = detail.to_ascii_lowercase();
     if lower.contains("ssh:") || lower.starts_with("ssh ") {
-        if lower.contains("auth") || lower.contains("permission denied") || lower.contains("password")
+        if lower.contains("auth")
+            || lower.contains("permission denied")
+            || lower.contains("password")
         {
             return "SSH authentication failed".into();
         }
@@ -158,8 +164,7 @@ fn connect_error_title(detail: &str) -> String {
         return "Role does not exist".into();
     }
     if lower.contains("certificate")
-        || lower.contains("hostname")
-            && (lower.contains("mismatch") || lower.contains("verify"))
+        || lower.contains("hostname") && (lower.contains("mismatch") || lower.contains("verify"))
         || lower.contains("ssl")
         || lower.contains("tls")
     {
@@ -173,11 +178,7 @@ fn connect_error_title(detail: &str) -> String {
     }
 
     // First sentence, capped.
-    let first = detail
-        .split(['.', '\n'])
-        .next()
-        .unwrap_or(detail)
-        .trim();
+    let first = detail.split(['.', '\n']).next().unwrap_or(detail).trim();
     let mut title = first.chars().take(72).collect::<String>();
     if title.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
         let mut chars = title.chars();
@@ -222,7 +223,10 @@ mod tests {
             "error returned from database: Access denied for user 'tablex'@'localhost' (using password: YES)",
         );
         assert_eq!(display.title, "Password authentication failed");
-        assert!(display.detail.to_ascii_lowercase().contains("access denied"));
+        assert!(display
+            .detail
+            .to_ascii_lowercase()
+            .contains("access denied"));
     }
 
     #[test]

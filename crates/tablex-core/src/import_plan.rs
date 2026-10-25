@@ -268,7 +268,9 @@ pub fn map_column_type(target: EngineKind, source_type: &str) -> String {
     // Keep a safe same-family text type, including length when it is already
     // a plain SQL type token.
     if is_text_type(head) && safe_type_token(raw) {
-        if target == EngineKind::SqlServer && !lower.contains("nvarchar") && !lower.contains("nchar")
+        if target == EngineKind::SqlServer
+            && !lower.contains("nvarchar")
+            && !lower.contains("nchar")
         {
             return text_fallback(target).to_string();
         }
@@ -292,9 +294,9 @@ pub fn preserve_or_map(source: EngineKind, target: EngineKind, source_type: &str
 
 fn safe_type_token(raw: &str) -> bool {
     !raw.is_empty()
-        && raw.chars().all(|ch| {
-            ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '(' | ')' | ',' | '_')
-        })
+        && raw
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '(' | ')' | ',' | '_'))
 }
 
 fn is_int_type(head: &str) -> bool {
@@ -327,7 +329,15 @@ fn is_int_type(head: &str) -> bool {
 fn is_float_type(head: &str) -> bool {
     matches!(
         head,
-        "float" | "float4" | "float8" | "double" | "real" | "decimal" | "numeric" | "money" | "number"
+        "float"
+            | "float4"
+            | "float8"
+            | "double"
+            | "real"
+            | "decimal"
+            | "numeric"
+            | "money"
+            | "number"
     ) || head.starts_with("double")
 }
 
@@ -680,7 +690,12 @@ pub fn quote_literal(engine: EngineKind, value: &str) -> String {
 }
 
 /// `SELECT` that previews a table without `LIMIT` on SQL Server.
-pub fn preview_table_sql(engine: EngineKind, schema: &str, table: &str, limit: u64) -> Result<String> {
+pub fn preview_table_sql(
+    engine: EngineKind,
+    schema: &str,
+    table: &str,
+    limit: u64,
+) -> Result<String> {
     let name = qualified_name(engine, schema, table)?;
     match engine {
         EngineKind::SqlServer => Ok(format!("SELECT TOP ({limit}) * FROM {name}")),
@@ -698,9 +713,7 @@ pub fn preview_query_sql(engine: EngineKind, sql: &str, limit: u64) -> Result<St
         return Err(Error::msg("The query is empty"));
     }
     match engine {
-        EngineKind::SqlServer => Ok(format!(
-            "SELECT TOP ({limit}) * FROM ({inner}) AS _tx_src"
-        )),
+        EngineKind::SqlServer => Ok(format!("SELECT TOP ({limit}) * FROM ({inner}) AS _tx_src")),
         EngineKind::Redis => Err(Error::msg("Redis cannot preview a SQL query")),
         _ => Ok(format!("SELECT * FROM ({inner}) AS _tx_src LIMIT {limit}")),
     }
@@ -724,7 +737,9 @@ pub fn page_table_sql(
             ))
         }
         EngineKind::Redis => Err(Error::msg("Redis cannot page a SQL table")),
-        _ => Ok(format!("SELECT * FROM {name} LIMIT {limit} OFFSET {offset}")),
+        _ => Ok(format!(
+            "SELECT * FROM {name} LIMIT {limit} OFFSET {offset}"
+        )),
     }
 }
 
@@ -978,7 +993,10 @@ mod tests {
             1000,
         )
         .unwrap();
-        assert!(page.contains("OFFSET 1000 ROWS FETCH NEXT 500 ROWS ONLY"), "{page}");
+        assert!(
+            page.contains("OFFSET 1000 ROWS FETCH NEXT 500 ROWS ONLY"),
+            "{page}"
+        );
         assert!(page.contains("ORDER BY [Id]"), "{page}");
         assert!(!page.to_ascii_lowercase().contains("limit"));
 
@@ -994,15 +1012,25 @@ mod tests {
 
     #[test]
     fn four_actions_per_engine() {
-        let columns = vec![("id".into(), "BIGINT".into()), ("name".into(), "TEXT".into())];
+        let columns = vec![
+            ("id".into(), "BIGINT".into()),
+            ("name".into(), "TEXT".into()),
+        ];
         for engine in [
             EngineKind::Postgres,
             EngineKind::Mysql,
             EngineKind::Sqlite,
             EngineKind::SqlServer,
         ] {
-            let append = action_setup_sql(engine, "public", "Users", ImportAction::Append, &columns, true)
-                .unwrap();
+            let append = action_setup_sql(
+                engine,
+                "public",
+                "Users",
+                ImportAction::Append,
+                &columns,
+                true,
+            )
+            .unwrap();
             assert!(append.is_empty(), "{engine:?}");
             let missing = action_setup_sql(
                 engine,
@@ -1024,7 +1052,11 @@ mod tests {
                 false,
             )
             .unwrap();
-            assert!(create[0].contains("CREATE TABLE"), "{engine:?} {}", create[0]);
+            assert!(
+                create[0].contains("CREATE TABLE"),
+                "{engine:?} {}",
+                create[0]
+            );
             assert!(!create[0].contains("IF NOT EXISTS"), "{engine:?}");
             let again = action_setup_sql(
                 engine,
@@ -1062,11 +1094,7 @@ mod tests {
                 "{engine:?} lowered the name: {}",
                 truncate[0]
             );
-            assert!(
-                !truncate[0].contains("users"),
-                "{engine:?} {}",
-                truncate[0]
-            );
+            assert!(!truncate[0].contains("users"), "{engine:?} {}", truncate[0]);
 
             let drop = action_setup_sql(
                 engine,
@@ -1085,13 +1113,26 @@ mod tests {
 
     #[test]
     fn column_intersection_keeps_target_casing_and_lists_dropped() {
-        let source = vec!["id".into(), "Name".into(), "extra".into(), "First Name".into()];
-        let target = vec![col("Id", "bigint"), col("name", "text"), col("first_name", "text")];
+        let source = vec![
+            "id".into(),
+            "Name".into(),
+            "extra".into(),
+            "First Name".into(),
+        ];
+        let target = vec![
+            col("Id", "bigint"),
+            col("name", "text"),
+            col("first_name", "text"),
+        ];
         let plan = plan_columns(&source, &target, None);
         assert_eq!(plan.source_indexes, vec![0, 1, 3]);
         assert_eq!(
             plan.target_columns,
-            vec!["Id".to_string(), "name".to_string(), "first_name".to_string()]
+            vec![
+                "Id".to_string(),
+                "name".to_string(),
+                "first_name".to_string()
+            ]
         );
         assert_eq!(plan.dropped, vec!["extra".to_string()]);
         let message = dropped_column_message("Users", &plan.dropped).unwrap();
@@ -1151,17 +1192,22 @@ mod tests {
     #[test]
     fn preserves_same_engine_types_and_maps_across_engines() {
         assert_eq!(
-            preserve_or_map(EngineKind::Postgres, EngineKind::Postgres, "character varying(40)"),
+            preserve_or_map(
+                EngineKind::Postgres,
+                EngineKind::Postgres,
+                "character varying(40)"
+            ),
             "character varying(40)"
         );
         assert_eq!(
-            preserve_or_map(EngineKind::Postgres, EngineKind::Sqlite, "character varying(40)"),
+            preserve_or_map(
+                EngineKind::Postgres,
+                EngineKind::Sqlite,
+                "character varying(40)"
+            ),
             "TEXT"
         );
-        assert_eq!(
-            map_column_type(EngineKind::SqlServer, "INT8"),
-            "BIGINT"
-        );
+        assert_eq!(map_column_type(EngineKind::SqlServer, "INT8"), "BIGINT");
         assert_eq!(
             infer_column_type(EngineKind::Postgres, false, ["1", "2"].into_iter()),
             "varchar"

@@ -112,7 +112,10 @@ fn open_live(config: ConnectionConfig, schema: &str) -> Live {
                         schema: schema.to_string(),
                     };
                 }
-                EngineEvent::ConnectFailed { connection_id, message } if connection_id == id => {
+                EngineEvent::ConnectFailed {
+                    connection_id,
+                    message,
+                } if connection_id == id => {
                     panic!("connect failed: {message}");
                 }
                 _ => {}
@@ -126,13 +129,17 @@ fn open_live(config: ConnectionConfig, schema: &str) -> Live {
 }
 
 fn exec(live: &Live, request_id: u64, sql: &str) {
-    live.engine.execute(request_id, live.id, sql.to_string(), 100);
+    live.engine
+        .execute(request_id, live.id, sql.to_string(), 100);
     let started = Instant::now();
     loop {
         for event in live.engine.drain() {
             match event {
                 EngineEvent::QueryFinished { request_id: id, .. } if id == request_id => return,
-                EngineEvent::QueryFailed { request_id: id, message } if id == request_id => {
+                EngineEvent::QueryFailed {
+                    request_id: id,
+                    message,
+                } if id == request_id => {
                     panic!("SQL failed: {sql}\n{message}");
                 }
                 _ => {}
@@ -146,12 +153,17 @@ fn exec(live: &Live, request_id: u64, sql: &str) {
 }
 
 fn scalar(live: &Live, request_id: u64, sql: &str) -> String {
-    live.engine.execute(request_id, live.id, sql.to_string(), 20);
+    live.engine
+        .execute(request_id, live.id, sql.to_string(), 20);
     let started = Instant::now();
     loop {
         for event in live.engine.drain() {
             match event {
-                EngineEvent::QueryFinished { request_id: id, outcome, .. } if id == request_id => {
+                EngineEvent::QueryFinished {
+                    request_id: id,
+                    outcome,
+                    ..
+                } if id == request_id => {
                     let cell = outcome
                         .result
                         .and_then(|set| set.rows.into_iter().next())
@@ -161,7 +173,10 @@ fn scalar(live: &Live, request_id: u64, sql: &str) -> String {
                         Some(CellValue::Null) | None => String::new(),
                     };
                 }
-                EngineEvent::QueryFailed { request_id: id, message } if id == request_id => {
+                EngineEvent::QueryFailed {
+                    request_id: id,
+                    message,
+                } if id == request_id => {
                     panic!("SQL failed: {sql}\n{message}");
                 }
                 _ => {}
@@ -215,7 +230,12 @@ fn rss_kb() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
-            return rest.split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+            return rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0);
         }
     }
     0
@@ -225,7 +245,12 @@ struct Finished {
     events: Vec<EngineEvent>,
 }
 
-fn run_import(live: &Live, request_id: u64, sources: Vec<ImportSourceSpec>, rollback: bool) -> Finished {
+fn run_import(
+    live: &Live,
+    request_id: u64,
+    sources: Vec<ImportSourceSpec>,
+    rollback: bool,
+) -> Finished {
     live.engine
         .run_import(request_id, live.id, live.schema.clone(), sources, rollback);
     let started = Instant::now();
@@ -262,9 +287,10 @@ fn peak_rss(finished: &Finished) -> u64 {
         .events
         .iter()
         .find_map(|event| match event {
-            EngineEvent::QueryFailed { request_id, message } if message == "rss-peak-kb" => {
-                Some(*request_id)
-            }
+            EngineEvent::QueryFailed {
+                request_id,
+                message,
+            } if message == "rss-peak-kb" => Some(*request_id),
             _ => None,
         })
         .unwrap_or(0)
@@ -359,7 +385,10 @@ fn sqlite_four_actions_names_columns_and_options() {
     req += 1;
     assert_eq!(reports[0].status, ImportRunStatus::Error);
     assert!(
-        reports[0].message.to_ascii_lowercase().contains("not found"),
+        reports[0]
+            .message
+            .to_ascii_lowercase()
+            .contains("not found"),
         "{}",
         reports[0].message
     );
@@ -435,7 +464,11 @@ fn sqlite_four_actions_names_columns_and_options() {
         req + 1,
         "CREATE TABLE \"Users\" (id INTEGER, name TEXT)",
     );
-    exec(&live, req + 2, "INSERT INTO \"Users\" (id, name) VALUES (1, 'kept')");
+    exec(
+        &live,
+        req + 2,
+        "INSERT INTO \"Users\" (id, name) VALUES (1, 'kept')",
+    );
     let users_csv = dir.path().join("users.csv");
     write_csv(&users_csv, "id,name", &["2,added"]);
     let reports = finished_reports(&run_import(
@@ -449,7 +482,12 @@ fn sqlite_four_actions_names_columns_and_options() {
         )],
         true,
     ));
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     assert_eq!(
         scalar(&live, req + 4, "SELECT COUNT(*) FROM \"Users\""),
         "2"
@@ -469,7 +507,12 @@ fn sqlite_four_actions_names_columns_and_options() {
         )],
         true,
     ));
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     assert!(
         reports[0].message.contains("skipped columns") && reports[0].message.contains("extra"),
         "{}",
@@ -499,7 +542,12 @@ fn sqlite_four_actions_names_columns_and_options() {
         )],
         true,
     ));
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     let ty = scalar(
         &live,
         req + 8,
@@ -676,7 +724,12 @@ fn sqlite_million_rows_stream_with_bounded_memory() {
         true,
     );
     let reports = finished_reports(&finished);
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     assert_eq!(reports[0].rows_written, 1_000_000);
     assert_eq!(scalar(&live, 2, &count_sql(&live, &table)), "1000000");
     let running: Vec<u64> = finished
@@ -697,7 +750,10 @@ fn sqlite_million_rows_stream_with_bounded_memory() {
     );
     let mut previous = 0u64;
     for rows in &running {
-        assert!(*rows >= previous, "rows_written went backwards: {running:?}");
+        assert!(
+            *rows >= previous,
+            "rows_written went backwards: {running:?}"
+        );
         previous = *rows;
     }
     let growth_kb = peak_rss(&finished).saturating_sub(baseline);
@@ -724,7 +780,12 @@ fn server_actions(live: &Live) {
         true,
     ));
     req += 1;
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     assert_eq!(scalar(live, req, &count_sql(live, &table)), "2");
     req += 1;
 
@@ -760,7 +821,11 @@ fn server_actions(live: &Live) {
     ));
     req += 1;
     assert_eq!(reports[0].status, ImportRunStatus::Error);
-    assert!(reports[0].message.contains("not found"), "{}", reports[0].message);
+    assert!(
+        reports[0].message.contains("not found"),
+        "{}",
+        reports[0].message
+    );
 
     let only = std::env::temp_dir().join(format!("{table}_only.csv"));
     write_csv(&only, "id,name", &["8,Only"]);
@@ -776,7 +841,12 @@ fn server_actions(live: &Live) {
         true,
     ));
     req += 1;
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     assert_eq!(scalar(live, req, &count_sql(live, &table)), "1");
     req += 1;
 
@@ -794,7 +864,12 @@ fn server_actions(live: &Live) {
         true,
     ));
     req += 1;
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     assert_eq!(scalar(live, req, &count_sql(live, &table)), "1");
     req += 1;
 
@@ -824,7 +899,12 @@ fn server_million(live: &Live) {
         true,
     );
     let reports = finished_reports(&finished);
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     assert_eq!(reports[0].rows_written, 1_000_000);
     assert_eq!(scalar(live, 8, &count_sql(live, &table)), "1000000");
     let growth_kb = peak_rss(&finished).saturating_sub(baseline);
@@ -853,12 +933,12 @@ fn postgres_actions_mixed_case_types_and_million_rows() {
     server_actions(&live);
 
     exec(&live, 20, "DROP TABLE IF EXISTS \"Users\"");
+    exec(&live, 21, "CREATE TABLE \"Users\" (id BIGINT, name TEXT)");
     exec(
         &live,
-        21,
-        "CREATE TABLE \"Users\" (id BIGINT, name TEXT)",
+        22,
+        "INSERT INTO \"Users\" (id, name) VALUES (1, 'kept')",
     );
-    exec(&live, 22, "INSERT INTO \"Users\" (id, name) VALUES (1, 'kept')");
     let csv = std::env::temp_dir().join("tablex_users.csv");
     write_csv(&csv, "id,name,extra", &["2,added,skip-me"]);
     let reports = finished_reports(&run_import(
@@ -872,16 +952,18 @@ fn postgres_actions_mixed_case_types_and_million_rows() {
         )],
         true,
     ));
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     assert!(
         reports[0].message.contains("extra"),
         "{}",
         reports[0].message
     );
-    assert_eq!(
-        scalar(&live, 24, "SELECT COUNT(*) FROM \"Users\""),
-        "2"
-    );
+    assert_eq!(scalar(&live, 24, "SELECT COUNT(*) FROM \"Users\""), "2");
     exec(&live, 25, "DROP TABLE IF EXISTS \"Users\"");
 
     let src = uniq("src");
@@ -919,7 +1001,12 @@ fn postgres_actions_mixed_case_types_and_million_rows() {
         }],
         true,
     ));
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     assert_eq!(reports[0].rows_written, 1);
     let kind = scalar(
         &live,
@@ -934,18 +1021,12 @@ fn postgres_actions_mixed_case_types_and_million_rows() {
     exec(
         &live,
         30,
-        &format!(
-            "DROP TABLE {}",
-            quote_table(live.kind, &live.schema, &src)
-        ),
+        &format!("DROP TABLE {}", quote_table(live.kind, &live.schema, &src)),
     );
     exec(
         &live,
         31,
-        &format!(
-            "DROP TABLE {}",
-            quote_table(live.kind, &live.schema, &dest)
-        ),
+        &format!("DROP TABLE {}", quote_table(live.kind, &live.schema, &dest)),
     );
 
     server_million(&live);
@@ -995,7 +1076,12 @@ fn mysql_actions_preserved_types_and_million_rows() {
         }],
         true,
     ));
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     let kind = scalar(
         &live,
         43,
@@ -1011,18 +1097,12 @@ fn mysql_actions_preserved_types_and_million_rows() {
     exec(
         &live,
         44,
-        &format!(
-            "DROP TABLE {}",
-            quote_table(live.kind, &live.schema, &src)
-        ),
+        &format!("DROP TABLE {}", quote_table(live.kind, &live.schema, &src)),
     );
     exec(
         &live,
         45,
-        &format!(
-            "DROP TABLE {}",
-            quote_table(live.kind, &live.schema, &dest)
-        ),
+        &format!("DROP TABLE {}", quote_table(live.kind, &live.schema, &dest)),
     );
 
     server_million(&live);
@@ -1064,7 +1144,12 @@ fn mysql_truncate_failure_restores_the_original_rows() {
         )],
         true,
     ));
-    assert_eq!(reports[0].status, ImportRunStatus::Error, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Error,
+        "{}",
+        reports[0].message
+    );
     assert!(
         reports[0].message.contains("row 1"),
         "{}",
@@ -1130,7 +1215,10 @@ fn sqlserver_imports_when_the_server_is_up() {
                     server_million(&live);
                     return;
                 }
-                EngineEvent::ImportFailed { request_id, message } if request_id == 52 => {
+                EngineEvent::ImportFailed {
+                    request_id,
+                    message,
+                } if request_id == 52 => {
                     panic!("sql server preview failed: {message}");
                 }
                 _ => {}
@@ -1149,11 +1237,7 @@ fn sqlite_unchecked_column_is_not_inserted() {
     let live = connect_sqlite(&dir.path().join("dest.db"));
     let table = uniq("partial");
     let csv = dir.path().join("partial.csv");
-    write_csv(
-        &csv,
-        "id,name,city",
-        &["1,Ada,London", "2,Grace,Paris"],
-    );
+    write_csv(&csv, "id,name,city", &["1,Ada,London", "2,Grace,Paris"]);
     let mut spec = csv_source(
         &csv,
         &table,
@@ -1181,10 +1265,12 @@ fn sqlite_unchecked_column_is_not_inserted() {
     assert_eq!(reports[0].status, ImportRunStatus::Done);
     assert_eq!(reports[0].rows_written, 2);
     assert_eq!(scalar(&live, 2, &count_sql(&live, &table)), "2");
-    let info = format!(
-        "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = 'city'"
+    let info = format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = 'city'");
+    assert_eq!(
+        scalar(&live, 3, &info),
+        "0",
+        "unchecked city column was created"
     );
-    assert_eq!(scalar(&live, 3, &info), "0", "unchecked city column was created");
     let name = format!(
         "SELECT name FROM {} ORDER BY id",
         quote_table(live.kind, &live.schema, &table)
@@ -1262,7 +1348,12 @@ fn postgres_view_is_listed_and_imports() {
         csv: CsvOptions::default(),
     };
     let reports = finished_reports(&run_import(&live, 4, vec![spec], true));
-    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(
+        reports[0].status,
+        ImportRunStatus::Done,
+        "{}",
+        reports[0].message
+    );
     assert_eq!(scalar(&live, 5, &count_sql(&live, &dest)), "1");
     assert_eq!(
         scalar(&live, 6, &format!("SELECT name FROM {dest_name}")),
