@@ -53,6 +53,16 @@ pub trait DatabaseSession: Send + Sync {
     /// Run ad-hoc SQL. Row-producing statements are capped at `max_rows`.
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome>;
 
+    /// Make `schema` the default for later unqualified SQL on this session.
+    ///
+    /// Postgres stores it and applies `SET search_path` on the connection that
+    /// runs each statement. MySQL `USE`s the database the same way. Redis
+    /// `SELECT`s that DB. SQLite and SQL Server qualify names in generated SQL
+    /// and the default is a no-op.
+    async fn set_default_schema(&self, _schema: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Column names and catalog types for one table, in table order.
     async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>>;
 

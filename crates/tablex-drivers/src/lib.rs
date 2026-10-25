@@ -67,6 +67,10 @@ impl DatabaseSession for OpenSession {
         self.session.execute(sql, max_rows).await
     }
 
+    async fn set_default_schema(&self, schema: &str) -> Result<()> {
+        self.session.set_default_schema(schema).await
+    }
+
     async fn list_columns(
         &self,
         schema: &str,
@@ -207,7 +211,10 @@ mod server_tests {
         let display = format_connect_error(err.to_string());
         assert_eq!(display.title, "Password authentication failed");
         assert!(
-            display.detail.to_ascii_lowercase().contains("access denied")
+            display
+                .detail
+                .to_ascii_lowercase()
+                .contains("access denied")
                 || display
                     .detail
                     .to_ascii_lowercase()
@@ -295,7 +302,10 @@ mod server_tests {
         assert!(schemas.iter().any(|s| s.name == "dbo"));
         let relations = session.list_relations("dbo").await.unwrap();
         assert!(relations.iter().any(|r| r.name == "customers"));
-        let page = session.fetch_table("dbo", "customers", 10, 0).await.unwrap();
+        let page = session
+            .fetch_table("dbo", "customers", 10, 0)
+            .await
+            .unwrap();
         let set = page.result.expect("rows");
         assert!(!set.rows.is_empty());
         assert!(set.columns.iter().any(|c| c.name == "name"));
@@ -305,8 +315,8 @@ mod server_tests {
     async fn ssh_tunnel_reaches_postgres_when_bastion_available() {
         use tablex_core::SshAuthMethod;
 
-        let key = std::env::var("TABLEX_SSH_KEY")
-            .unwrap_or_else(|_| "/tmp/tablex-ssh/id_ed25519".into());
+        let key =
+            std::env::var("TABLEX_SSH_KEY").unwrap_or_else(|_| "/tmp/tablex-ssh/id_ed25519".into());
         if !std::path::Path::new(&key).exists() {
             return;
         }
@@ -360,8 +370,8 @@ mod server_tests {
         // Password auth success path when the bastion allows it.
         let mut pass_ok = ok.clone();
         pass_ok.ssh_auth = SshAuthMethod::Password;
-        pass_ok.ssh_password = std::env::var("TABLEX_SSH_PASSWORD")
-            .unwrap_or_else(|_| "jump-pass".into());
+        pass_ok.ssh_password =
+            std::env::var("TABLEX_SSH_PASSWORD").unwrap_or_else(|_| "jump-pass".into());
         match connect(&pass_ok).await {
             Ok(_) => {}
             Err(err) if err.to_string().to_ascii_lowercase().contains("ssh:") => {}
@@ -398,5 +408,110 @@ mod server_tests {
                 .await
                 .expect("verify-full should succeed with CA");
         }
+    }
+
+    fn first_text(outcome: &tablex_core::StatementOutcome) -> String {
+        outcome
+            .result
+            .as_ref()
+            .and_then(|set| set.rows.first())
+            .and_then(|row| row.first())
+            .map(|cell| cell.display().to_string())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn postgres_search_path_follows_the_sidebar_schema() {
+        let mut ok = ConnectionConfig::new("pg-schema", EngineKind::Postgres);
+        ok.host = "127.0.0.1".into();
+        ok.port = 5432;
+        ok.username = "postgres".into();
+        ok.password = std::env::var("TABLEX_PG_PASSWORD").unwrap_or_else(|_| "postgres".into());
+        ok.database = "tablex_test".into();
+        ok.ssl_mode = SslMode::Disable;
+        let session = match connect(&ok).await {
+            Ok(session) => session,
+            Err(err) if !server_up(&err.to_string()) => return,
+            Err(err) => panic!("expected postgres login to succeed: {err}"),
+        };
+        let schemas = session.list_schemas().await.expect("schemas");
+        assert!(
+            schemas.iter().any(|schema| schema.name == "public")
+                || schemas
+                    .iter()
+                    .any(|schema| schema.name == "information_schema"),
+            "information_schema.schemata should list user or catalog schemas, got {schemas:?}"
+        );
+        if session
+            .execute("CREATE SCHEMA IF NOT EXISTS tablex_sidebar_b", 1)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        session
+            .set_default_schema("tablex_sidebar_b")
+            .await
+            .expect("set search_path");
+        let current = session
+            .execute("SELECT current_schema()", 1)
+            .await
+            .expect("current_schema");
+        assert_eq!(first_text(&current), "tablex_sidebar_b");
+        let again = session
+            .execute("SELECT current_schema()", 1)
+            .await
+            .expect("current_schema on a fresh pool connection");
+        assert_eq!(first_text(&again), "tablex_sidebar_b");
+    }
+
+    #[tokio::test]
+    async fn mysql_use_switches_the_sidebar_database() {
+        let mut ok = ConnectionConfig::new("my-schema", EngineKind::Mysql);
+        ok.host = "127.0.0.1".into();
+        ok.port = 3306;
+        ok.username = "tablex".into();
+        ok.password = std::env::var("TABLEX_MYSQL_PASSWORD").unwrap_or_else(|_| "tablex".into());
+        ok.database = "tablex_test".into();
+        ok.ssl_mode = SslMode::Disable;
+        let session = match connect(&ok).await {
+            Ok(session) => session,
+            Err(err) if !server_up(&err.to_string()) => return,
+            Err(err) => panic!("expected mysql login to succeed: {err}"),
+        };
+        let schemas = session.list_schemas().await.expect("databases");
+        assert!(
+            schemas.len() >= 2
+                || schemas
+                    .iter()
+                    .any(|schema| schema.name == "information_schema"),
+            "expected databases from information_schema.schemata, got {schemas:?}"
+        );
+        let created_a = session
+            .execute("CREATE DATABASE IF NOT EXISTS tablex_sidebar_a", 1)
+            .await;
+        let created_b = session
+            .execute("CREATE DATABASE IF NOT EXISTS tablex_sidebar_b", 1)
+            .await;
+        if created_a.is_err() || created_b.is_err() {
+            return;
+        }
+        session
+            .set_default_schema("tablex_sidebar_b")
+            .await
+            .expect("USE");
+        let current = session
+            .execute("SELECT DATABASE()", 1)
+            .await
+            .expect("database");
+        assert_eq!(
+            first_text(&current).to_ascii_lowercase(),
+            "tablex_sidebar_b"
+        );
+        let again = session
+            .execute("SELECT DATABASE()", 1)
+            .await
+            .expect("database on a fresh pool connection");
+        assert_eq!(first_text(&again).to_ascii_lowercase(), "tablex_sidebar_b");
     }
 }

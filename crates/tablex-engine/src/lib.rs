@@ -18,9 +18,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use tablex_core::{
-    preview_query_sql, preview_table_sql, CellValue, ConnectionConfig,
-    CsvOptions, DatabaseSession, EngineKind, ImportSourceReport, ImportSourceSpec, ParsedSheet,
-    RelationInfo, SchemaInfo, StatementOutcome, IMPORT_PREVIEW_ROWS,
+    preview_query_sql, preview_table_sql, CellValue, ConnectionConfig, CsvOptions, DatabaseSession,
+    EngineKind, ImportSourceReport, ImportSourceSpec, ParsedSheet, RelationInfo, SchemaInfo,
+    StatementOutcome, IMPORT_PREVIEW_ROWS,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
@@ -120,6 +120,10 @@ enum Job {
     },
     RefreshSchemas {
         connection_id: Uuid,
+    },
+    SetSchema {
+        connection_id: Uuid,
+        schema: String,
     },
     ListRelations {
         connection_id: Uuid,
@@ -230,6 +234,14 @@ impl EngineHandle {
 
     pub fn refresh_schemas(&self, connection_id: Uuid) {
         self.send(Job::RefreshSchemas { connection_id });
+    }
+
+    /// Remember the sidebar schema and apply it to later unqualified SQL.
+    pub fn set_schema(&self, connection_id: Uuid, schema: impl Into<String>) {
+        self.send(Job::SetSchema {
+            connection_id,
+            schema: schema.into(),
+        });
     }
 
     pub fn list_relations(&self, connection_id: Uuid, schema: impl Into<String>) {
@@ -473,14 +485,12 @@ pub fn schema_list_sql(engine: EngineKind) -> &'static str {
     match engine {
         EngineKind::Sqlite => "PRAGMA database_list",
         EngineKind::Mysql => {
-            "SELECT schema_name AS name FROM information_schema.schemata WHERE schema_name <> 'information_schema' ORDER BY schema_name"
+            "SELECT schema_name AS name FROM information_schema.schemata ORDER BY schema_name"
         }
         EngineKind::Postgres => {
-            "SELECT n.nspname AS name FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema' ORDER BY n.nspname"
+            "SELECT schema_name AS name FROM information_schema.schemata ORDER BY schema_name"
         }
-        EngineKind::SqlServer => {
-            "SELECT name FROM sys.schemas WHERE name NOT IN ('guest','INFORMATION_SCHEMA','sys') ORDER BY name"
-        }
+        EngineKind::SqlServer => "SELECT name FROM sys.schemas ORDER BY name",
         EngineKind::Redis => "PING",
     }
 }
@@ -499,12 +509,17 @@ fn tls_sql(engine: EngineKind) -> Option<&'static str> {
     match engine {
         EngineKind::Sqlite | EngineKind::Redis | EngineKind::SqlServer => None,
         EngineKind::Mysql => Some("SHOW STATUS LIKE 'Ssl_version'"),
-        EngineKind::Postgres => Some("SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()"),
+        EngineKind::Postgres => {
+            Some("SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+        }
     }
 }
 
 fn startup_statements(engine: EngineKind) -> Vec<String> {
-    let mut sql = vec![schema_list_sql(engine).to_string(), version_sql(engine).to_string()];
+    let mut sql = vec![
+        schema_list_sql(engine).to_string(),
+        version_sql(engine).to_string(),
+    ];
     if let Some(tls) = tls_sql(engine) {
         sql.push(tls.to_string());
     }
@@ -676,6 +691,31 @@ async fn dispatch(
                 },
             ),
         },
+        Job::SetSchema {
+            connection_id,
+            schema,
+        } => match lookup(&sessions, connection_id).await {
+            Ok(session) => {
+                if let Err(err) = session.set_default_schema(&schema).await {
+                    push(
+                        &events,
+                        EngineEvent::Failed {
+                            connection_id,
+                            schema: Some(schema),
+                            message: err.to_string(),
+                        },
+                    );
+                }
+            }
+            Err(message) => push(
+                &events,
+                EngineEvent::Failed {
+                    connection_id,
+                    schema: Some(schema),
+                    message,
+                },
+            ),
+        },
         Job::ListRelations {
             connection_id,
             schema,
@@ -750,8 +790,7 @@ async fn dispatch(
             }
             let mut sheets = Vec::new();
             for path in paths {
-                match tablex_core::read_delimited_file_with(std::path::Path::new(&path), &options)
-                {
+                match tablex_core::read_delimited_file_with(std::path::Path::new(&path), &options) {
                     Ok(sheet) => sheets.push(sheet),
                     Err(err) => {
                         push_import_error(&events, request_id, format!("{path}: {err}"));
@@ -790,39 +829,37 @@ async fn dispatch(
             label,
         } => match lookup(&sessions, connection_id).await {
             Ok(session) => {
-                let limited = match preview_query_sql(
-                    session.engine(),
-                    &sql,
-                    IMPORT_PREVIEW_ROWS as u64 + 1,
-                ) {
-                    Ok(sql) => sql,
-                    Err(err) => {
-                        push_import_error(&events, request_id, err.to_string());
-                        return;
-                    }
-                };
+                let limited =
+                    match preview_query_sql(session.engine(), &sql, IMPORT_PREVIEW_ROWS as u64 + 1)
+                    {
+                        Ok(sql) => sql,
+                        Err(err) => {
+                            push_import_error(&events, request_id, err.to_string());
+                            return;
+                        }
+                    };
                 match session
                     .execute(&limited, IMPORT_PREVIEW_ROWS as u64 + 1)
                     .await
                 {
-                Ok(outcome) => match outcome.result {
-                    Some(set) => {
-                        let sheet = sheet_from_result(&label, set);
-                        push(
+                    Ok(outcome) => match outcome.result {
+                        Some(set) => {
+                            let sheet = sheet_from_result(&label, set);
+                            push(
+                                &events,
+                                EngineEvent::ImportReady {
+                                    request_id,
+                                    sheets: vec![sheet],
+                                },
+                            );
+                        }
+                        None => push_import_error(
                             &events,
-                            EngineEvent::ImportReady {
-                                request_id,
-                                sheets: vec![sheet],
-                            },
-                        );
-                    }
-                    None => push_import_error(
-                        &events,
-                        request_id,
-                        "That statement did not return rows".into(),
-                    ),
-                },
-                Err(err) => push_import_error(&events, request_id, err.to_string()),
+                            request_id,
+                            "That statement did not return rows".into(),
+                        ),
+                    },
+                    Err(err) => push_import_error(&events, request_id, err.to_string()),
                 }
             }
             Err(message) => push_import_error(&events, request_id, message),
@@ -852,10 +889,7 @@ async fn dispatch(
                                 return;
                             }
                         };
-                        match session
-                            .execute(&sql, IMPORT_PREVIEW_ROWS as u64 + 1)
-                            .await
-                        {
+                        match session.execute(&sql, IMPORT_PREVIEW_ROWS as u64 + 1).await {
                             Ok(outcome) => {
                                 let Some(set) = outcome.result else {
                                     push_import_error(
@@ -1078,6 +1112,19 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn schema_catalog_sql_lists_the_whole_catalog() {
+        let postgres = schema_list_sql(EngineKind::Postgres);
+        assert!(postgres.contains("information_schema.schemata"));
+        assert!(!postgres.to_ascii_lowercase().contains("where"));
+        let mysql = schema_list_sql(EngineKind::Mysql);
+        assert!(mysql.contains("information_schema.schemata"));
+        assert!(!mysql.to_ascii_lowercase().contains("where"));
+        let sqlserver = schema_list_sql(EngineKind::SqlServer);
+        assert!(sqlserver.contains("sys.schemas"));
+        assert!(!sqlserver.contains("NOT IN"));
     }
 
     #[test]

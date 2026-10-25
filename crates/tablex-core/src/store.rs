@@ -4,6 +4,7 @@
 //! Move them to the OS keychain — macOS Keychain, Windows Credential Manager,
 //! Linux Secret Service — and keep only a secret id in the JSON.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -50,6 +51,12 @@ struct StoreFile {
     #[serde(default)]
     theme: ThemePreference,
     connections: Vec<ConnectionConfig>,
+    /// Last sidebar schema (or MySQL database / Redis DB) per connection.
+    #[serde(default)]
+    last_schemas: HashMap<Uuid, String>,
+    /// When set, schema pickers include catalog schemas such as `pg_catalog`.
+    #[serde(default)]
+    show_system_schemas: bool,
 }
 
 fn default_version() -> u32 {
@@ -60,6 +67,8 @@ pub struct ConnectionStore {
     path: PathBuf,
     connections: Vec<ConnectionConfig>,
     theme: ThemePreference,
+    last_schemas: HashMap<Uuid, String>,
+    show_system_schemas: bool,
 }
 
 impl ConnectionStore {
@@ -70,6 +79,8 @@ impl ConnectionStore {
                 path,
                 connections: Vec::new(),
                 theme: ThemePreference::Dark,
+                last_schemas: HashMap::new(),
+                show_system_schemas: false,
             });
         }
         let text = fs::read_to_string(&path)?;
@@ -78,6 +89,8 @@ impl ConnectionStore {
             path,
             connections: file.connections,
             theme: file.theme,
+            last_schemas: file.last_schemas,
+            show_system_schemas: file.show_system_schemas,
         })
     }
 
@@ -90,6 +103,8 @@ impl ConnectionStore {
             path: default_store_path(),
             connections: Vec::new(),
             theme: ThemePreference::Dark,
+            last_schemas: HashMap::new(),
+            show_system_schemas: false,
         }
     }
 
@@ -107,6 +122,8 @@ impl ConnectionStore {
                 .iter()
                 .map(ConnectionConfig::for_persistence)
                 .collect(),
+            last_schemas: self.last_schemas.clone(),
+            show_system_schemas: self.show_system_schemas,
         };
         let text = serde_json::to_string_pretty(&file)? + "\n";
         let tmp = self.path.with_extension("json.tmp");
@@ -138,8 +155,26 @@ impl ConnectionStore {
     }
 
     pub fn remove(&mut self, id: Uuid) -> Option<ConnectionConfig> {
+        self.last_schemas.remove(&id);
         let index = self.connections.iter().position(|config| config.id == id)?;
         Some(self.connections.remove(index))
+    }
+
+    /// Schema last chosen in the sidebar for this connection, if any.
+    pub fn last_schema(&self, id: Uuid) -> Option<&str> {
+        self.last_schemas.get(&id).map(String::as_str)
+    }
+
+    pub fn remember_schema(&mut self, id: Uuid, schema: &str) {
+        self.last_schemas.insert(id, schema.to_string());
+    }
+
+    pub fn show_system_schemas(&self) -> bool {
+        self.show_system_schemas
+    }
+
+    pub fn set_show_system_schemas(&mut self, on: bool) {
+        self.show_system_schemas = on;
     }
 
     pub fn path(&self) -> &Path {
@@ -219,5 +254,27 @@ mod tests {
             .unwrap()
             .connections()
             .is_empty());
+    }
+
+    #[test]
+    fn remembers_the_last_schema_and_system_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let mut store = ConnectionStore::load(&path).unwrap();
+        let id = Uuid::new_v4();
+        store.remember_schema(id, "billing");
+        store.set_show_system_schemas(true);
+        store.save().unwrap();
+
+        let loaded = ConnectionStore::load(&path).unwrap();
+        assert_eq!(loaded.last_schema(id), Some("billing"));
+        assert!(loaded.show_system_schemas());
+
+        let legacy = r#"{"version":1,"connections":[]}"#;
+        let legacy_path = dir.path().join("legacy.json");
+        fs::write(&legacy_path, legacy).unwrap();
+        let legacy_store = ConnectionStore::load(&legacy_path).unwrap();
+        assert!(legacy_store.last_schema(id).is_none());
+        assert!(!legacy_store.show_system_schemas());
     }
 }

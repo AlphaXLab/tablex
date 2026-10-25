@@ -14,8 +14,8 @@ use tablex_core::{
 pub struct RedisSession {
     conn: MultiplexedConnection,
     secret: String,
-    /// Default DB selected at connect time (0–15).
-    default_db: i64,
+    /// Default DB selected at connect time, and by the sidebar picker (0–15).
+    default_db: std::sync::Mutex<i64>,
 }
 
 impl RedisSession {
@@ -37,8 +37,15 @@ impl RedisSession {
         Ok(Self {
             conn,
             secret: config.password.clone(),
-            default_db: db,
+            default_db: std::sync::Mutex::new(db),
         })
+    }
+
+    fn db(&self) -> i64 {
+        *self
+            .default_db
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
     }
 
     async fn select_db(&mut self, db: i64) -> Result<()> {
@@ -328,10 +335,25 @@ impl DatabaseSession for RedisSession {
 
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
         let mut this = self.clone_conn().await?;
+        this.select_db(self.db()).await?;
         this.run_command(sql, max_rows.max(1)).await
     }
 
-    async fn list_columns(&self, _schema: &str, _table: &str) -> Result<Vec<tablex_core::ColumnInfo>> {
+    async fn set_default_schema(&self, schema: &str) -> Result<()> {
+        let db = schema_db(schema)?;
+        *self
+            .default_db
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = db;
+        let mut this = self.clone_conn().await?;
+        this.select_db(db).await
+    }
+
+    async fn list_columns(
+        &self,
+        _schema: &str,
+        _table: &str,
+    ) -> Result<Vec<tablex_core::ColumnInfo>> {
         Err(Error::msg("Redis has no table columns to import"))
     }
 
@@ -354,7 +376,7 @@ impl RedisSession {
         Ok(Self {
             conn: self.conn.clone(),
             secret: self.secret.clone(),
-            default_db: self.default_db,
+            default_db: std::sync::Mutex::new(self.db()),
         })
     }
 

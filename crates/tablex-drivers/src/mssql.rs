@@ -188,9 +188,7 @@ fn columns_of(row: &Row) -> Vec<ColumnInfo> {
 }
 
 fn decode_row(row: &Row) -> Vec<CellValue> {
-    row.cells()
-        .map(|(_, data)| decode_data(data))
-        .collect()
+    row.cells().map(|(_, data)| decode_data(data)).collect()
 }
 
 fn decode_data(data: &ColumnData<'_>) -> CellValue {
@@ -258,9 +256,7 @@ impl DatabaseSession for MssqlSession {
     }
 
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>> {
-        let sql = "SELECT name FROM sys.schemas \
-             WHERE name NOT IN ('guest','INFORMATION_SCHEMA','sys') \
-             ORDER BY name";
+        let sql = "SELECT name FROM sys.schemas ORDER BY name";
         let (_cols, rows, _, _) = self.query_rows(sql, 10_000).await?;
         Ok(rows
             .into_iter()
@@ -354,11 +350,7 @@ impl DatabaseSession for MssqlSession {
     }
 
     async fn begin(&self) -> Result<Box<dyn tablex_core::ImportTxn>> {
-        let gate = self
-            .gate
-            .clone()
-            .lock_owned()
-            .await;
+        let gate = self.gate.clone().lock_owned().await;
         {
             let mut client = self.client.lock().await;
             run_simple(&mut client, "BEGIN TRANSACTION", &self.secret).await?;
