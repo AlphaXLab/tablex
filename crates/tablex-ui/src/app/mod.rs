@@ -17,6 +17,7 @@ mod export_ui;
 mod files;
 mod form;
 mod import;
+mod import_logic;
 mod menu;
 mod menu_model;
 mod native_menu;
@@ -1184,6 +1185,15 @@ impl TableXApp {
                     message,
                 } => {
                     self.import_on_failed(request_id, message);
+                }
+                EngineEvent::TableDescribed {
+                    request_id,
+                    connection_id,
+                    schema,
+                    table,
+                    columns,
+                } => {
+                    self.import_on_described(request_id, connection_id, &schema, &table, columns);
                 }
             }
         }
@@ -2625,6 +2635,7 @@ impl eframe::App for TableXApp {
         self.ctx = ui.ctx().clone();
         self.sample_frame_time();
         self.poll();
+        self.handle_file_drops(ui.ctx());
         if self.busy() {
             self.request_tick();
         }
@@ -2637,6 +2648,7 @@ impl eframe::App for TableXApp {
             Screen::Workspace => self.show_workspace(ui),
             Screen::Import => self.show_import(ui),
         }
+        self.paint_drop_overlay(ui);
         self.overlays();
         self.paint_toast();
         self.paint_frame_time(ui);

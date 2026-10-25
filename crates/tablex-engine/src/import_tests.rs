@@ -13,8 +13,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tablex_core::{
-    CellValue, ConnectionConfig, CsvOptions, EngineKind, ImportAction, ImportRunStatus,
-    ImportSourceSpec, SourceRef, SslMode,
+    CellValue, ColumnMapEntry, ConnectionConfig, CsvOptions, EngineKind, ImportAction,
+    ImportRunStatus, ImportSourceSpec, RelationKind, SourceRef, SslMode,
 };
 use uuid::Uuid;
 
@@ -1141,4 +1141,134 @@ fn sqlserver_imports_when_the_server_is_up() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn sqlite_unchecked_column_is_not_inserted() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = connect_sqlite(&dir.path().join("dest.db"));
+    let table = uniq("partial");
+    let csv = dir.path().join("partial.csv");
+    write_csv(
+        &csv,
+        "id,name,city",
+        &["1,Ada,London", "2,Grace,Paris"],
+    );
+    let mut spec = csv_source(
+        &csv,
+        &table,
+        ImportAction::CreateOrAppend,
+        CsvOptions::default(),
+    );
+    spec.column_map = Some(vec![
+        ColumnMapEntry {
+            source: "id".into(),
+            target: "id".into(),
+            include: true,
+        },
+        ColumnMapEntry {
+            source: "name".into(),
+            target: "name".into(),
+            include: true,
+        },
+        ColumnMapEntry {
+            source: "city".into(),
+            target: "city".into(),
+            include: false,
+        },
+    ]);
+    let reports = finished_reports(&run_import(&live, 1, vec![spec], true));
+    assert_eq!(reports[0].status, ImportRunStatus::Done);
+    assert_eq!(reports[0].rows_written, 2);
+    assert_eq!(scalar(&live, 2, &count_sql(&live, &table)), "2");
+    let info = format!(
+        "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = 'city'"
+    );
+    assert_eq!(scalar(&live, 3, &info), "0", "unchecked city column was created");
+    let name = format!(
+        "SELECT name FROM {} ORDER BY id",
+        quote_table(live.kind, &live.schema, &table)
+    );
+    assert_eq!(scalar(&live, 4, &name), "Ada");
+}
+
+#[test]
+fn postgres_view_is_listed_and_imports() {
+    let Some(live) = try_postgres() else {
+        eprintln!("postgres is not listening on 5432; view import skipped");
+        return;
+    };
+    let base = uniq("view_base");
+    let view = uniq("view_src");
+    let dest = uniq("view_dest");
+    let base_name = quote_table(live.kind, &live.schema, &base);
+    let view_name = quote_table(live.kind, &live.schema, &view);
+    let dest_name = quote_table(live.kind, &live.schema, &dest);
+    exec(
+        &live,
+        1,
+        &format!("CREATE TABLE {base_name} (id BIGINT, name TEXT)"),
+    );
+    exec(
+        &live,
+        2,
+        &format!("INSERT INTO {base_name} (id, name) VALUES (1, 'ada')"),
+    );
+    exec(
+        &live,
+        3,
+        &format!("CREATE VIEW {view_name} AS SELECT id, name FROM {base_name}"),
+    );
+
+    live.engine.list_relations(live.id, live.schema.clone());
+    let started = Instant::now();
+    loop {
+        let mut found = false;
+        for event in live.engine.drain() {
+            if let EngineEvent::Relations {
+                connection_id,
+                relations,
+                ..
+            } = event
+            {
+                if connection_id == live.id
+                    && relations.iter().any(|relation| {
+                        relation.name == view && relation.kind == RelationKind::View
+                    })
+                {
+                    found = true;
+                }
+            }
+        }
+        if found {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            panic!("postgres did not list {view} as a view");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let spec = ImportSourceSpec {
+        label: view.clone(),
+        source: SourceRef::Table {
+            connection_id: live.id,
+            schema: live.schema.clone(),
+            name: view.clone(),
+        },
+        target_table: dest.clone(),
+        action: ImportAction::CreateOrAppend,
+        column_map: None,
+        csv: CsvOptions::default(),
+    };
+    let reports = finished_reports(&run_import(&live, 4, vec![spec], true));
+    assert_eq!(reports[0].status, ImportRunStatus::Done, "{}", reports[0].message);
+    assert_eq!(scalar(&live, 5, &count_sql(&live, &dest)), "1");
+    assert_eq!(
+        scalar(&live, 6, &format!("SELECT name FROM {dest_name}")),
+        "ada"
+    );
+    exec(&live, 7, &format!("DROP TABLE {dest_name}"));
+    exec(&live, 8, &format!("DROP VIEW {view_name}"));
+    exec(&live, 9, &format!("DROP TABLE {base_name}"));
 }

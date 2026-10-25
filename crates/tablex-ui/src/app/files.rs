@@ -1,4 +1,7 @@
 //! Native save / open dialogs. Linux uses zenity, macOS uses osascript.
+//!
+//! The import file list uses [`pick_csv_files`], which is the same `rfd` call
+//! on Linux, macOS, and Windows.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,6 +12,17 @@ pub(super) enum PickKind {
     OpenFile,
     /// Any file (SSL keys, certs, SQLite databases).
     OpenAny,
+}
+
+/// Multi-select delimited files. Filters are `csv`, `tsv`, and `txt`.
+///
+/// `rfd` opens the native dialog on Windows as well as macOS and Linux, so
+/// this does not go through zenity or osascript.
+pub(super) fn pick_csv_files() -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new()
+        .set_title("Add files")
+        .add_filter("Delimited text", &["csv", "tsv", "txt"])
+        .pick_files()
 }
 
 pub(super) fn pick_path(kind: PickKind, title: &str, suggested: &str) -> Option<PathBuf> {
