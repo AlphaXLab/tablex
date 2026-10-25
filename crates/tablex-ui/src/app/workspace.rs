@@ -53,7 +53,8 @@ fn lock_panel_width(ui: &mut egui::Ui) {
 /// (full-size content view, windowed). In fullscreen — or on other platforms —
 /// start the icon cluster at the normal left padding.
 fn toolbar_traffic_light_inset(ui: &egui::Ui) -> f32 {
-    // Keep the constant referenced on every target so Linux builds don't warn.
+    // Keep macOS chrome constants referenced on every target so Linux builds don't warn.
+    let _ = theme::TOOLBAR_TRAFFIC_LEFT;
     let lights = theme::TOOLBAR_TRAFFIC_LIGHTS;
     if !cfg!(target_os = "macos") {
         return 0.0;
@@ -83,14 +84,17 @@ impl TableXApp {
 
         egui::Panel::top("toolbar")
             .resizable(false)
-            .exact_size(theme::TOOLBAR_PILL_H + 8.0)
+            .exact_size(theme::TOOLBAR_H)
             // TablePlus has no hairline under the toolbar — content meets the bar directly.
             .show_separator_line(false)
             .frame(
                 Frame::new()
                     .fill(pal.chrome)
-                    // Compact vertical padding so the pill nearly fills the bar.
-                    .inner_margin(Margin::symmetric(8, 4)),
+                    // Edge pad 12–16; vertical pad centers the ~26 pt pill in the 40 pt bar.
+                    .inner_margin(Margin::symmetric(
+                        theme::TOOLBAR_EDGE_PAD as i8,
+                        theme::TOOLBAR_VERT_PAD as i8,
+                    )),
             )
             .show(ui, |ui| self.toolbar(ui));
 
@@ -195,8 +199,16 @@ impl TableXApp {
             (text, config.environment)
         });
 
+        // Background interact first so empty chrome can drag the window; icons sit on top.
+        let bar_rect = ui.max_rect();
+        let chrome = ui.interact(
+            bar_rect,
+            ui.scope_id().with("toolbar-chrome"),
+            Sense::click_and_drag(),
+        );
+
         ui.horizontal_centered(|ui| {
-            // ~24–25 pt pitch between toolbar icons (TablePlus).
+            // ~24 pt pitch between toolbar icons (TablePlus).
             ui.spacing_mut().item_spacing.x = theme::TOOLBAR_ICON_GAP;
             // Only inset for traffic lights when they actually sit in this row.
             let lights = toolbar_traffic_light_inset(ui);
@@ -244,7 +256,7 @@ impl TableXApp {
                 }
             });
             ui.add_space(theme::TOOLBAR_ICON_GAP);
-            ui.label(egui::RichText::new("SQL").color(pal.text_faint).size(11.0));
+            ui.label(egui::RichText::new("SQL").color(pal.text_faint).size(12.0));
             // Clear gap between the dim SQL label and the connection pill.
             ui.add_space(theme::TOOLBAR_PILL_GAP);
             // Pill fills everything between SQL and the right-hand icon cluster.
@@ -328,6 +340,16 @@ impl TableXApp {
                 inspector = !inspector;
             }
         });
+
+        // Empty toolbar chrome moves the window; double-click zooms (macOS green-button).
+        if chrome.double_clicked() {
+            let maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        } else if chrome.drag_started() || chrome.dragged() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
 
         self.show_sidebar = sidebar;
         self.show_inspector = inspector;
@@ -4021,8 +4043,8 @@ fn paint_status_pill(
     painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), fill);
     painter.shrink_clip_rect(rect.shrink2(egui::vec2(10.0, 2.0)));
     painter.text(
-        rect.left_center() + egui::vec2(10.0, 0.0),
-        Align2::LEFT_CENTER,
+        rect.center(),
+        Align2::CENTER_CENTER,
         text,
         theme::mono(12.0),
         fg,

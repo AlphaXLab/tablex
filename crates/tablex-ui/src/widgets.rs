@@ -45,7 +45,7 @@ pub fn icon_button(
     response.on_hover_text(tip)
 }
 
-/// Compact TablePlus-style toolbar glyph: small, muted, no filled chip.
+/// TablePlus-style toolbar glyph: ~17 pt Lucide in a ~28 pt hit target, muted, no chip.
 pub fn toolbar_icon(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -62,7 +62,9 @@ pub fn toolbar_icon(
     } else {
         pal.text_faint
     };
-    let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(theme::TOOLBAR_GLYPH, theme::TOOLBAR_GLYPH));
+    // Snap glyph rect to whole points so strokes stay crisp at 2×.
+    let glyph = theme::TOOLBAR_GLYPH;
+    let icon_rect = Rect::from_center_size(rect.center().round(), egui::vec2(glyph, glyph));
     icons::paint(ui.painter(), icon_rect, icon, color);
     response.on_hover_text(tip)
 }
@@ -79,8 +81,8 @@ pub fn panel_toggle(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> e
     } else {
         pal.text_faint
     };
-    let icon_rect =
-        Rect::from_center_size(rect.center(), egui::vec2(theme::TOOLBAR_GLYPH, theme::TOOLBAR_GLYPH));
+    let glyph = theme::TOOLBAR_GLYPH;
+    let icon_rect = Rect::from_center_size(rect.center().round(), egui::vec2(glyph, glyph));
     icons::paint(ui.painter(), icon_rect, icon, color);
     response.on_hover_text(tip)
 }
