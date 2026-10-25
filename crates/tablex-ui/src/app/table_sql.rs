@@ -360,6 +360,8 @@ pub(super) enum PendingValue {
     /// Engine clock: `NOW()` on Postgres, `CURRENT_TIMESTAMP` on MySQL/SQLite,
     /// `SYSDATETIME()` on SQL Server.
     Now,
+    /// `TRUE` / `FALSE`, or `1` / `0` on SQL Server.
+    Bool(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -410,12 +412,9 @@ pub(super) fn pending_display(value: &PendingValue) -> String {
         PendingValue::Text(text) => text.clone(),
         PendingValue::Default => "DEFAULT".into(),
         PendingValue::Now => "NOW()".into(),
+        PendingValue::Bool(true) => "TRUE".into(),
+        PendingValue::Bool(false) => "FALSE".into(),
     }
-}
-
-pub(super) fn is_temporal(type_name: &str) -> bool {
-    let kind = type_name.to_ascii_lowercase();
-    kind.contains("date") || kind.contains("time")
 }
 
 pub(super) fn primary_key_sql(engine: EngineKind, schema: &str, table: &str) -> Option<String> {
@@ -505,12 +504,14 @@ pub(super) fn update_sql(
     let target = qualified_name(engine, schema, table).map_err(|_| UpdateError::NoPrimaryKey)?;
     let mut assignments = Vec::new();
     for (name, value) in changes {
-        let quoted = quote_ident(engine, name).map_err(|_| UpdateError::MissingKey(name.clone()))?;
+        let quoted =
+            quote_ident(engine, name).map_err(|_| UpdateError::MissingKey(name.clone()))?;
         assignments.push(format!("{quoted} = {}", pending_literal(value, engine)));
     }
     let mut keys = Vec::new();
     for name in pk_columns {
-        let quoted = quote_ident(engine, name).map_err(|_| UpdateError::MissingKey(name.clone()))?;
+        let quoted =
+            quote_ident(engine, name).map_err(|_| UpdateError::MissingKey(name.clone()))?;
         let Some(index) = columns.iter().position(|column| column == name) else {
             return Err(UpdateError::MissingKey(name.clone()));
         };
@@ -533,6 +534,27 @@ fn pending_literal(value: &PendingValue, engine: EngineKind) -> String {
         PendingValue::Text(text) => sql_literal(text),
         PendingValue::Default => "DEFAULT".into(),
         PendingValue::Now => now_literal(engine).into(),
+        PendingValue::Bool(flag) => bool_literal(engine, *flag).into(),
+    }
+}
+
+/// Dialect boolean literal. SQL Server `bit` takes 1 / 0; the others take TRUE / FALSE.
+pub(super) fn bool_literal(engine: EngineKind, value: bool) -> &'static str {
+    match engine {
+        EngineKind::SqlServer => {
+            if value {
+                "1"
+            } else {
+                "0"
+            }
+        }
+        EngineKind::Postgres | EngineKind::Mysql | EngineKind::Sqlite | EngineKind::Redis => {
+            if value {
+                "TRUE"
+            } else {
+                "FALSE"
+            }
+        }
     }
 }
 
@@ -775,10 +797,7 @@ mod tests {
             "brands",
             &["id".into()],
             &["id".into(), "updated_at".into()],
-            &[
-                CellValue::Text("1".into()),
-                CellValue::Text("old".into()),
-            ],
+            &[CellValue::Text("1".into()), CellValue::Text("old".into())],
             &[("updated_at".into(), PendingValue::Now)],
         )
         .unwrap();
@@ -795,10 +814,7 @@ mod tests {
             &[("updated_at".into(), PendingValue::Now)],
         )
         .unwrap();
-        assert!(
-            mysql_now.contains("CURRENT_TIMESTAMP"),
-            "{mysql_now}"
-        );
+        assert!(mysql_now.contains("CURRENT_TIMESTAMP"), "{mysql_now}");
 
         let sqlserver_now = update_sql(
             EngineKind::SqlServer,
@@ -810,10 +826,7 @@ mod tests {
             &[("updated_at".into(), PendingValue::Now)],
         )
         .unwrap();
-        assert!(
-            sqlserver_now.contains("SYSDATETIME()"),
-            "{sqlserver_now}"
-        );
+        assert!(sqlserver_now.contains("SYSDATETIME()"), "{sqlserver_now}");
         assert!(!sqlserver_now.contains("SYSUTCDATETIME"));
     }
 
@@ -827,7 +840,10 @@ mod tests {
 
     #[test]
     fn null_default_and_text_pending_literals_are_unquoted_keywords() {
-        assert_eq!(pending_literal(&PendingValue::Null, EngineKind::Postgres), "NULL");
+        assert_eq!(
+            pending_literal(&PendingValue::Null, EngineKind::Postgres),
+            "NULL"
+        );
         assert_eq!(
             pending_literal(&PendingValue::Default, EngineKind::Mysql),
             "DEFAULT"
@@ -835,6 +851,22 @@ mod tests {
         assert_eq!(
             pending_literal(&PendingValue::Text("2025-01-01".into()), EngineKind::Sqlite),
             "'2025-01-01'"
+        );
+        assert_eq!(
+            pending_literal(&PendingValue::Bool(true), EngineKind::Postgres),
+            "TRUE"
+        );
+        assert_eq!(
+            pending_literal(&PendingValue::Bool(false), EngineKind::Mysql),
+            "FALSE"
+        );
+        assert_eq!(
+            pending_literal(&PendingValue::Bool(true), EngineKind::SqlServer),
+            "1"
+        );
+        assert_eq!(
+            pending_literal(&PendingValue::Bool(false), EngineKind::SqlServer),
+            "0"
         );
     }
 
@@ -846,7 +878,10 @@ mod tests {
             "customers",
             &["id".into()],
             &["id".into(), "city".into()],
-            &[CellValue::Text("1".into()), CellValue::Text("London".into())],
+            &[
+                CellValue::Text("1".into()),
+                CellValue::Text("London".into()),
+            ],
             &[("id".into(), PendingValue::Text("9".into()))],
         )
         .unwrap();
@@ -894,10 +929,7 @@ mod tests {
             same,
             Some(Consensus::Same(PendingValue::Text("London".into())))
         );
-        let mixed = consensus(&[
-            PendingValue::Text("London".into()),
-            PendingValue::Null,
-        ]);
+        let mixed = consensus(&[PendingValue::Text("London".into()), PendingValue::Null]);
         assert_eq!(mixed, Some(Consensus::Multiple));
         assert_eq!(consensus(&[]), None);
     }

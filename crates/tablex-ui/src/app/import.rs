@@ -1646,6 +1646,7 @@ impl TableXApp {
             None,
             false,
             &[],
+            false,
         );
         self.import.preview_selected = output.selected;
         self.import.preview_anchor = output.anchor;

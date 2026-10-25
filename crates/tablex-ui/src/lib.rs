@@ -8,6 +8,7 @@ mod highlight;
 mod icons;
 mod temporal;
 mod theme;
+mod value_menu;
 mod widgets;
 
 pub use app::TableXApp;
