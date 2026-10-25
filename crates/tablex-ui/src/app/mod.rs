@@ -551,7 +551,8 @@ impl TableXApp {
             screen: Screen::Welcome,
             sidebar_tab: SidebarTab::Items,
             show_sidebar: true,
-            show_inspector: true,
+            // Inspector starts hidden; toolbar / View → Toggle Right Sidebar shows it.
+            show_inspector: false,
             collapsed_groups: HashSet::new(),
             show_tables: true,
             show_views: true,
