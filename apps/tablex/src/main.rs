@@ -15,7 +15,7 @@ fn main() -> eframe::Result {
         viewport = viewport.with_icon(icon);
     }
     // Unified title bar: content draws edge-to-edge; traffic lights sit in our
-    // toolbar (52pt on macOS, 40pt elsewhere). egui-winit maps
+    // toolbar (52pt on macOS, 44pt elsewhere). egui-winit maps
     // titlebar_shown(false) → titlebarAppearsTransparent.
     // On macOS 26 Tahoe that flag alone is not enough — see macos::enforce_unified_chrome.
     #[cfg(target_os = "macos")]

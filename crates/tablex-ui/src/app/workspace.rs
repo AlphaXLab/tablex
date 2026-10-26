@@ -58,7 +58,6 @@ fn lock_panel_width(ui: &mut egui::Ui) {
 fn toolbar_traffic_light_inset(ui: &egui::Ui) -> f32 {
     // Keep macOS chrome constants referenced on every target so Linux builds don't warn.
     let _ = theme::TOOLBAR_TRAFFIC_LEFT;
-    let lights = theme::TOOLBAR_TRAFFIC_LIGHTS;
     if !cfg!(target_os = "macos") {
         return 0.0;
     }
@@ -68,7 +67,10 @@ fn toolbar_traffic_light_inset(ui: &egui::Ui) -> f32 {
     if fullscreen {
         0.0
     } else {
-        lights
+        // The frame already inset the row by TOOLBAR_EDGE_PAD. Lights occupy
+        // [TRAFFIC_LEFT, TRAFFIC_LEFT + TRAFFIC_LIGHTS]. This space ends one
+        // edge-pad past that cluster, so the first ink is ~20 pt after the lights.
+        theme::TOOLBAR_TRAFFIC_LEFT + theme::TOOLBAR_TRAFFIC_LIGHTS
     }
 }
 
@@ -94,12 +96,10 @@ impl TableXApp {
             .frame(
                 Frame::new()
                     .fill(pal.chrome)
-                    // 14 pt at the window edges. Vertical pad centers the 26 pt pill
-                    // in the 40 pt bar (52 pt on macOS).
-                    .inner_margin(Margin::symmetric(
-                        theme::TOOLBAR_EDGE_PAD as i8,
-                        theme::toolbar_vert_pad() as i8,
-                    )),
+                    // Left/right pads put the end icons' ink ~20 pt from the window
+                    // edges. Vertical pad centers the 28 pt targets in the 44 pt bar
+                    // (52 pt on macOS); the 26 pt pill sits in that same row.
+                    .inner_margin(theme::toolbar_margin()),
             )
             .show(ui, |ui| self.toolbar(ui));
 
@@ -223,8 +223,8 @@ impl TableXApp {
         );
 
         ui.horizontal_centered(|ui| {
-            // 28 pt hit targets, 0 extra gap → 28 pt pitch. Do not go negative:
-            // that overlaps the targets and pulls "SQL" into the database icon.
+            // 28 pt targets with an 8 pt gap → ~36 pt pitch. Group gaps add
+            // another 10 pt between logical clusters.
             ui.spacing_mut().item_spacing.x = theme::TOOLBAR_ICON_GAP;
             // Only inset for traffic lights when they actually sit in this row.
             let lights = toolbar_traffic_light_inset(ui);
@@ -237,16 +237,19 @@ impl TableXApp {
             if widgets::toolbar_icon(ui, Icon::CircleX, "Disconnect", false).clicked() {
                 disconnect = true;
             }
+            ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             if widgets::toolbar_icon(ui, Icon::Eye, "Quick Look", false).clicked() {
                 quick_look = true;
             }
             if widgets::toolbar_icon(ui, Icon::ListArrow, "Import data", false).clicked() {
                 open_import = true;
             }
+            ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             let lock_icon = if read_only { Icon::Lock } else { Icon::Unlock };
             if widgets::toolbar_icon(ui, lock_icon, "Read-only", read_only).clicked() {
                 toggle_read_only = true;
             }
+            ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             let db_button =
                 widgets::toolbar_icon(ui, Icon::Database, "Schemas", self.schema_focus.is_some());
             egui::Popup::menu(&db_button).show(|ui| {
@@ -267,19 +270,14 @@ impl TableXApp {
                     }
                 }
             });
-            // ~4 pt from the 17 pt glyph. `toolbar_sql_leading` cancels the
-            // empty right side of the 28 pt hit target. The label stays faint.
+            // ~8 pt of ink between the database glyph and this faint label.
+            // `toolbar_sql_leading` cancels the empty side of the 28 pt target.
             ui.add_space(theme::toolbar_sql_leading());
             ui.label(egui::RichText::new("SQL").color(pal.text_faint).size(12.0));
-            // At least 12 pt on this side of the pill (constant is 20).
-            ui.add_space(theme::TOOLBAR_PILL_GAP);
-            // Pill is the only flexible item. `right_w` is everything placed
-            // after it: item spacing, the right pill gap, then 4 action icons
-            // and 3 panel toggles at a fixed pitch. The pill shrinks (down to
-            // TOOLBAR_PILL_MIN) before those icons move.
-            let icon = theme::TOOLBAR_ICON;
-            let gap = theme::TOOLBAR_ICON_GAP;
-            let right_w = gap + theme::TOOLBAR_PILL_GAP + 7.0 * icon + 6.0 * gap;
+            // 20 pt from the label to the pill. The pill is the only flexible
+            // item and shrinks (down to TOOLBAR_PILL_MIN) before the icons move.
+            ui.add_space(theme::toolbar_pill_leading());
+            let right_w = theme::toolbar_right_cluster_width();
             let pill_w = (ui.available_width() - right_w).max(theme::TOOLBAR_PILL_MIN);
             let (pill_rect, _) =
                 ui.allocate_exact_size(egui::vec2(pill_w, theme::TOOLBAR_PILL_H), Sense::hover());
@@ -292,7 +290,7 @@ impl TableXApp {
                     ui.visuals().dark_mode,
                 );
             }
-            ui.add_space(theme::TOOLBAR_PILL_GAP);
+            ui.add_space(theme::toolbar_pill_leading());
             if widgets::toolbar_icon(ui, Icon::BarChart, "Metrics", false).clicked() {
                 metrics = true;
             }
@@ -302,6 +300,7 @@ impl TableXApp {
             if widgets::toolbar_icon(ui, Icon::Search, "Open Anything", false).clicked() {
                 open_anything = true;
             }
+            ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             let more = widgets::toolbar_icon(ui, Icon::More, "More", false);
             egui::Popup::menu(&more)
                 .align(egui::RectAlign::BOTTOM_END)
@@ -336,6 +335,7 @@ impl TableXApp {
                         toggle_theme = true;
                     }
                 });
+            ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             if widgets::panel_toggle(ui, Icon::SidebarLeft, "Toggle sidebar", sidebar).clicked() {
                 sidebar = !sidebar;
             }
