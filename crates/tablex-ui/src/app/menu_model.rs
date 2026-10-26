@@ -279,6 +279,7 @@ pub(super) fn workspace_menu(
                     MenuAction::ToggleResults,
                 ),
                 MenuNode::Separator,
+                item("Settings…", Some(cmd(Key::Comma)), MenuAction::Settings),
                 item(
                     "Enter Full Screen",
                     Some(fullscreen_shortcut()),

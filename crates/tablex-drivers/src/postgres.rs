@@ -265,6 +265,19 @@ impl DatabaseSession for PostgresSession {
         exec::run_sql(&self.pool, sql, max_rows.max(1), &self.secret, decode_row).await
     }
 
+    async fn cancel(&self) -> Result<()> {
+        let _rows = sqlx::query(
+            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+             WHERE application_name = 'tablex'
+               AND state = 'active'
+               AND pid <> pg_backend_pid()",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| exec::sql_err(err, &self.secret))?;
+        Ok(())
+    }
+
     async fn set_default_schema(&self, schema: &str) -> Result<()> {
         let schema = schema.trim();
         if schema.is_empty() {

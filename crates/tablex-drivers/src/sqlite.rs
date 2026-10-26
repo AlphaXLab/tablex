@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,6 +19,9 @@ use crate::exec::{self, bind_i64};
 
 pub struct SqliteSession {
     pool: SqlitePool,
+    /// Bumped by [`DatabaseSession::cancel`]. The progress handler interrupts
+    /// when the generation it captured no longer matches.
+    cancel_gen: Arc<AtomicU64>,
 }
 
 impl SqliteSession {
@@ -51,7 +56,10 @@ impl SqliteSession {
             .connect_with(options)
             .await
             .map_err(|err| exec::sql_err(err, ""))?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            cancel_gen: Arc::new(AtomicU64::new(0)),
+        })
     }
 
     async fn relation_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
@@ -192,7 +200,28 @@ impl DatabaseSession for SqliteSession {
     }
 
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
-        exec::run_sql(&self.pool, sql, max_rows.max(1), "", decode_row).await
+        let generation = self.cancel_gen.load(Ordering::SeqCst);
+        let flag = Arc::clone(&self.cancel_gen);
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|err| exec::sql_err(err, ""))?;
+        {
+            // The handler stays registered after the lock is released. Returning
+            // false interrupts the statement on the worker thread.
+            let mut handle = conn
+                .lock_handle()
+                .await
+                .map_err(|err| exec::sql_err(err, ""))?;
+            handle.set_progress_handler(100, move || flag.load(Ordering::Relaxed) == generation);
+        }
+        exec::run_sql_on(&mut *conn, sql, max_rows.max(1), "", decode_row).await
+    }
+
+    async fn cancel(&self) -> Result<()> {
+        self.cancel_gen.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
@@ -283,6 +312,37 @@ mod tests {
         assert_eq!(
             still.result.unwrap().rows[0][0],
             CellValue::Text("2".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_cancel_interrupts_a_long_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancel.db");
+        let mut config = ConnectionConfig::sqlite("cancel", path.display().to_string());
+        config.create_if_missing = true;
+        let session = std::sync::Arc::new(SqliteSession::connect(&config).await.unwrap());
+        let running = std::sync::Arc::clone(&session);
+        let handle = tokio::spawn(async move {
+            running
+                .execute(
+                    "WITH RECURSIVE c(x) AS (
+                        SELECT 1
+                        UNION ALL
+                        SELECT x + 1 FROM c WHERE x < 5000000
+                     )
+                     SELECT max(x) FROM c",
+                    10,
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        session.cancel().await.unwrap();
+        let err = handle.await.unwrap().expect_err("cancel should interrupt");
+        let text = err.to_string().to_ascii_lowercase();
+        assert!(
+            text.contains("interrupt"),
+            "expected an interrupt error, got {err}"
         );
     }
 }

@@ -317,6 +317,12 @@ impl TableXApp {
         } else if self.take(cmd(Key::O)) {
             self.apply_menu(MenuAction::Open);
         }
+        if self.take(cmd(Key::Comma)) {
+            self.apply_menu(MenuAction::Settings);
+        }
+        if self.take(cmd(Key::Space)) && workspace && query.is_some() {
+            self.complete_force = true;
+        }
         if self.take(cmd_shift(Key::S)) {
             self.apply_menu(MenuAction::SaveAs);
         } else if self.take(cmd(Key::S)) {
@@ -560,7 +566,7 @@ impl TableXApp {
                 self.push_toast("Choose a connection.");
             }
             MenuAction::OpenRecent(id) => self.connect_id(id),
-            MenuAction::SaveAs => self.stub("Save As"),
+            MenuAction::SaveAs => self.open_save_as(),
             MenuAction::NewWorkspace | MenuAction::NextWorkspace | MenuAction::PrevWorkspace => {
                 self.stub("Workspaces")
             }
@@ -588,10 +594,10 @@ impl TableXApp {
             MenuAction::Redo => self.redo_pending_edits(),
             MenuAction::Commit => self.commit_table_edits(),
             MenuAction::Discard => self.discard_table_edits(),
-            MenuAction::Preview => self.push_toast("Quick Look is not in this version yet."),
+            MenuAction::Preview => self.toggle_quick_look(),
             MenuAction::AddRow => self.stage_insert_row(),
             MenuAction::Duplicate => self.duplicate_selected_rows(),
-            MenuAction::Cut => self.stub("Cut"),
+            MenuAction::Cut => self.cut_selection(),
             MenuAction::Copy | MenuAction::CopyCells => self.copy_selected_tsv(),
             MenuAction::CopyCsv => self.copy_selected_csv(),
             MenuAction::CopySql => self.copy_selected_sql(),
@@ -599,7 +605,7 @@ impl TableXApp {
             MenuAction::Delete => self.command_backspace(),
             MenuAction::SelectAll => self.select_all_rows(),
             MenuAction::LineComment => self.toggle_line_comment(),
-            MenuAction::BlockComment => self.stub("Toggle Block Comment"),
+            MenuAction::BlockComment => self.toggle_block_comment(),
             MenuAction::FontUp => self.bump_zoom(1.0),
             MenuAction::FontDown => self.bump_zoom(-1.0),
             MenuAction::Find => {
@@ -611,7 +617,7 @@ impl TableXApp {
                     self.open_sql_find();
                 }
             }
-            MenuAction::FindReplace => self.stub("Find and Replace"),
+            MenuAction::FindReplace => self.open_sql_replace(),
             MenuAction::FindNext => self.find_in_sql(true),
             MenuAction::FindPrev => self.find_in_sql(false),
             MenuAction::FindItems | MenuAction::OpenAnything => self.focus_items(),
@@ -710,8 +716,8 @@ impl TableXApp {
             MenuAction::ShowData => self.set_table_mode(TableMode::Data),
             MenuAction::ShowStructure => self.set_table_mode(TableMode::Structure),
             MenuAction::NextPane | MenuAction::PrevPane => self.stub("Select Pane"),
-            MenuAction::Back => self.stub("Go Back"),
-            MenuAction::Forward => self.stub("Go Forward"),
+            MenuAction::Back => self.go_back(),
+            MenuAction::Forward => self.go_forward(),
             MenuAction::NextTab => self.cycle_tab(1),
             MenuAction::PrevTab => self.cycle_tab(-1),
             MenuAction::SelectTab(index) => {
@@ -723,12 +729,355 @@ impl TableXApp {
                 }
             }
             MenuAction::SplitRight => self.stub("Split Pane Right"),
-            MenuAction::Settings => self.push_toast("Settings is not in this version yet."),
+            MenuAction::Settings => {
+                self.settings_open = true;
+            }
         }
     }
 
     fn stub(&mut self, name: &str) {
         self.push_toast(format!("{name} is not in this version yet."));
+    }
+
+    pub(super) fn open_save_as(&mut self) {
+        let Some(index) = self.active_query_index() else {
+            self.push_toast("Save As writes the SQL in the active query tab.");
+            return;
+        };
+        let title = self.tabs[index].title.replace(' ', "_");
+        self.save_as_path = format!("/tmp/{title}.sql");
+        self.save_as_open = true;
+    }
+
+    pub(super) fn show_save_as_dialog(&mut self) {
+        if !self.save_as_open {
+            return;
+        }
+        let mut open = true;
+        let mut save = false;
+        let mut browse = false;
+        let mut path = self.save_as_path.clone();
+        let ctx = self.ctx.clone();
+        egui::Window::new("Save As")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
+            .show(&ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label("Save the SQL in this query tab.");
+                ui.add(
+                    egui::TextEdit::singleline(&mut path)
+                        .desired_width(400.0)
+                        .id_salt("save-as-path"),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Browse…").clicked() {
+                        browse = true;
+                    }
+                    if ui.button("Save").clicked() {
+                        save = true;
+                    }
+                });
+            });
+        self.save_as_path = path;
+        if browse {
+            if let Some(picked) = super::files::pick_path(
+                super::files::PickKind::SaveFile,
+                "Save SQL",
+                &self.save_as_path,
+            ) {
+                self.save_as_path = picked.display().to_string();
+            }
+        }
+        if !open {
+            self.save_as_open = false;
+            return;
+        }
+        if save {
+            self.write_save_as();
+        }
+    }
+
+    fn write_save_as(&mut self) {
+        let Some(index) = self.active_query_index() else {
+            self.push_toast("Save As writes the SQL in the active query tab.");
+            self.save_as_open = false;
+            return;
+        };
+        let sql = self.tabs[index].sql.clone();
+        let path = self.save_as_path.trim().to_string();
+        if path.is_empty() {
+            self.push_toast("Choose a file path.");
+            return;
+        }
+        match std::fs::write(&path, sql) {
+            Ok(()) => {
+                self.save_as_open = false;
+                self.push_toast(format!("Saved {path}"));
+            }
+            Err(err) => self.push_toast(format!("Save failed: {err}")),
+        }
+    }
+
+    pub(super) fn show_settings_dialog(&mut self) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut theme = self.store.theme();
+        let mut read_only = self.read_only;
+        let ctx = self.ctx.clone();
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
+            .show(&ctx, |ui| {
+                ui.set_min_width(320.0);
+                ui.label("Theme");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut theme, tablex_core::ThemePreference::Dark, "Dark");
+                    ui.selectable_value(&mut theme, tablex_core::ThemePreference::Light, "Light");
+                });
+                ui.add_space(8.0);
+                ui.checkbox(&mut read_only, "Read-only (block changes)");
+            });
+        if theme != self.store.theme() {
+            self.set_theme(theme);
+        }
+        if read_only != self.read_only {
+            self.read_only = read_only;
+            self.push_toast(if read_only {
+                "Read-only is on. Changes are blocked."
+            } else {
+                "Read-only is off."
+            });
+        }
+        self.settings_open = open;
+    }
+
+    pub(super) fn toggle_quick_look(&mut self) {
+        self.show_inspector = !self.show_inspector;
+        self.persist_chrome();
+        self.push_toast(if self.show_inspector {
+            "Quick Look is on."
+        } else {
+            "Quick Look is off."
+        });
+    }
+
+    pub(super) fn show_metrics(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            self.push_toast("No query has run yet.");
+            return;
+        };
+        let rows = tab.result.as_ref().map(|set| set.rows.len()).unwrap_or(0);
+        let elapsed = tab
+            .elapsed_ms
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| "n/a".into());
+        let detail = if tab.message.is_empty() {
+            format!("Last result: {rows} rows in {elapsed}.")
+        } else {
+            format!("Last result: {rows} rows in {elapsed}. {}", tab.message)
+        };
+        self.push_toast(detail);
+    }
+
+    pub(super) fn show_workspace_overview(&mut self) {
+        let Some(connection_id) = self.focus_id() else {
+            self.push_toast("Connect to a database to see the workspace.");
+            return;
+        };
+        let name = self
+            .store
+            .get(connection_id)
+            .map(|config| config.name.clone())
+            .unwrap_or_else(|| "Connection".into());
+        let tables = self
+            .live
+            .get(&connection_id)
+            .map(|live| {
+                live.schemas
+                    .iter()
+                    .map(|schema| {
+                        schema
+                            .relations
+                            .as_ref()
+                            .map(|relations| relations.len())
+                            .unwrap_or(0)
+                    })
+                    .sum::<usize>()
+            })
+            .unwrap_or(0);
+        let open_tabs = self.tabs.len();
+        self.push_toast(format!(
+            "{name}: {tables} tables or views loaded, {open_tabs} open tabs."
+        ));
+    }
+
+    fn cut_selection(&mut self) {
+        let text_focused = self.ctx.egui_wants_keyboard_input();
+        if !text_focused {
+            let table = self.active_table_index().is_some_and(|index| {
+                let id = self.tabs[index].id;
+                self.selected_rows
+                    .get(&id)
+                    .is_some_and(|rows| !rows.is_empty())
+                    && self.tabs[index].mode == TableMode::Data
+            });
+            if table {
+                self.copy_selected_tsv();
+                self.stage_delete_selected();
+                self.push_toast("Cut rows. Commit to delete them.");
+                return;
+            }
+        }
+        let Some(index) = self.active_query_index() else {
+            self.push_toast("Nothing to cut.");
+            return;
+        };
+        self.cut_sql_line(index);
+    }
+
+    fn cut_sql_line(&mut self, index: usize) {
+        let sql = self.tabs[index].sql.clone();
+        let cursor = self.tabs[index].cursor.min(sql.chars().count());
+        let byte = char_byte(&sql, cursor);
+        let line_start = sql[..byte].rfind('\n').map(|at| at + 1).unwrap_or(0);
+        let line_end = sql[byte..]
+            .find('\n')
+            .map(|offset| byte + offset)
+            .unwrap_or(sql.len());
+        let mut line = sql[line_start..line_end].to_string();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+        self.ctx.copy_text(line.clone());
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            let _ = clipboard.set_text(line);
+        }
+        let mut next = String::new();
+        next.push_str(&sql[..line_start]);
+        let rest = if line_end < sql.len() && sql[line_end..].starts_with('\n') {
+            &sql[line_end + 1..]
+        } else {
+            &sql[line_end..]
+        };
+        next.push_str(rest);
+        let new_cursor = sql[..line_start].chars().count();
+        self.tabs[index].sql = next;
+        self.tabs[index].cursor = new_cursor;
+        self.find_jump = Some((new_cursor, new_cursor));
+        self.push_toast("Cut the current line.");
+    }
+
+    fn toggle_block_comment(&mut self) {
+        let Some(index) = self.active_query_index() else {
+            self.push_toast("Block comments apply to an SQL Query tab.");
+            return;
+        };
+        let sql = self.tabs[index].sql.clone();
+        let cursor = self.tabs[index].cursor.min(sql.chars().count());
+        let byte = char_byte(&sql, cursor);
+        let line_start = sql[..byte].rfind('\n').map(|at| at + 1).unwrap_or(0);
+        let line_end = sql[byte..]
+            .find('\n')
+            .map(|offset| byte + offset)
+            .unwrap_or(sql.len());
+        let line = &sql[line_start..line_end];
+        let trimmed = line.trim();
+        let replacement = if let Some(body) = trimmed
+            .strip_prefix("/*")
+            .and_then(|rest| rest.strip_suffix("*/"))
+        {
+            body.trim().to_string()
+        } else {
+            format!("/* {trimmed} */")
+        };
+        let mut next = String::new();
+        next.push_str(&sql[..line_start]);
+        next.push_str(&replacement);
+        next.push_str(&sql[line_end..]);
+        let new_cursor = sql[..line_start].chars().count() + replacement.chars().count();
+        self.tabs[index].sql = next;
+        self.tabs[index].cursor = new_cursor.min(self.tabs[index].sql.chars().count());
+        self.find_jump = Some((self.tabs[index].cursor, self.tabs[index].cursor));
+    }
+
+    pub(super) fn note_navigation(&mut self, connection_id: Uuid, schema: &str, table: &str) {
+        if self.nav_suppress {
+            return;
+        }
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.kind == TabKind::Table
+                && tab.connection_id == Some(connection_id)
+                && tab.schema == schema
+                && tab.table == table
+            {
+                return;
+            }
+            if tab.kind == TabKind::Table {
+                if let Some(current_id) = tab.connection_id {
+                    self.nav_back.push(super::NavPlace {
+                        connection_id: current_id,
+                        schema: tab.schema.clone(),
+                        table: tab.table.clone(),
+                    });
+                    if self.nav_back.len() > 50 {
+                        self.nav_back.remove(0);
+                    }
+                }
+            }
+        }
+        self.nav_forward.clear();
+    }
+
+    fn go_back(&mut self) {
+        self.travel_history(true);
+    }
+
+    fn go_forward(&mut self) {
+        self.travel_history(false);
+    }
+
+    fn travel_history(&mut self, back: bool) {
+        let place = if back {
+            self.nav_back.pop()
+        } else {
+            self.nav_forward.pop()
+        };
+        let Some(place) = place else {
+            self.push_toast(if back {
+                "Nothing to go back to."
+            } else {
+                "Nothing to go forward to."
+            });
+            return;
+        };
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.kind == TabKind::Table {
+                if let Some(connection_id) = tab.connection_id {
+                    let current = super::NavPlace {
+                        connection_id,
+                        schema: tab.schema.clone(),
+                        table: tab.table.clone(),
+                    };
+                    if back {
+                        self.nav_forward.push(current);
+                    } else {
+                        self.nav_back.push(current);
+                    }
+                }
+            }
+        }
+        self.nav_suppress = true;
+        let schema = place.schema.clone();
+        let table = place.table.clone();
+        self.open_table(place.connection_id, &schema, &table);
+        self.nav_suppress = false;
+        self.push_toast(format!("Opened {table}."));
     }
 
     fn close_file(&mut self) {
@@ -904,6 +1253,13 @@ impl TableXApp {
         let index = self.active_index()?;
         (self.tabs[index].kind == TabKind::Query).then_some(index)
     }
+}
+
+fn char_byte(text: &str, chars: usize) -> usize {
+    text.char_indices()
+        .nth(chars)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
 }
 
 fn render_nodes(

@@ -53,6 +53,15 @@ pub trait DatabaseSession: Send + Sync {
     /// Run ad-hoc SQL. Row-producing statements are capped at `max_rows`.
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome>;
 
+    /// Ask the server to stop statements this session is running.
+    ///
+    /// Postgres cancels other `tablex` backends. MySQL issues `KILL QUERY`.
+    /// SQLite trips the progress handler so `sqlite3_interrupt` fires.
+    /// Drivers without a cancel path succeed and leave the statement running.
+    async fn cancel(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Make `schema` the default for later unqualified SQL on this session.
     ///
     /// Postgres stores it and applies `SET search_path` on the connection that
