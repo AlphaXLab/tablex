@@ -23,42 +23,231 @@ pub const RADIUS_LG: u8 = 10;
 pub const ROW_H: f32 = 28.0;
 pub const HEADER_H: f32 = 28.0;
 
-/// TablePlus-matched toolbar chrome: ~40 pt tall, pill ~26 pt, icons ~17 pt.
-pub const TOOLBAR_H: f32 = 40.0;
+/// TablePlus toolbar on Windows and Linux. macOS uses [`TOOLBAR_H_MACOS`]
+/// because the traffic lights share that row.
+pub const TOOLBAR_H: f32 = 44.0;
+/// Unified title-bar row on macOS (traffic lights vertically centered in it).
+pub const TOOLBAR_H_MACOS: f32 = 52.0;
 /// Hit target for toolbar glyphs (~28×28).
 pub const TOOLBAR_ICON: f32 = 28.0;
 /// Lucide optical size inside the hit target (16–18 pt).
 pub const TOOLBAR_GLYPH: f32 = 17.0;
-/// Item spacing so center-to-center pitch is ~24 pt (TablePlus).
-pub const TOOLBAR_ICON_GAP: f32 = -4.0;
-/// Clear air between the icon clusters and the connection pill.
+/// Space between hit targets inside a group. Pitch is [`TOOLBAR_ICON`] + this (~36 pt).
+pub const TOOLBAR_ICON_GAP: f32 = 8.0;
+/// Extra space, on top of [`TOOLBAR_ICON_GAP`], between logical groups.
+pub const TOOLBAR_GROUP_EXTRA: f32 = 10.0;
+/// Semibold "SQL" glyph inside its own 28 pt hit target. Cap height tracks the 17 pt icons.
+pub const TOOLBAR_SQL_FONT: f32 = 12.0;
+/// Air between the last left button / the first right icon and the connection pill.
 pub const TOOLBAR_PILL_GAP: f32 = 20.0;
 pub const TOOLBAR_PILL_H: f32 = 26.0;
-/// Horizontal padding inside the toolbar frame (window edges / after lights).
-pub const TOOLBAR_EDGE_PAD: f32 = 14.0;
-/// Vertical padding so the pill is centered in [`TOOLBAR_H`].
-pub const TOOLBAR_VERT_PAD: f32 = (TOOLBAR_H - TOOLBAR_PILL_H) / 2.0;
+/// Floor for the connection pill. The pill gives up width before icon pitch changes.
+pub const TOOLBAR_PILL_MIN: f32 = 36.0;
+/// Left frame pad. Plug ink starts ~9 pt into the 28 pt target, so this puts
+/// the first ink ~20 pt from the window edge (after the traffic lights on macOS).
+pub const TOOLBAR_EDGE_PAD: f32 = 11.0;
+/// Right frame pad. The last panel icon's ink ends ~7 pt inside its target,
+/// so this puts that ink ~20 pt from the window edge.
+pub const TOOLBAR_EDGE_PAD_RIGHT: f32 = 13.0;
 /// macOS traffic-light cluster width when lights sit in the toolbar row.
 pub const TOOLBAR_TRAFFIC_LIGHTS: f32 = 78.0;
 /// Left margin for centering traffic lights (close button from window edge).
 pub const TOOLBAR_TRAFFIC_LEFT: f32 = 14.0;
 
+/// Outer toolbar height. 52 pt on macOS, 40 pt everywhere else.
+pub fn toolbar_height() -> f32 {
+    if cfg!(target_os = "macos") {
+        TOOLBAR_H_MACOS
+    } else {
+        TOOLBAR_H
+    }
+}
+
+/// Vertical frame padding that centers the 28 pt hit targets in [`toolbar_height`].
+///
+/// The 26 pt pill is centered inside that same row, so it stays visually centered
+/// without the icons overflowing a pill-height content box.
+pub fn toolbar_vert_pad() -> f32 {
+    (toolbar_height() - TOOLBAR_ICON) / 2.0
+}
+
+/// `Ui::add_space` that, together with item spacing, yields [`TOOLBAR_PILL_GAP`].
+pub fn toolbar_pill_leading() -> f32 {
+    TOOLBAR_PILL_GAP - TOOLBAR_ICON_GAP
+}
+
+/// Width of everything placed after the connection pill.
+///
+/// That is the right-hand pill gap, seven 28 pt targets, the six gaps inside
+/// those groups, and two extra group gaps (chart/refresh/search, then ⋮, then
+/// the panel toggles).
+pub fn toolbar_right_cluster_width() -> f32 {
+    let gap = TOOLBAR_ICON_GAP;
+    gap + toolbar_pill_leading() + 7.0 * TOOLBAR_ICON + 6.0 * gap + 2.0 * TOOLBAR_GROUP_EXTRA
+}
+
+/// Frame around the toolbar. Left and right differ so both end icons' ink
+/// lands ~20 pt from the window edge.
+pub fn toolbar_margin() -> Margin {
+    Margin {
+        left: TOOLBAR_EDGE_PAD as i8,
+        right: TOOLBAR_EDGE_PAD_RIGHT as i8,
+        top: toolbar_vert_pad() as i8,
+        bottom: toolbar_vert_pad() as i8,
+    }
+}
+
 #[cfg(test)]
 mod toolbar_layout_tests {
     use super::*;
+    use eframe::egui;
 
     #[test]
     fn toolbar_matches_tableplus_chrome() {
-        assert!((38.0..41.0).contains(&TOOLBAR_H));
+        assert!((42.0..46.0).contains(&TOOLBAR_H));
+        assert!((50.0..54.0).contains(&TOOLBAR_H_MACOS));
         assert!((24.0..27.0).contains(&TOOLBAR_PILL_H));
         assert!((16.0..18.5).contains(&TOOLBAR_GLYPH));
         assert!((27.0..29.0).contains(&TOOLBAR_ICON));
-        assert!((12.0..16.5).contains(&TOOLBAR_EDGE_PAD));
-        assert!((16.0..24.5).contains(&TOOLBAR_PILL_GAP));
-        // Pitch ≈ 24 pt with 28 pt hit targets → slightly negative item spacing.
-        assert!((TOOLBAR_ICON + TOOLBAR_ICON_GAP - 24.0).abs() < 0.5);
-        assert!((TOOLBAR_VERT_PAD * 2.0 + TOOLBAR_PILL_H - TOOLBAR_H).abs() < 0.5);
+        assert!((10.0..14.0).contains(&TOOLBAR_EDGE_PAD));
+        assert!((12.0..16.0).contains(&TOOLBAR_EDGE_PAD_RIGHT));
+        assert!((20.0..28.0).contains(&TOOLBAR_PILL_GAP));
+        assert!((0.0..48.0).contains(&TOOLBAR_PILL_MIN));
+        let pitch = TOOLBAR_ICON + TOOLBAR_ICON_GAP;
+        assert!((34.0..=38.0).contains(&pitch), "pitch {pitch}");
+        assert!((6.0..10.0).contains(&TOOLBAR_ICON_GAP));
+        assert!((8.0..14.0).contains(&TOOLBAR_GROUP_EXTRA));
+        assert!((11.0..=12.0).contains(&TOOLBAR_SQL_FONT));
+        assert!((toolbar_pill_leading() + TOOLBAR_ICON_GAP - TOOLBAR_PILL_GAP).abs() < 0.1);
+        for height in [TOOLBAR_H, TOOLBAR_H_MACOS] {
+            let pad = (height - TOOLBAR_ICON) / 2.0;
+            assert!((pad * 2.0 + TOOLBAR_ICON - height).abs() < 0.5);
+            assert!(height - pad * 2.0 + 0.5 >= TOOLBAR_PILL_H);
+        }
+        let live = if cfg!(target_os = "macos") {
+            TOOLBAR_H_MACOS
+        } else {
+            TOOLBAR_H
+        };
+        assert!((toolbar_height() - live).abs() < 0.1);
+        assert!((toolbar_vert_pad() * 2.0 + TOOLBAR_ICON - live).abs() < 0.5);
         assert!((70.0..80.0).contains(&TOOLBAR_TRAFFIC_LIGHTS));
+        let margin = toolbar_margin();
+        assert_eq!(margin.left, TOOLBAR_EDGE_PAD as i8);
+        assert_eq!(margin.right, TOOLBAR_EDGE_PAD_RIGHT as i8);
+    }
+
+    /// Same spacing sequence as the workspace toolbar, without the app state.
+    #[test]
+    fn toolbar_groups_are_wider_than_the_icon_pitch() {
+        let ctx = egui::Context::default();
+        let width = 1280.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 80.0),
+            )),
+            ..Default::default()
+        };
+        let mut recorded = None;
+        let output = ctx.run_ui(input, |ui| {
+            ui.spacing_mut().item_spacing.x = TOOLBAR_ICON_GAP;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = TOOLBAR_ICON_GAP;
+                let content_right = ui.max_rect().right();
+                let icon = |ui: &mut egui::Ui| {
+                    ui.allocate_exact_size(
+                        egui::vec2(TOOLBAR_ICON, TOOLBAR_ICON),
+                        egui::Sense::hover(),
+                    )
+                    .0
+                };
+                let plug = icon(ui);
+                let disc = icon(ui);
+                ui.add_space(TOOLBAR_GROUP_EXTRA);
+                let eye = icon(ui);
+                let list = icon(ui);
+                ui.add_space(TOOLBAR_GROUP_EXTRA);
+                let lock = icon(ui);
+                ui.add_space(TOOLBAR_GROUP_EXTRA);
+                let db = icon(ui);
+                let sql = icon(ui);
+                ui.add_space(toolbar_pill_leading());
+                let right_w = toolbar_right_cluster_width();
+                let pill_w = (ui.available_width() - right_w).max(TOOLBAR_PILL_MIN);
+                let (pill, _) = ui
+                    .allocate_exact_size(egui::vec2(pill_w, TOOLBAR_PILL_H), egui::Sense::hover());
+                ui.add_space(toolbar_pill_leading());
+                let chart = icon(ui);
+                let refresh = icon(ui);
+                let search = icon(ui);
+                ui.add_space(TOOLBAR_GROUP_EXTRA);
+                let more = icon(ui);
+                ui.add_space(TOOLBAR_GROUP_EXTRA);
+                let _side = icon(ui);
+                let _bottom = icon(ui);
+                let side_r = icon(ui);
+                recorded = Some((
+                    plug,
+                    disc,
+                    eye,
+                    list,
+                    lock,
+                    db,
+                    sql,
+                    pill,
+                    chart,
+                    refresh,
+                    search,
+                    more,
+                    side_r,
+                    content_right,
+                ));
+            });
+        });
+        output.drop_without_applying_deltas();
+        let (
+            plug,
+            disc,
+            eye,
+            list,
+            lock,
+            db,
+            sql,
+            pill,
+            chart,
+            refresh,
+            search,
+            more,
+            side_r,
+            right,
+        ) = recorded.expect("row");
+
+        let pitch = TOOLBAR_ICON + TOOLBAR_ICON_GAP;
+        let group = TOOLBAR_ICON_GAP + TOOLBAR_GROUP_EXTRA;
+        let near = |value: f32, expected: f32, what: &str| {
+            assert!(
+                (value - expected).abs() < 1.0,
+                "{what}: {value} vs {expected}"
+            );
+        };
+        near(disc.left() - plug.left(), pitch, "plug pitch");
+        near(eye.left() - disc.right(), group, "disconnect|eye");
+        near(list.left() - eye.left(), pitch, "eye pitch");
+        near(lock.left() - list.right(), group, "list|lock");
+        near(db.left() - lock.right(), group, "lock|db");
+        near(sql.left() - db.left(), pitch, "db|sql pitch");
+        near(
+            sql.left() - db.left(),
+            list.left() - eye.left(),
+            "db|sql matches eye|list",
+        );
+        near(pill.left() - sql.right(), TOOLBAR_PILL_GAP, "sql|pill");
+        near(chart.left() - pill.right(), TOOLBAR_PILL_GAP, "pill|chart");
+        near(refresh.left() - chart.left(), pitch, "chart pitch");
+        near(search.left() - refresh.left(), pitch, "refresh pitch");
+        near(more.left() - search.right(), group, "search|more");
+        near(side_r.right() - right, 0.0, "last icon vs content edge");
     }
 }
 

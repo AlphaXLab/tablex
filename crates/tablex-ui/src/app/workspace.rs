@@ -50,6 +50,15 @@ fn lock_panel_width(ui: &mut egui::Ui) {
     ui.set_min_width(width);
 }
 
+/// New Tab is ⌘T / Ctrl+T and opens a SQL query tab.
+fn new_sql_tip() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "New SQL Query (⌘T)"
+    } else {
+        "New SQL Query (Ctrl+T)"
+    }
+}
+
 /// Left inset for macOS traffic lights that share the toolbar row.
 ///
 /// Only reserve space when the lights are actually drawn over this bar
@@ -58,7 +67,6 @@ fn lock_panel_width(ui: &mut egui::Ui) {
 fn toolbar_traffic_light_inset(ui: &egui::Ui) -> f32 {
     // Keep macOS chrome constants referenced on every target so Linux builds don't warn.
     let _ = theme::TOOLBAR_TRAFFIC_LEFT;
-    let lights = theme::TOOLBAR_TRAFFIC_LIGHTS;
     if !cfg!(target_os = "macos") {
         return 0.0;
     }
@@ -68,7 +76,10 @@ fn toolbar_traffic_light_inset(ui: &egui::Ui) -> f32 {
     if fullscreen {
         0.0
     } else {
-        lights
+        // The frame already inset the row by TOOLBAR_EDGE_PAD. Lights occupy
+        // [TRAFFIC_LEFT, TRAFFIC_LEFT + TRAFFIC_LIGHTS]. This space ends one
+        // edge-pad past that cluster, so the first ink is ~20 pt after the lights.
+        theme::TOOLBAR_TRAFFIC_LEFT + theme::TOOLBAR_TRAFFIC_LIGHTS
     }
 }
 
@@ -88,17 +99,16 @@ impl TableXApp {
 
         egui::Panel::top("toolbar")
             .resizable(false)
-            .exact_size(theme::TOOLBAR_H)
+            .exact_size(theme::toolbar_height())
             // TablePlus has no hairline under the toolbar — content meets the bar directly.
             .show_separator_line(false)
             .frame(
                 Frame::new()
                     .fill(pal.chrome)
-                    // Edge pad 12–16; vertical pad centers the ~26 pt pill in the 40 pt bar.
-                    .inner_margin(Margin::symmetric(
-                        theme::TOOLBAR_EDGE_PAD as i8,
-                        theme::TOOLBAR_VERT_PAD as i8,
-                    )),
+                    // Left/right pads put the end icons' ink ~20 pt from the window
+                    // edges. Vertical pad centers the 28 pt targets in the 44 pt bar
+                    // (52 pt on macOS); the 26 pt pill sits in that same row.
+                    .inner_margin(theme::toolbar_margin()),
             )
             .show(ui, |ui| self.toolbar(ui));
 
@@ -170,6 +180,7 @@ impl TableXApp {
         let mut quick_look = false;
         let mut open_anything = false;
         let mut metrics = false;
+        let mut new_sql = false;
         let mut overflow = OverflowAction::None;
         let mut sidebar = self.show_sidebar;
         let mut inspector = self.show_inspector;
@@ -222,7 +233,8 @@ impl TableXApp {
         );
 
         ui.horizontal_centered(|ui| {
-            // ~24 pt pitch between toolbar icons (TablePlus).
+            // 28 pt targets with an 8 pt gap → ~36 pt pitch. Group gaps add
+            // another 10 pt between logical clusters.
             ui.spacing_mut().item_spacing.x = theme::TOOLBAR_ICON_GAP;
             // Only inset for traffic lights when they actually sit in this row.
             let lights = toolbar_traffic_light_inset(ui);
@@ -235,16 +247,19 @@ impl TableXApp {
             if widgets::toolbar_icon(ui, Icon::CircleX, "Disconnect", false).clicked() {
                 disconnect = true;
             }
+            ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             if widgets::toolbar_icon(ui, Icon::Eye, "Quick Look", false).clicked() {
                 quick_look = true;
             }
             if widgets::toolbar_icon(ui, Icon::ListArrow, "Import data", false).clicked() {
                 open_import = true;
             }
+            ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             let lock_icon = if read_only { Icon::Lock } else { Icon::Unlock };
             if widgets::toolbar_icon(ui, lock_icon, "Read-only", read_only).clicked() {
                 toggle_read_only = true;
             }
+            ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             let db_button =
                 widgets::toolbar_icon(ui, Icon::Database, "Schemas", self.schema_focus.is_some());
             egui::Popup::menu(&db_button).show(|ui| {
@@ -265,21 +280,15 @@ impl TableXApp {
                     }
                 }
             });
-            ui.add_space(theme::TOOLBAR_ICON_GAP);
-            ui.label(egui::RichText::new("SQL").color(pal.text_faint).size(12.0));
-            // Clear gap between the dim SQL label and the connection pill.
-            ui.add_space(theme::TOOLBAR_PILL_GAP);
-            // Pill fills everything between SQL and the right-hand icon cluster.
-            // Right: pill gap + 4 action icons + small gap + 3 panel toggles.
-            let icon = theme::TOOLBAR_ICON;
-            let gap = theme::TOOLBAR_ICON_GAP;
-            let right_w = theme::TOOLBAR_PILL_GAP
-                + 4.0 * icon
-                + 3.0 * gap
-                + theme::TOOLBAR_ICON_GAP
-                + 3.0 * icon
-                + 2.0 * gap;
-            let pill_w = (ui.available_width() - right_w).max(120.0);
+            // SQL is its own button at the same pitch as eye | list, not a label on the database icon.
+            if widgets::toolbar_sql(ui, new_sql_tip()).clicked() {
+                new_sql = true;
+            }
+            // 20 pt from the SQL button to the pill. The pill is the only flexible
+            // item and shrinks (down to TOOLBAR_PILL_MIN) before the icons move.
+            ui.add_space(theme::toolbar_pill_leading());
+            let right_w = theme::toolbar_right_cluster_width();
+            let pill_w = (ui.available_width() - right_w).max(theme::TOOLBAR_PILL_MIN);
             let (pill_rect, _) =
                 ui.allocate_exact_size(egui::vec2(pill_w, theme::TOOLBAR_PILL_H), Sense::hover());
             if let Some((text, environment)) = &pill {
@@ -291,7 +300,7 @@ impl TableXApp {
                     ui.visuals().dark_mode,
                 );
             }
-            ui.add_space(theme::TOOLBAR_PILL_GAP);
+            ui.add_space(theme::toolbar_pill_leading());
             if widgets::toolbar_icon(ui, Icon::BarChart, "Metrics", false).clicked() {
                 metrics = true;
             }
@@ -301,6 +310,7 @@ impl TableXApp {
             if widgets::toolbar_icon(ui, Icon::Search, "Open Anything", false).clicked() {
                 open_anything = true;
             }
+            ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             let more = widgets::toolbar_icon(ui, Icon::More, "More", false);
             egui::Popup::menu(&more)
                 .align(egui::RectAlign::BOTTOM_END)
@@ -335,7 +345,7 @@ impl TableXApp {
                         toggle_theme = true;
                     }
                 });
-            ui.add_space(theme::TOOLBAR_ICON_GAP);
+            ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             if widgets::panel_toggle(ui, Icon::SidebarLeft, "Toggle sidebar", sidebar).clicked() {
                 sidebar = !sidebar;
             }
@@ -394,6 +404,9 @@ impl TableXApp {
         }
         if open_anything {
             self.apply_menu(super::menu::MenuAction::OpenAnything);
+        }
+        if new_sql {
+            self.new_query();
         }
         match overflow {
             OverflowAction::None => {}
@@ -2160,7 +2173,9 @@ impl TableXApp {
             });
             let (draft, hint, copy, mut dirty) = match agreed {
                 Some(table_sql::Consensus::Same(value)) => {
-                    let dirty = rows.iter().any(|row| field_is_dirty(tab, base, *row, &column.name));
+                    let dirty = rows
+                        .iter()
+                        .any(|row| field_is_dirty(tab, base, *row, &column.name));
                     let copy = match &value {
                         table_sql::PendingValue::Null => "NULL".into(),
                         other => table_sql::pending_display(other),
@@ -2175,7 +2190,8 @@ impl TableXApp {
                     String::new(),
                     "(multiple values)".into(),
                     "(multiple values)".into(),
-                    rows.iter().any(|row| field_is_dirty(tab, base, *row, &column.name)),
+                    rows.iter()
+                        .any(|row| field_is_dirty(tab, base, *row, &column.name)),
                 ),
             };
             let draft = if let Some(edit) = live {
@@ -2699,8 +2715,7 @@ impl TableXApp {
                     }
                 };
                 let edit_id = ui.make_persistent_id(("sql-body", tab_id));
-                let punched =
-                    crate::edit_keys::punch(ui.ctx(), edit_id, &mut self.tabs[index].sql);
+                let punched = crate::edit_keys::punch(ui.ctx(), edit_id, &mut self.tabs[index].sql);
                 let edited = egui::TextEdit::multiline(&mut self.tabs[index].sql)
                     .id(edit_id)
                     .code_editor()
@@ -2713,12 +2728,7 @@ impl TableXApp {
                     .desired_width(ui.available_width().max(520.0))
                     .layouter(&mut layouter)
                     .show(ui);
-                crate::edit_keys::finish(
-                    ui.ctx(),
-                    edit_id,
-                    edited.response.has_focus(),
-                    punched,
-                );
+                crate::edit_keys::finish(ui.ctx(), edit_id, edited.response.has_focus(), punched);
                 if let Some(index_at) = punched {
                     self.tabs[index].cursor = index_at;
                 } else if let Some(range) = edited.cursor_range {
@@ -2873,7 +2883,10 @@ impl TableXApp {
             let base = result.rows.len();
             for (offset, map) in self.tabs[index].pending_inserts.iter().enumerate() {
                 for name in map.keys() {
-                    if let Some(column) = result.columns.iter().position(|column| &column.name == name)
+                    if let Some(column) = result
+                        .columns
+                        .iter()
+                        .position(|column| &column.name == name)
                     {
                         dirty.insert((base + offset, column));
                     }

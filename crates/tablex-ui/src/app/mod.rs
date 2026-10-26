@@ -2402,7 +2402,10 @@ impl TableXApp {
             return;
         }
         let needs_pk = !self.tabs[index].pending_deletes.is_empty()
-            || self.tabs[index].pending.values().any(|cells| !cells.is_empty());
+            || self.tabs[index]
+                .pending
+                .values()
+                .any(|cells| !cells.is_empty());
         if needs_pk && !self.tabs[index].pk_known {
             self.push_toast("Still reading the primary key for this table.");
             return;
@@ -2657,8 +2660,7 @@ impl TableXApp {
             &self.tabs[index].pending_inserts,
         );
         let base_rows: Vec<usize> = rows.iter().copied().filter(|row| *row < base).collect();
-        let before =
-            pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
+        let before = pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
         for &row in rows {
             if row >= base {
                 let insert_at = row - base;
@@ -2958,7 +2960,7 @@ impl TableXApp {
         }
         frame.set_traffic_lights_position(
             &self.ctx,
-            egui::Rangef::new(0.0, crate::theme::TOOLBAR_H),
+            egui::Rangef::new(0.0, crate::theme::toolbar_height()),
             crate::theme::TOOLBAR_TRAFFIC_LEFT,
         );
     }

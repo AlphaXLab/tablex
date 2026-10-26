@@ -45,19 +45,15 @@ pub fn icon_button(
     response.on_hover_text(tip)
 }
 
-/// TablePlus-style toolbar glyph: ~17 pt Lucide in a ~28 pt hit target, muted, no chip.
-pub fn toolbar_icon(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    tip: &str,
-    active: bool,
-) -> egui::Response {
+/// TablePlus-style toolbar glyph: ~17 pt Lucide in a ~28 pt hit target.
+pub fn toolbar_icon(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> egui::Response {
     let size = theme::TOOLBAR_ICON;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    toolbar_hit_background(ui, rect, &response);
     let pal = colors(ui);
     let color = if active {
         pal.accent
-    } else if response.hovered() || response.highlighted() {
+    } else if toolbar_hot(&response) {
         pal.text
     } else {
         pal.text_faint
@@ -69,14 +65,49 @@ pub fn toolbar_icon(
     response.on_hover_text(tip)
 }
 
+/// "SQL" is its own toolbar button: semibold text centered in the same 28 pt target.
+pub fn toolbar_sql(ui: &mut egui::Ui, tip: &str) -> egui::Response {
+    let size = theme::TOOLBAR_ICON;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    toolbar_hit_background(ui, rect, &response);
+    let pal = colors(ui);
+    let color = if toolbar_hot(&response) {
+        pal.text
+    } else {
+        pal.text_faint
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "SQL",
+        theme::semi(theme::TOOLBAR_SQL_FONT),
+        color,
+    );
+    response.on_hover_text(tip)
+}
+
+fn toolbar_hot(response: &egui::Response) -> bool {
+    response.hovered() || response.highlighted() || response.is_pointer_button_down_on()
+}
+
+fn toolbar_hit_background(ui: &egui::Ui, rect: Rect, response: &egui::Response) {
+    if !toolbar_hot(response) {
+        return;
+    }
+    let pal = colors(ui);
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), pal.hover);
+}
+
 /// Panel toggles: outline glyphs only — accent when the panel is shown, muted when hidden.
 pub fn panel_toggle(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> egui::Response {
     let size = theme::TOOLBAR_ICON;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    toolbar_hit_background(ui, rect, &response);
     let pal = colors(ui);
     let color = if active {
         pal.accent
-    } else if response.hovered() {
+    } else if toolbar_hot(&response) {
         pal.text
     } else {
         pal.text_faint
@@ -199,11 +230,7 @@ fn brand_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
         Ok(icon) => egui::ColorImage::from(&icon),
         Err(_) => egui::ColorImage::new([1, 1], vec![theme::hex(0x2dd4bf)]),
     };
-    let tex = ctx.load_texture(
-        "tablex-brand-logo",
-        image,
-        egui::TextureOptions::LINEAR,
-    );
+    let tex = ctx.load_texture("tablex-brand-logo", image, egui::TextureOptions::LINEAR);
     ctx.data_mut(|data| data.insert_temp(key, tex.clone()));
     tex
 }
@@ -275,13 +302,8 @@ pub fn success_banner(ui: &mut egui::Ui, title: &str, detail: &str) {
         .show(ui, |ui| {
             ui.set_max_width(max_w);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new(title)
-                        .color(pal.ok)
-                        .strong()
-                        .size(13.0),
-                )
-                .wrap(),
+                egui::Label::new(egui::RichText::new(title).color(pal.ok).strong().size(13.0))
+                    .wrap(),
             );
             if !detail.is_empty() {
                 ui.add_space(2.0);
