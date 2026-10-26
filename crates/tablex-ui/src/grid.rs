@@ -67,6 +67,8 @@ pub struct GridOutput {
     pub started_edit: Option<(usize, usize, String)>,
     pub edit_commit: bool,
     pub edit_cancel: bool,
+    /// `(row delta, column delta)` after Tab / Enter. `None` when focus left the cell.
+    pub edit_move: Option<(i32, i32)>,
     pub value_action: Option<CellValueAction>,
 }
 
@@ -100,6 +102,7 @@ pub fn data_grid(
             started_edit: None,
             edit_commit: false,
             edit_cancel: false,
+            edit_move: None,
             value_action: None,
         };
     }
@@ -117,6 +120,7 @@ pub fn data_grid(
             started_edit: None,
             edit_commit: false,
             edit_cancel: false,
+            edit_move: None,
             value_action: None,
         };
     }
@@ -138,6 +142,7 @@ pub fn data_grid(
     let mut started_edit = None;
     let mut edit_commit = false;
     let mut edit_cancel = false;
+    let mut edit_move = None;
     let mut value_action = None;
     let mut body_ui = ui.new_child(
         UiBuilder::new()
@@ -186,6 +191,9 @@ pub fn data_grid(
         })
         .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
         .show_viewport(&mut body_ui, |ui, viewport| {
+            // Theme item spacing would insert a gap under every row and
+            // stretch the 24 pt pitch TablePlus uses.
+            ui.spacing_mut().item_spacing.y = 0.0;
             body_scroll_x = sticky_header_scroll_x(viewport);
             let rows = body_rows(
                 ui,
@@ -211,6 +219,7 @@ pub fn data_grid(
             started_edit = rows.started_edit;
             edit_commit = rows.edit_commit;
             edit_cancel = rows.edit_cancel;
+            edit_move = rows.edit_move;
             value_action = rows.value_action;
             extend_sheet(ui, &widths, viewport.height(), row_count, pal);
         });
@@ -238,6 +247,7 @@ pub fn data_grid(
         started_edit,
         edit_commit,
         edit_cancel,
+        edit_move,
         value_action,
     }
 }
@@ -527,6 +537,7 @@ struct RowPick {
     started_edit: Option<(usize, usize, String)>,
     edit_commit: bool,
     edit_cancel: bool,
+    edit_move: Option<(i32, i32)>,
     value_action: Option<CellValueAction>,
 }
 
@@ -556,6 +567,7 @@ fn body_rows(
         started_edit: None,
         edit_commit: false,
         edit_cancel: false,
+        edit_move: None,
         value_action: None,
     };
     let base_len = result.rows.len();
@@ -651,11 +663,7 @@ fn body_rows(
                 pal.ok,
             );
         }
-        ui.painter().hline(
-            Rangef::new(rect.left(), rect.right()),
-            rect.bottom() - 0.5,
-            Stroke::new(1.0, pal.grid_line),
-        );
+        // TablePlus separates rows by the zebra fill, not a stroke on every row.
         paint_column_separators(
             ui.painter(),
             rect.min.x,
@@ -696,8 +704,23 @@ fn body_rows(
                     let mut child = ui.new_child(
                         UiBuilder::new().max_rect(cell_rect.shrink2(egui::vec2(4.0, 3.0))),
                     );
-                    let edit_id = child.make_persistent_id(("grid-edit", tab_id, row_index, col_index));
+                    let edit_id =
+                        child.make_persistent_id(("grid-edit", tab_id, row_index, col_index));
                     let punched = crate::edit_keys::punch(child.ctx(), edit_id, &mut edit.text);
+                    // TextEdit eats Tab and Enter. Read them first so Tab/Shift+Tab
+                    // moves across columns and Enter/Shift+Enter moves across rows.
+                    let shift = child.input(|input| input.modifiers.shift);
+                    let escape = child.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    });
+                    let tab = child.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)
+                            || input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                    });
+                    let enter = child.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)
+                            || input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    });
                     let field = child.add(
                         egui::TextEdit::singleline(&mut edit.text)
                             .font(egui::FontId::monospace(12.0))
@@ -709,8 +732,14 @@ fn body_rows(
                         field.request_focus();
                         edit.focus = false;
                     }
-                    if child.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    if escape {
                         pick.edit_cancel = true;
+                    } else if tab {
+                        pick.edit_commit = true;
+                        pick.edit_move = Some((0, if shift { -1 } else { 1 }));
+                    } else if enter {
+                        pick.edit_commit = true;
+                        pick.edit_move = Some((if shift { -1 } else { 1 }, 0));
                     } else if field.lost_focus() {
                         pick.edit_commit = true;
                     }

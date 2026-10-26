@@ -2,9 +2,7 @@
 //!
 //! Generators quote identifiers for the engine. Callers log anything they execute.
 
-use tablex_core::{
-    qualified_name, quote_ident, CellValue, EngineKind, RelationKind, ResultSet,
-};
+use tablex_core::{qualified_name, quote_ident, CellValue, EngineKind, RelationKind, ResultSet};
 
 use super::sql_literal;
 
@@ -267,7 +265,10 @@ pub(super) fn create_script(
     if !keys.is_empty() {
         lines.push(format!("    PRIMARY KEY ({})", keys.join(", ")));
     }
-    Ok(format!("CREATE TABLE {qualified} (\n{}\n);", lines.join(",\n")))
+    Ok(format!(
+        "CREATE TABLE {qualified} (\n{}\n);",
+        lines.join(",\n")
+    ))
 }
 
 pub(super) fn laravel_migration(table: &str, columns: &[ColumnDef]) -> String {
@@ -331,11 +332,11 @@ pub(super) fn clone_script(
         EngineKind::Mysql => format!("CREATE TABLE {new} LIKE {old};"),
         EngineKind::Postgres => format!("CREATE TABLE {new} (LIKE {old} INCLUDING ALL);"),
         EngineKind::Sqlite => format!("CREATE TABLE {new} AS SELECT * FROM {old} WHERE 0;"),
-        EngineKind::SqlServer => format!(
-            "SELECT * INTO {new} FROM {old} WHERE 1 = 0;"
-        ),
+        EngineKind::SqlServer => format!("SELECT * INTO {new} FROM {old} WHERE 1 = 0;"),
         EngineKind::Redis => {
-            return Err(tablex_core::Error::msg("Redis does not support cloning tables"));
+            return Err(tablex_core::Error::msg(
+                "Redis does not support cloning tables",
+            ));
         }
     };
     if include_data {
@@ -362,7 +363,11 @@ impl Default for CsvOptions {
     }
 }
 
-pub(super) fn csv_export(columns: &[String], rows: &[Vec<CellValue>], options: &CsvOptions) -> String {
+pub(super) fn csv_export(
+    columns: &[String],
+    rows: &[Vec<CellValue>],
+    options: &CsvOptions,
+) -> String {
     let delimiter = csv_delimiter(&options.delimiter);
     let mut out = String::new();
     if options.header {
@@ -699,7 +704,10 @@ fn laravel_type(column: &ColumnDef, name: &str, lower: &str) -> Option<String> {
         }
         return Some(format!("$table->decimal({name})"));
     }
-    if lower.contains("char") || lower.contains("text") || lower.contains("string") || lower.contains("clob")
+    if lower.contains("char")
+        || lower.contains("text")
+        || lower.contains("string")
+        || lower.contains("clob")
     {
         if let Some(len) = char_len(lower) {
             return Some(format!("$table->string({name}, {len})"));
@@ -745,7 +753,11 @@ fn php_default(raw: &str) -> String {
     if raw == "0" || raw == "1" {
         return raw.to_string();
     }
-    if raw.chars().all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '-') && !raw.is_empty() {
+    if raw
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '-')
+        && !raw.is_empty()
+    {
         return raw.to_string();
     }
     if lower.contains("current_timestamp")
@@ -753,7 +765,10 @@ fn php_default(raw: &str) -> String {
         || lower.starts_with("nextval")
         || lower.contains("::")
     {
-        return format!("DB::raw('{}')", raw.replace('\\', "\\\\").replace('\'', "\\'"));
+        return format!(
+            "DB::raw('{}')",
+            raw.replace('\\', "\\\\").replace('\'', "\\'")
+        );
     }
     if let Some(inner) = strip_sql_quotes(raw) {
         return php_quote(&inner);
@@ -810,7 +825,14 @@ mod tests {
     #[test]
     fn sqlite_scripts_quote_and_skip_truncate() {
         assert_eq!(
-            drop_script(EngineKind::Sqlite, "main", "customers", RelationKind::Table, true).unwrap(),
+            drop_script(
+                EngineKind::Sqlite,
+                "main",
+                "customers",
+                RelationKind::Table,
+                true
+            )
+            .unwrap(),
             "DROP TABLE \"customers\";"
         );
         assert_eq!(
@@ -842,13 +864,30 @@ mod tests {
             DdlSource::Reconstruct => panic!("attached schema still has sqlite_master"),
         }
         let catalog = column_catalog_sql(EngineKind::Sqlite, "main", "customers").unwrap();
-        assert!(catalog.contains("pragma_table_info('customers')"), "{catalog}");
+        assert!(
+            catalog.contains("pragma_table_info('customers')"),
+            "{catalog}"
+        );
         assert_eq!(
-            clone_script(EngineKind::Sqlite, "main", "customers", "customers_copy", false).unwrap(),
+            clone_script(
+                EngineKind::Sqlite,
+                "main",
+                "customers",
+                "customers_copy",
+                false
+            )
+            .unwrap(),
             "CREATE TABLE \"customers_copy\" AS SELECT * FROM \"customers\" WHERE 0;"
         );
         assert_eq!(
-            clone_script(EngineKind::Sqlite, "main", "customers", "customers_copy", true).unwrap(),
+            clone_script(
+                EngineKind::Sqlite,
+                "main",
+                "customers",
+                "customers_copy",
+                true
+            )
+            .unwrap(),
             "CREATE TABLE \"customers_copy\" AS SELECT * FROM \"customers\" WHERE 0;\n\
              INSERT INTO \"customers_copy\" SELECT * FROM \"customers\";"
         );
@@ -857,7 +896,14 @@ mod tests {
     #[test]
     fn mysql_scripts_use_backticks_and_show_create() {
         assert_eq!(
-            drop_script(EngineKind::Mysql, "shop", "orders", RelationKind::Table, true).unwrap(),
+            drop_script(
+                EngineKind::Mysql,
+                "shop",
+                "orders",
+                RelationKind::Table,
+                true
+            )
+            .unwrap(),
             "DROP TABLE `shop`.`orders`;"
         );
         assert_eq!(
@@ -868,7 +914,12 @@ mod tests {
             DdlSource::Query(sql) => assert_eq!(sql, "SHOW CREATE TABLE `shop`.`orders`"),
             DdlSource::Reconstruct => panic!("mysql uses SHOW CREATE TABLE"),
         }
-        match ddl_source(EngineKind::Mysql, "shop", "customer_orders", RelationKind::View) {
+        match ddl_source(
+            EngineKind::Mysql,
+            "shop",
+            "customer_orders",
+            RelationKind::View,
+        ) {
             DdlSource::Query(sql) => assert_eq!(sql, "SHOW CREATE VIEW `shop`.`customer_orders`"),
             DdlSource::Reconstruct => panic!("mysql views use SHOW CREATE VIEW"),
         }
@@ -885,11 +936,25 @@ mod tests {
     #[test]
     fn postgres_scripts_reconstruct_and_cascade() {
         assert_eq!(
-            drop_script(EngineKind::Postgres, "public", "brands", RelationKind::Table, false).unwrap(),
+            drop_script(
+                EngineKind::Postgres,
+                "public",
+                "brands",
+                RelationKind::Table,
+                false
+            )
+            .unwrap(),
             "DROP TABLE \"public\".\"brands\";"
         );
         assert_eq!(
-            drop_script(EngineKind::Postgres, "public", "brands", RelationKind::Table, true).unwrap(),
+            drop_script(
+                EngineKind::Postgres,
+                "public",
+                "brands",
+                RelationKind::Table,
+                true
+            )
+            .unwrap(),
             "DROP TABLE \"public\".\"brands\" CASCADE;"
         );
         assert_eq!(
@@ -901,13 +966,26 @@ mod tests {
             "TRUNCATE TABLE \"public\".\"brands\" CASCADE;"
         );
         assert!(matches!(
-            ddl_source(EngineKind::Postgres, "public", "brands", RelationKind::Table),
+            ddl_source(
+                EngineKind::Postgres,
+                "public",
+                "brands",
+                RelationKind::Table
+            ),
             DdlSource::Reconstruct
         ));
-        match ddl_source(EngineKind::Postgres, "public", "customer_orders", RelationKind::View) {
+        match ddl_source(
+            EngineKind::Postgres,
+            "public",
+            "customer_orders",
+            RelationKind::View,
+        ) {
             DdlSource::Query(sql) => {
                 assert!(sql.contains("pg_get_viewdef"), "{sql}");
-                assert!(sql.contains("CREATE OR REPLACE VIEW \"public\".\"customer_orders\""), "{sql}");
+                assert!(
+                    sql.contains("CREATE OR REPLACE VIEW \"public\".\"customer_orders\""),
+                    "{sql}"
+                );
             }
             DdlSource::Reconstruct => panic!("postgres views use pg_get_viewdef"),
         }
@@ -916,7 +994,14 @@ mod tests {
         assert!(catalog.contains("PRIMARY KEY"), "{catalog}");
         assert!(catalog.contains("table_schema = 'public'"), "{catalog}");
         assert_eq!(
-            clone_script(EngineKind::Postgres, "public", "brands", "brands_copy", false).unwrap(),
+            clone_script(
+                EngineKind::Postgres,
+                "public",
+                "brands",
+                "brands_copy",
+                false
+            )
+            .unwrap(),
             "CREATE TABLE \"public\".\"brands_copy\" (LIKE \"public\".\"brands\" INCLUDING ALL);"
         );
     }
@@ -978,7 +1063,10 @@ mod tests {
         let php = laravel_migration("widgets", &extra);
         assert!(php.contains("$table->bigInteger('id');"), "{php}");
         assert!(php.contains("$table->integer('qty')->nullable();"), "{php}");
-        assert!(php.contains("$table->boolean('flag')->default(true);"), "{php}");
+        assert!(
+            php.contains("$table->boolean('flag')->default(true);"),
+            "{php}"
+        );
         assert!(
             php.contains(
                 "$table->timestamp('updated_at')->nullable()->default(DB::raw('CURRENT_TIMESTAMP'));"
@@ -995,7 +1083,10 @@ mod tests {
 
     #[test]
     fn pinned_names_sort_ahead_of_the_rest() {
-        let pins = vec![("main".into(), "orders".into()), ("main".into(), "customers".into())];
+        let pins = vec![
+            ("main".into(), "orders".into()),
+            ("main".into(), "customers".into()),
+        ];
         let mut rows = vec!["customers", "orders", "notes"];
         rows.sort_by_key(|name| pin_order("main", name, &pins));
         assert_eq!(rows, ["orders", "customers", "notes"]);
@@ -1005,11 +1096,26 @@ mod tests {
     fn catalog_rows_become_column_defs() {
         let result = ResultSet {
             columns: vec![
-                ColumnInfo { name: "column_name".into(), type_name: "text".into() },
-                ColumnInfo { name: "column_type".into(), type_name: "text".into() },
-                ColumnInfo { name: "is_nullable".into(), type_name: "text".into() },
-                ColumnInfo { name: "column_key".into(), type_name: "text".into() },
-                ColumnInfo { name: "column_default".into(), type_name: "text".into() },
+                ColumnInfo {
+                    name: "column_name".into(),
+                    type_name: "text".into(),
+                },
+                ColumnInfo {
+                    name: "column_type".into(),
+                    type_name: "text".into(),
+                },
+                ColumnInfo {
+                    name: "is_nullable".into(),
+                    type_name: "text".into(),
+                },
+                ColumnInfo {
+                    name: "column_key".into(),
+                    type_name: "text".into(),
+                },
+                ColumnInfo {
+                    name: "column_default".into(),
+                    type_name: "text".into(),
+                },
             ],
             rows: vec![vec![
                 CellValue::Text("id".into()),
@@ -1031,7 +1137,10 @@ mod tests {
     fn csv_and_inserts_quote_text_and_nulls() {
         let columns = vec!["id".into(), "name".into()];
         let rows = vec![
-            vec![CellValue::Text("1".into()), CellValue::Text("Ada, Lovelace".into())],
+            vec![
+                CellValue::Text("1".into()),
+                CellValue::Text("Ada, Lovelace".into()),
+            ],
             vec![CellValue::Text("2".into()), CellValue::Null],
         ];
         assert_eq!(
@@ -1044,7 +1153,10 @@ mod tests {
             null_as: "\\N".into(),
         };
         let semi = vec![
-            vec![CellValue::Text("1".into()), CellValue::Text("Ada; Lovelace".into())],
+            vec![
+                CellValue::Text("1".into()),
+                CellValue::Text("Ada; Lovelace".into()),
+            ],
             vec![CellValue::Text("2".into()), CellValue::Null],
         ];
         assert_eq!(
@@ -1067,7 +1179,10 @@ mod tests {
             col("name", "text", true, false, None),
             col("city", "text", true, false, None),
         ];
-        let rows = vec![vec![CellValue::Text("1".into()), CellValue::Text("Ada".into())]];
+        let rows = vec![vec![
+            CellValue::Text("1".into()),
+            CellValue::Text("Ada".into()),
+        ]];
         let data_only = export_sql(
             EngineKind::Sqlite,
             "main",
@@ -1079,7 +1194,10 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(data_only.starts_with("INSERT INTO \"customers\""), "{data_only}");
+        assert!(
+            data_only.starts_with("INSERT INTO \"customers\""),
+            "{data_only}"
+        );
         assert!(!data_only.contains("CREATE TABLE"));
         let both = export_sql(
             EngineKind::Sqlite,
@@ -1094,7 +1212,10 @@ mod tests {
         .unwrap();
         assert!(both.contains("CREATE TABLE \"customers\""), "{both}");
         assert!(!both.contains("\"city\""), "{both}");
-        assert!(both.contains("INSERT INTO \"customers\" (\"id\", \"name\")"), "{both}");
+        assert!(
+            both.contains("INSERT INTO \"customers\" (\"id\", \"name\")"),
+            "{both}"
+        );
         let structure = export_sql(
             EngineKind::Postgres,
             "public",
@@ -1106,7 +1227,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(structure.contains("CREATE TABLE \"public\".\"customers\""), "{structure}");
+        assert!(
+            structure.contains("CREATE TABLE \"public\".\"customers\""),
+            "{structure}"
+        );
         assert!(structure.contains("\"city\" text"), "{structure}");
         assert!(!structure.contains("INSERT"), "{structure}");
     }

@@ -127,6 +127,7 @@ pub(super) fn workspace_menu(
                     Some(cmd_shift(Key::O)),
                     MenuAction::NewSql,
                 ),
+                item("New SQL Query", Some(cmd(Key::E)), MenuAction::NewSql),
                 MenuNode::Separator,
                 item("Backup…", None, MenuAction::Backup),
                 item("Restore…", None, MenuAction::Restore),
@@ -188,6 +189,8 @@ pub(super) fn workspace_menu(
                 MenuNode::Separator,
                 item("Cut", Some(cmd(Key::X)), MenuAction::Cut),
                 item("Copy", Some(cmd(Key::C)), MenuAction::Copy),
+                item("Copy as CSV", None, MenuAction::CopyCsv),
+                item("Copy as SQL INSERT", None, MenuAction::CopySql),
                 item(
                     "Copy Selected Cells",
                     Some(cmd_shift(Key::C)),

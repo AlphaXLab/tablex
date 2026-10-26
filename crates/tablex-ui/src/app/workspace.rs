@@ -2649,7 +2649,13 @@ impl TableXApp {
     fn sql_editor(&mut self, ui: &mut egui::Ui, index: usize, highlight: bool) {
         let pal = theme::palette(ui.visuals().dark_mode);
         let tab_id = self.tabs[index].id;
-        let rect = ui.max_rect();
+        let full = ui.max_rect();
+        let find_h = if self.find_open { 32.0 } else { 0.0 };
+        if self.find_open {
+            let bar = Rect::from_min_size(full.min, egui::vec2(full.width(), find_h));
+            self.paint_sql_find_bar(ui, bar);
+        }
+        let rect = Rect::from_min_max(egui::pos2(full.min.x, full.min.y + find_h), full.max);
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, pal.canvas);
         let gutter_w = 46.0;
@@ -2715,6 +2721,17 @@ impl TableXApp {
                     }
                 };
                 let edit_id = ui.make_persistent_id(("sql-body", tab_id));
+                let jumped = self.find_jump.is_some();
+                if let Some((start, end)) = self.find_jump.take() {
+                    let mut state =
+                        egui::text_edit::TextEditState::load(ui.ctx(), edit_id).unwrap_or_default();
+                    let range = egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(start),
+                        egui::text::CCursor::new(end),
+                    );
+                    state.cursor.set_char_range(Some(range));
+                    state.store(ui.ctx(), edit_id);
+                }
                 let punched = crate::edit_keys::punch(ui.ctx(), edit_id, &mut self.tabs[index].sql);
                 let edited = egui::TextEdit::multiline(&mut self.tabs[index].sql)
                     .id(edit_id)
@@ -2728,6 +2745,9 @@ impl TableXApp {
                     .desired_width(ui.available_width().max(520.0))
                     .layouter(&mut layouter)
                     .show(ui);
+                if jumped {
+                    edited.response.request_focus();
+                }
                 crate::edit_keys::finish(ui.ctx(), edit_id, edited.response.has_focus(), punched);
                 if let Some(index_at) = punched {
                     self.tabs[index].cursor = index_at;
@@ -2855,6 +2875,7 @@ impl TableXApp {
         let mut started_edit = None;
         let mut edit_commit = false;
         let mut edit_cancel = false;
+        let mut edit_move = None;
         let mut value_action = None;
 
         let (dirty, overlay) =
@@ -2922,6 +2943,7 @@ impl TableXApp {
             started_edit = output.started_edit;
             edit_commit = output.edit_commit;
             edit_cancel = output.edit_cancel;
+            edit_move = output.edit_move;
             value_action = output.value_action;
         } else if loading {
             let mut child = ui.new_child(UiBuilder::new().max_rect(grid_rect));
@@ -3020,6 +3042,8 @@ impl TableXApp {
                             egui::ComboBox::from_id_salt(("filter-op", tab_id, row_index))
                                 .selected_text(filter.op.label())
                                 .width(110.0)
+                                // Default combo height clips the last operator (Raw SQL).
+                                .height(280.0)
                                 .show_ui(ui, |ui| {
                                     for op in FilterOp::ALL {
                                         ui.selectable_value(&mut filter.op, op, op.label());
@@ -3235,6 +3259,8 @@ impl TableXApp {
         }
 
         let mut reload = false;
+        let mut leaving_data = false;
+        let mut returning_data = false;
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.filters = filters.clone();
             tab.filters_open = filters_open;
@@ -3245,6 +3271,8 @@ impl TableXApp {
             tab.offset_draft = offset_draft.clone();
             if let Some(next_mode) = mode_pick.or(structure_pick) {
                 if next_mode != tab.mode {
+                    leaving_data = tab.mode == TableMode::Data && next_mode != TableMode::Data;
+                    returning_data = next_mode == TableMode::Data && tab.mode != TableMode::Data;
                     tab.mode = next_mode;
                     reload = true;
                 }
@@ -3252,7 +3280,10 @@ impl TableXApp {
             if apply_filters {
                 tab.applied_filters = filters
                     .into_iter()
-                    .filter(|filter| filter.on && !filter.column.trim().is_empty())
+                    .filter(|filter| {
+                        filter.on
+                            && (filter.op == FilterOp::Raw || !filter.column.trim().is_empty())
+                    })
                     .collect();
                 tab.offset = 0;
                 reload = true;
@@ -3281,12 +3312,41 @@ impl TableXApp {
             grid_edit = None;
         } else if edit_commit {
             if let Some(edit) = grid_edit.take() {
+                let tab_id = edit.tab_id;
+                let row = edit.row as i32;
+                let column = edit.column as i32;
                 self.write_cell(
                     edit.tab_id,
                     edit.row,
                     edit.column,
                     table_sql::PendingValue::Text(edit.text),
                 );
+                if let Some((row_delta, col_delta)) = edit_move {
+                    if let Some(tab) = self.tabs.get(index) {
+                        if let Some(result) = tab.result.as_ref() {
+                            let cols = result.columns.len() as i32;
+                            let rows = (result.rows.len() + tab.pending_inserts.len()) as i32;
+                            if cols > 0 && rows > 0 {
+                                let (next_row, next_col) =
+                                    next_cell(row, column, row_delta, col_delta, rows, cols);
+                                if next_row != row || next_col != column {
+                                    let text = super::edit_actions::grid_cell_text(
+                                        tab,
+                                        next_row as usize,
+                                        next_col as usize,
+                                    );
+                                    grid_edit = Some(grid::GridEdit {
+                                        tab_id,
+                                        row: next_row as usize,
+                                        column: next_col as usize,
+                                        text,
+                                        focus: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if let Some((row, column, text)) = started_edit {
@@ -3371,19 +3431,14 @@ impl TableXApp {
             }
         }
         if add_clicked {
-            if mode == TableMode::Data && !is_redis {
-                self.stage_insert_row();
-            } else {
-                self.push_toast(match mode {
-                    TableMode::Data => "Adding rows is not available for this engine.",
-                    TableMode::Structure => {
-                        "Adding columns is not in this version yet. TODO: alter the table on commit."
-                    }
-                    TableMode::Index => {
-                        "Adding indexes is not in this version yet. TODO: create the index on commit."
-                    }
-                });
-            }
+            self.stage_insert_row();
+        }
+        if leaving_data {
+            self.flush_grid_edit();
+            self.stash_data_edits(index);
+        }
+        if returning_data {
+            self.tabs[index].restore_held = self.tabs[index].held_edits.is_some();
         }
         if reload {
             self.reload_table(index);
@@ -4075,7 +4130,7 @@ fn menu_row(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
     if !enabled {
         let pal = theme::palette(ui.visuals().dark_mode);
         let width = ui.available_width().max(220.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::hover());
         ui.painter().text(
             rect.left_center() + egui::vec2(10.0, 0.0),
             Align2::LEFT_CENTER,
@@ -4179,7 +4234,7 @@ enum OverflowAction {
 fn overflow_row(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let pal = theme::palette(ui.visuals().dark_mode);
     let width = ui.available_width().max(240.0);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::click());
     if response.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), pal.accent);
@@ -4538,6 +4593,32 @@ fn small_mark(ui: &mut egui::Ui, label: &str) -> egui::Response {
         pal.text_muted,
     );
     response
+}
+
+fn next_cell(
+    row: i32,
+    column: i32,
+    row_delta: i32,
+    col_delta: i32,
+    rows: i32,
+    cols: i32,
+) -> (i32, i32) {
+    if cols <= 0 || rows <= 0 {
+        return (row, column);
+    }
+    let mut next_row = row + row_delta;
+    let mut next_col = column + col_delta;
+    if col_delta > 0 && next_col >= cols {
+        next_col = 0;
+        next_row += 1;
+    } else if col_delta < 0 && next_col < 0 {
+        next_col = cols - 1;
+        next_row -= 1;
+    }
+    if next_row < 0 || next_row >= rows || next_col < 0 || next_col >= cols {
+        return (row, column);
+    }
+    (next_row, next_col)
 }
 
 fn parse_page(limit: &str, offset: &str) -> Result<(u64, u64), String> {
@@ -5091,7 +5172,7 @@ fn export_shortcut() -> &'static str {
 fn submenu_row(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let pal = theme::palette(ui.visuals().dark_mode);
     let width = ui.available_width().max(240.0);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::click());
     if response.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), pal.accent);
@@ -5126,7 +5207,7 @@ fn menu_row_hint(ui: &mut egui::Ui, label: &str, hint: &str, enabled: bool) -> b
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), sense);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 22.0), sense);
     let hot = enabled && response.hovered();
     if hot {
         ui.painter()
@@ -5215,7 +5296,7 @@ fn relation_row(
 ) -> egui::Response {
     let pal = theme::palette(ui.visuals().dark_mode);
     let (rect, mut response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::click());
     let bg = if selected {
         pal.selection
     } else if response.hovered() {
@@ -5745,7 +5826,7 @@ fn schema_picker_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::
 fn schema_menu_row(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
     let pal = theme::palette(ui.visuals().dark_mode);
     let width = ui.available_width().max(160.0);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::click());
     let hot = response.hovered();
     if hot {
         ui.painter()

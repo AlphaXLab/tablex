@@ -1,0 +1,961 @@
+//! Grid clipboard, row duplicate, SQL find, and the structure-change preview.
+
+use std::collections::{HashMap, HashSet};
+
+use eframe::egui;
+use tablex_core::{CellValue, EngineKind};
+
+use super::pending_history::{self, PendingHistory};
+use super::scripts::{self, CsvOptions};
+use super::table_sql::{self, PendingValue, SchemaChange};
+use super::{Tab, TableMode, TableXApp};
+
+#[derive(Clone, Debug)]
+pub(super) struct HeldEdits {
+    pub pending: HashMap<usize, HashMap<String, PendingValue>>,
+    pub pending_deletes: HashSet<usize>,
+    pub pending_inserts: Vec<HashMap<String, PendingValue>>,
+    pub pending_history: PendingHistory,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SchemaKind {
+    AddColumn,
+    RenameColumn,
+    DropColumn,
+    AddIndex,
+    DropIndex,
+}
+
+impl SchemaKind {
+    const ALL: [SchemaKind; 5] = [
+        Self::AddColumn,
+        Self::RenameColumn,
+        Self::DropColumn,
+        Self::AddIndex,
+        Self::DropIndex,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::AddColumn => "Add column",
+            Self::RenameColumn => "Rename column",
+            Self::DropColumn => "Drop column",
+            Self::AddIndex => "Add index",
+            Self::DropIndex => "Drop index",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct SchemaEdit {
+    pub kind: SchemaKind,
+    pub name: String,
+    pub type_name: String,
+    pub extra: String,
+}
+
+enum GridCopy {
+    Tsv,
+    Csv,
+    Sql,
+}
+
+impl TableXApp {
+    pub(super) fn stash_data_edits(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if !super::tab_has_staged_edits(tab) {
+            return;
+        }
+        tab.held_edits = Some(HeldEdits {
+            pending: std::mem::take(&mut tab.pending),
+            pending_deletes: std::mem::take(&mut tab.pending_deletes),
+            pending_inserts: std::mem::take(&mut tab.pending_inserts),
+            pending_history: std::mem::take(&mut tab.pending_history),
+        });
+    }
+
+    pub(super) fn copy_selected_tsv(&mut self) {
+        self.copy_grid(GridCopy::Tsv);
+    }
+
+    pub(super) fn copy_selected_csv(&mut self) {
+        self.copy_grid(GridCopy::Csv);
+    }
+
+    pub(super) fn copy_selected_sql(&mut self) {
+        self.copy_grid(GridCopy::Sql);
+    }
+
+    fn copy_grid(&mut self, kind: GridCopy) {
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Select rows in a table to copy.");
+            return;
+        };
+        let Some((columns, rows)) = materialize_grid(&self.tabs[index]) else {
+            self.push_toast("Wait for the table to load.");
+            return;
+        };
+        let tab = &self.tabs[index];
+        let selected = self.selected_rows.get(&tab.id).cloned().unwrap_or_default();
+        if selected.is_empty() {
+            self.push_toast("Select a row to copy.");
+            return;
+        }
+        let picked: Vec<Vec<CellValue>> = selected
+            .iter()
+            .filter_map(|row| rows.get(*row).cloned())
+            .collect();
+        if picked.is_empty() {
+            self.push_toast("Select a row to copy.");
+            return;
+        }
+        let text = match kind {
+            GridCopy::Tsv => tsv_rows(&picked),
+            GridCopy::Csv => scripts::csv_export(
+                &columns,
+                &picked,
+                &CsvOptions {
+                    header: false,
+                    delimiter: ",".into(),
+                    null_as: "NULL".into(),
+                },
+            ),
+            GridCopy::Sql => {
+                let Some(connection_id) = tab.connection_id else {
+                    self.push_toast("Connect to a database before copying SQL.");
+                    return;
+                };
+                let engine = self
+                    .store
+                    .get(connection_id)
+                    .map(|config| config.engine)
+                    .unwrap_or(EngineKind::Sqlite);
+                match scripts::insert_script(engine, &tab.schema, &tab.table, &columns, &picked) {
+                    Ok(sql) => sql,
+                    Err(err) => {
+                        self.push_toast(err.to_string());
+                        return;
+                    }
+                }
+            }
+        };
+        self.ctx.copy_text(text);
+        let label = match kind {
+            GridCopy::Tsv => "TSV",
+            GridCopy::Csv => "CSV",
+            GridCopy::Sql => "SQL INSERT",
+        };
+        self.push_toast(format!(
+            "Copied {} row{} as {label}.",
+            picked.len(),
+            if picked.len() == 1 { "" } else { "s" }
+        ));
+    }
+
+    pub(super) fn select_all_rows(&mut self) {
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Open a table to select its rows.");
+            return;
+        };
+        let Some((_, rows)) = materialize_grid(&self.tabs[index]) else {
+            self.push_toast("Wait for the table to load.");
+            return;
+        };
+        if rows.is_empty() {
+            self.push_toast("This table has no rows to select.");
+            return;
+        }
+        let tab_id = self.tabs[index].id;
+        self.selection_anchor.insert(tab_id, 0);
+        self.selected_rows.insert(tab_id, (0..rows.len()).collect());
+        self.status = format!("Selected {} rows.", rows.len());
+    }
+
+    pub(super) fn duplicate_selected_rows(&mut self) {
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Open a table before duplicating rows.");
+            return;
+        };
+        if self.tabs[index].mode != TableMode::Data {
+            self.push_toast("Duplicate rows applies to the Data view.");
+            return;
+        }
+        if !self.tabs[index].pk_known {
+            self.push_toast("Still reading the primary key for this table.");
+            return;
+        }
+        let Some((columns, rows)) = materialize_grid(&self.tabs[index]) else {
+            self.push_toast("Wait for the table to load.");
+            return;
+        };
+        let tab_id = self.tabs[index].id;
+        let selected = self.selected_rows.get(&tab_id).cloned().unwrap_or_default();
+        if selected.is_empty() {
+            self.push_toast("Select a row to duplicate.");
+            return;
+        }
+        let base = self.tabs[index]
+            .result
+            .as_ref()
+            .map(|set| set.rows.len())
+            .unwrap_or(0);
+        let pk = self.tabs[index].pk_columns.clone();
+        let mut copies = Vec::new();
+        for row in &selected {
+            if *row >= base {
+                continue;
+            }
+            let Some(line) = rows.get(*row) else {
+                continue;
+            };
+            let mut map = HashMap::new();
+            for (column, name) in columns.iter().enumerate() {
+                if pk.iter().any(|key| key == name) {
+                    continue;
+                }
+                match line.get(column) {
+                    Some(CellValue::Text(text)) => {
+                        map.insert(name.clone(), PendingValue::Text(text.clone()));
+                    }
+                    _ => {
+                        map.insert(name.clone(), PendingValue::Null);
+                    }
+                }
+            }
+            copies.push(map);
+        }
+        if copies.is_empty() {
+            self.push_toast("Select a loaded row to duplicate.");
+            return;
+        }
+        let rows_before = pending_history::capture_rows(
+            &self.tabs[index].pending_deletes,
+            &self.tabs[index].pending_inserts,
+        );
+        self.tabs[index]
+            .pending_inserts
+            .extend(copies.iter().cloned());
+        let rows_after = pending_history::capture_rows(
+            &self.tabs[index].pending_deletes,
+            &self.tabs[index].pending_inserts,
+        );
+        self.tabs[index]
+            .pending_history
+            .push(pending_history::PendingEdit {
+                before: Vec::new(),
+                after: Vec::new(),
+                rows_before,
+                rows_after,
+            });
+        let count = copies.len();
+        let start = base + self.tabs[index].pending_inserts.len() - count;
+        let picked: Vec<usize> = (start..start + count).collect();
+        self.selection_anchor.insert(tab_id, start);
+        self.selected_rows.insert(tab_id, picked);
+        self.status = format!(
+            "Duplicated {count} row{}. Commit to insert.",
+            if count == 1 { "" } else { "s" }
+        );
+    }
+
+    /// Ctrl/Cmd+C is delivered as `Event::Copy` and never reaches the shortcut map.
+    pub(super) fn copy_from_platform(&mut self) {
+        if self.ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let copy = self.ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Copy))
+        });
+        if copy && self.active_table_index().is_some() {
+            self.copy_selected_tsv();
+        }
+    }
+
+    /// Ctrl/Cmd+V is delivered as `Event::Paste` and never reaches the shortcut map.
+    pub(super) fn paste_from_platform(&mut self) {
+        if self.ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let mut text = None;
+        self.ctx.input(|input| {
+            for event in &input.events {
+                if let egui::Event::Paste(pasted) = event {
+                    if !pasted.is_empty() {
+                        text = Some(pasted.clone());
+                    }
+                }
+            }
+        });
+        let Some(text) = text else {
+            return;
+        };
+        let on_table = self.active_table_index().is_some_and(|index| {
+            self.tabs[index].mode == TableMode::Data
+                && self.tabs[index].kind == super::TabKind::Table
+        });
+        if on_table {
+            self.paste_table_text(&text);
+        }
+    }
+
+    pub(super) fn paste_rows(&mut self) {
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        let Some(text) = read_clipboard(&self.ctx) else {
+            self.push_toast("Clipboard is empty.");
+            return;
+        };
+        self.paste_table_text(&text);
+    }
+
+    fn paste_table_text(&mut self, text: &str) {
+        if self.pasted_this_frame {
+            return;
+        }
+        self.pasted_this_frame = true;
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        let parsed = parse_paste_table(text);
+        if parsed.is_empty() {
+            self.push_toast("Clipboard has no rows to paste.");
+            return;
+        }
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Open a table before pasting rows.");
+            return;
+        };
+        if self.tabs[index].mode != TableMode::Data {
+            self.push_toast("Paste rows applies to the Data view.");
+            return;
+        }
+        let Some(result) = self.tabs[index].result.clone() else {
+            self.push_toast("Wait for the table to load.");
+            return;
+        };
+        let columns: Vec<String> = result
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
+        if columns.is_empty() {
+            self.push_toast("This result has no columns.");
+            return;
+        }
+        let base = result.rows.len();
+        let tab_id = self.tabs[index].id;
+        let start = self
+            .selected_rows
+            .get(&tab_id)
+            .and_then(|rows| rows.iter().copied().min())
+            .unwrap_or(base);
+        let mut updates: Vec<(usize, usize, PendingValue)> = Vec::new();
+        let mut inserts: Vec<HashMap<String, PendingValue>> = Vec::new();
+        for (offset, pasted) in parsed.iter().enumerate() {
+            let row = start + offset;
+            if row < base {
+                for (column, value) in pasted.iter().enumerate().take(columns.len()) {
+                    updates.push((row, column, value.clone()));
+                }
+            } else {
+                let mut map = HashMap::new();
+                for (column, value) in pasted.iter().enumerate().take(columns.len()) {
+                    super::apply_insert_cell(&mut map, &columns[column], value);
+                }
+                inserts.push(map);
+            }
+        }
+        let touched: Vec<usize> = {
+            let mut rows: Vec<usize> = updates.iter().map(|(row, _, _)| *row).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            rows
+        };
+        let mut before = Vec::new();
+        for name in &columns {
+            before.extend(pending_history::snapshot_cells(
+                &self.tabs[index].pending,
+                &touched,
+                name,
+            ));
+        }
+        let rows_before = pending_history::capture_rows(
+            &self.tabs[index].pending_deletes,
+            &self.tabs[index].pending_inserts,
+        );
+        for (row, column, value) in &updates {
+            let name = &columns[*column];
+            let original = result
+                .rows
+                .get(*row)
+                .and_then(|cells| cells.get(*column))
+                .cloned()
+                .unwrap_or(CellValue::Null);
+            let same = match (&original, value) {
+                (CellValue::Null, PendingValue::Null) => true,
+                (CellValue::Text(text), PendingValue::Text(next)) => text == next,
+                _ => false,
+            };
+            let pending = &mut self.tabs[index].pending;
+            if same {
+                if let Some(cells) = pending.get_mut(row) {
+                    cells.remove(name);
+                    if cells.is_empty() {
+                        pending.remove(row);
+                    }
+                }
+            } else {
+                pending
+                    .entry(*row)
+                    .or_default()
+                    .insert(name.clone(), value.clone());
+            }
+        }
+        self.tabs[index]
+            .pending_inserts
+            .extend(inserts.iter().cloned());
+        let mut after = Vec::new();
+        for name in &columns {
+            after.extend(pending_history::snapshot_cells(
+                &self.tabs[index].pending,
+                &touched,
+                name,
+            ));
+        }
+        let rows_after = pending_history::capture_rows(
+            &self.tabs[index].pending_deletes,
+            &self.tabs[index].pending_inserts,
+        );
+        self.tabs[index]
+            .pending_history
+            .push(pending_history::PendingEdit {
+                before,
+                after,
+                rows_before,
+                rows_after,
+            });
+        let count = parsed.len();
+        self.status = format!(
+            "Pasted {count} row{}. Commit to save.",
+            if count == 1 { "" } else { "s" }
+        );
+        self.push_toast(self.status.clone());
+    }
+
+    pub(super) fn open_sql_find(&mut self) {
+        if self.active_query_index().is_none() {
+            self.push_toast("Find works in an SQL Query tab. On a table, Ctrl+F opens filters.");
+            return;
+        }
+        self.find_open = true;
+        self.focus_find = true;
+        self.screen = super::Screen::Workspace;
+    }
+
+    pub(super) fn find_in_sql(&mut self, forward: bool) {
+        let Some(index) = self.active_query_index() else {
+            self.push_toast("Find works in an SQL Query tab.");
+            return;
+        };
+        if self.find_query.is_empty() {
+            self.open_sql_find();
+            return;
+        }
+        let sql = self.tabs[index].sql.clone();
+        let cursor = self.tabs[index].cursor;
+        let from = if forward {
+            cursor.saturating_add(1)
+        } else {
+            cursor
+        };
+        let Some((start, end)) = find_ascii(&sql, &self.find_query, from, forward) else {
+            self.push_toast(format!("No match for \"{}\".", self.find_query));
+            return;
+        };
+        self.tabs[index].cursor = end;
+        self.find_jump = Some((start, end));
+        self.find_open = true;
+    }
+
+    pub(super) fn beautify_active_query(&mut self) {
+        let Some(index) = self.active_query_index() else {
+            return;
+        };
+        self.tabs[index].sql = super::beautify_sql(&self.tabs[index].sql);
+        self.push_toast("Beautified SQL.");
+    }
+
+    pub(super) fn open_schema_edit(&mut self, kind: SchemaKind) {
+        let prefill = self.selected_structure_name();
+        let name = match kind {
+            SchemaKind::AddColumn | SchemaKind::AddIndex => String::new(),
+            SchemaKind::RenameColumn | SchemaKind::DropColumn | SchemaKind::DropIndex => prefill,
+        };
+        self.schema_edit = Some(SchemaEdit {
+            kind,
+            name,
+            type_name: "TEXT".into(),
+            extra: String::new(),
+        });
+    }
+
+    fn selected_structure_name(&self) -> String {
+        let Some(index) = self.active_table_index() else {
+            return String::new();
+        };
+        let tab = &self.tabs[index];
+        if tab.mode == TableMode::Data {
+            return String::new();
+        }
+        let Some(result) = tab.result.as_ref() else {
+            return String::new();
+        };
+        let Some(row) = self
+            .selected_rows
+            .get(&tab.id)
+            .and_then(|rows| rows.first().copied())
+        else {
+            return String::new();
+        };
+        match result.rows.get(row).and_then(|cells| cells.first()) {
+            Some(CellValue::Text(text)) => text.clone(),
+            _ => String::new(),
+        }
+    }
+
+    pub(super) fn show_schema_dialog(&mut self) {
+        let Some(mut edit) = self.schema_edit.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut cancel = false;
+        let mut run = false;
+        let preview = self.schema_preview(&edit);
+        let mut preview_text = match &preview {
+            Ok(sql) => sql.clone(),
+            Err(err) => err.clone(),
+        };
+        let ctx = self.ctx.clone();
+        egui::Window::new("Change structure")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
+            .title_frame(crate::theme::sheet_title_frame(&ctx))
+            .show(&ctx, |ui| {
+                ui.set_min_width(480.0);
+                ui.label("Preview the statement, then run it.");
+                ui.add_space(6.0);
+                egui::ComboBox::from_id_salt("schema-kind")
+                    .selected_text(edit.kind.label())
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for kind in SchemaKind::ALL {
+                            ui.selectable_value(&mut edit.kind, kind, kind.label());
+                        }
+                    });
+                ui.add_space(6.0);
+                match edit.kind {
+                    SchemaKind::AddColumn => {
+                        labeled(ui, "Name", &mut edit.name);
+                        labeled(ui, "Type", &mut edit.type_name);
+                    }
+                    SchemaKind::RenameColumn => {
+                        labeled(ui, "From", &mut edit.name);
+                        labeled(ui, "To", &mut edit.extra);
+                    }
+                    SchemaKind::DropColumn | SchemaKind::DropIndex => {
+                        labeled(ui, "Name", &mut edit.name);
+                    }
+                    SchemaKind::AddIndex => {
+                        labeled(ui, "Index name", &mut edit.name);
+                        labeled(ui, "Columns", &mut edit.extra);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("SQL").size(12.0));
+                ui.add(
+                    egui::TextEdit::multiline(&mut preview_text)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::FontId::monospace(12.0))
+                        .interactive(false),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    let can_run = preview.is_ok();
+                    if ui.add_enabled(can_run, egui::Button::new("Run")).clicked() {
+                        run = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            self.schema_edit = None;
+            return;
+        }
+        self.schema_edit = Some(edit);
+        if run {
+            self.run_schema_edit();
+        }
+    }
+
+    fn schema_preview(&self, edit: &SchemaEdit) -> Result<String, String> {
+        let Some(index) = self.active_table_index() else {
+            return Err("Open a table first.".into());
+        };
+        let tab = &self.tabs[index];
+        let Some(connection_id) = tab.connection_id else {
+            return Err("Connect to a database first.".into());
+        };
+        let engine = self
+            .store
+            .get(connection_id)
+            .map(|config| config.engine)
+            .unwrap_or(EngineKind::Sqlite);
+        table_sql::schema_change_sql(engine, &tab.schema, &tab.table, &edit.change())
+    }
+
+    fn run_schema_edit(&mut self) {
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
+        let Some(edit) = self.schema_edit.clone() else {
+            return;
+        };
+        let sql = match self.schema_preview(&edit) {
+            Ok(sql) => sql,
+            Err(err) => {
+                self.push_toast(err);
+                return;
+            }
+        };
+        let Some(index) = self.active_table_index() else {
+            return;
+        };
+        let Some(connection_id) = self.tabs[index].connection_id else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        self.schema_edit = None;
+        self.commit_failed = false;
+        let tab_id = self.tabs[index].id;
+        let request = self.alloc_request();
+        self.note_table_sql(index, &sql);
+        self.commit_requests.insert(request, tab_id);
+        self.engine.execute(request, connection_id, sql, 1);
+        self.status = "Saving…".into();
+        self.request_tick();
+    }
+
+    pub(super) fn paint_sql_find_bar(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let pal = crate::theme::palette(ui.visuals().dark_mode);
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, pal.chrome);
+        let mut close = false;
+        let mut next = false;
+        let mut prev = false;
+        let mut child =
+            ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 4.0))));
+        child.horizontal(|ui| {
+            ui.label(egui::RichText::new("Find").color(pal.text_muted).size(12.0));
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.find_query)
+                    .desired_width(220.0)
+                    .hint_text("Find in SQL")
+                    .id(ui.make_persistent_id("sql-find")),
+            );
+            if self.focus_find {
+                response.request_focus();
+                self.focus_find = false;
+            }
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                next = true;
+            }
+            if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            if ui.button("Next").clicked() {
+                next = true;
+            }
+            if ui.button("Previous").clicked() {
+                prev = true;
+            }
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+        if close {
+            self.find_open = false;
+        } else if next {
+            self.find_in_sql(true);
+        } else if prev {
+            self.find_in_sql(false);
+        }
+    }
+}
+
+impl SchemaEdit {
+    fn change(&self) -> SchemaChange {
+        match self.kind {
+            SchemaKind::AddColumn => SchemaChange::AddColumn {
+                name: self.name.clone(),
+                type_name: self.type_name.clone(),
+            },
+            SchemaKind::RenameColumn => SchemaChange::RenameColumn {
+                from: self.name.clone(),
+                to: self.extra.clone(),
+            },
+            SchemaKind::DropColumn => SchemaChange::DropColumn {
+                name: self.name.clone(),
+            },
+            SchemaKind::AddIndex => SchemaChange::AddIndex {
+                name: self.name.clone(),
+                columns: self.extra.clone(),
+            },
+            SchemaKind::DropIndex => SchemaChange::DropIndex {
+                name: self.name.clone(),
+            },
+        }
+    }
+}
+
+fn labeled(ui: &mut egui::Ui, label: &str, text: &mut String) {
+    ui.horizontal(|ui| {
+        ui.add_sized([88.0, 20.0], egui::Label::new(label));
+        ui.add(
+            egui::TextEdit::singleline(text)
+                .desired_width(280.0)
+                .id_salt(("schema-field", label)),
+        );
+    });
+}
+
+fn materialize_grid(tab: &Tab) -> Option<(Vec<String>, Vec<Vec<CellValue>>)> {
+    let result = tab.result.as_ref()?;
+    let columns: Vec<String> = result
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let mut rows = result.rows.clone();
+    for (row, cells) in &tab.pending {
+        let Some(line) = rows.get_mut(*row) else {
+            continue;
+        };
+        for (name, value) in cells {
+            let Some(column) = columns.iter().position(|item| item == name) else {
+                continue;
+            };
+            if let Some(slot) = line.get_mut(column) {
+                *slot = pending_cell(value);
+            }
+        }
+    }
+    for map in &tab.pending_inserts {
+        let line = columns
+            .iter()
+            .map(|name| match map.get(name) {
+                Some(value) => pending_cell(value),
+                None => CellValue::Null,
+            })
+            .collect();
+        rows.push(line);
+    }
+    Some((columns, rows))
+}
+
+fn pending_cell(value: &PendingValue) -> CellValue {
+    match value {
+        PendingValue::Null => CellValue::Null,
+        PendingValue::Text(text) => CellValue::Text(text.clone()),
+        other => CellValue::Text(table_sql::pending_display(other)),
+    }
+}
+
+fn tsv_rows(rows: &[Vec<CellValue>]) -> String {
+    let mut lines = Vec::new();
+    for row in rows {
+        let cells: Vec<String> = row
+            .iter()
+            .map(|cell| match cell {
+                CellValue::Null => "NULL".to_string(),
+                CellValue::Text(text) => text.replace(['\t', '\n', '\r'], " "),
+            })
+            .collect();
+        lines.push(cells.join("\t"));
+    }
+    lines.join("\n")
+}
+
+/// `NULL` is a null cell. An empty field is an empty string. Other text stays text.
+pub(super) fn parse_paste_table(text: &str) -> Vec<Vec<PendingValue>> {
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let cells = line
+            .split('\t')
+            .map(|cell| {
+                if cell == "NULL" {
+                    PendingValue::Null
+                } else {
+                    PendingValue::Text(cell.to_string())
+                }
+            })
+            .collect();
+        rows.push(cells);
+    }
+    rows
+}
+
+fn read_clipboard(ctx: &egui::Context) -> Option<String> {
+    let mut last = None;
+    ctx.input(|input| {
+        for event in &input.events {
+            if let egui::Event::Paste(text) = event {
+                if !text.is_empty() {
+                    last = Some(text.clone());
+                }
+            }
+        }
+    });
+    if last.is_some() {
+        return last;
+    }
+    // The Edit menu has no paste event. Read the OS clipboard directly.
+    arboard::Clipboard::new()
+        .ok()?
+        .get_text()
+        .ok()
+        .filter(|text| !text.is_empty())
+}
+
+/// Case-insensitive ASCII search. Returns char indexes `[start, end)`.
+pub(super) fn find_ascii(
+    haystack: &str,
+    needle: &str,
+    from: usize,
+    forward: bool,
+) -> Option<(usize, usize)> {
+    let chars: Vec<char> = haystack.chars().collect();
+    let needle: Vec<char> = needle.chars().flat_map(|ch| ch.to_lowercase()).collect();
+    let n = needle.len();
+    if n == 0 || n > chars.len() {
+        return None;
+    }
+    let last = chars.len() - n;
+    let start = from.min(chars.len());
+    let matches = |at: usize| {
+        chars[at..at + n]
+            .iter()
+            .zip(needle.iter())
+            .all(|(hay, pin)| hay.to_ascii_lowercase() == *pin)
+    };
+    if forward {
+        let begin = start.min(last + 1);
+        for at in begin..=last {
+            if matches(at) {
+                return Some((at, at + n));
+            }
+        }
+        for at in 0..begin.min(last + 1) {
+            if matches(at) {
+                return Some((at, at + n));
+            }
+        }
+    } else {
+        let begin = start.min(chars.len()).saturating_sub(1).min(last);
+        for at in (0..=begin).rev() {
+            if matches(at) {
+                return Some((at, at + n));
+            }
+        }
+        for at in (begin + 1..=last).rev() {
+            if matches(at) {
+                return Some((at, at + n));
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn grid_cell_text(tab: &Tab, row: usize, column: usize) -> String {
+    let Some(result) = tab.result.as_ref() else {
+        return String::new();
+    };
+    let name = result
+        .columns
+        .get(column)
+        .map(|column| column.name.as_str())
+        .unwrap_or("");
+    let base = result.rows.len();
+    if row >= base {
+        return match tab
+            .pending_inserts
+            .get(row - base)
+            .and_then(|map| map.get(name))
+        {
+            Some(PendingValue::Text(text)) => text.clone(),
+            Some(PendingValue::Null) | None => String::new(),
+            Some(other) => table_sql::pending_display(other),
+        };
+    }
+    if let Some(value) = tab.pending.get(&row).and_then(|cells| cells.get(name)) {
+        return match value {
+            PendingValue::Text(text) => text.clone(),
+            PendingValue::Null => String::new(),
+            other => table_sql::pending_display(other),
+        };
+    }
+    match result.rows.get(row).and_then(|cells| cells.get(column)) {
+        Some(CellValue::Text(text)) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_distinguishes_null_and_empty() {
+        let rows = parse_paste_table("Ada\tNULL\t\nGrace\t\tNew York\n");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], PendingValue::Text("Ada".into()));
+        assert_eq!(rows[0][1], PendingValue::Null);
+        assert_eq!(rows[0][2], PendingValue::Text(String::new()));
+        assert_eq!(rows[1][1], PendingValue::Text(String::new()));
+        assert_eq!(rows[1][2], PendingValue::Text("New York".into()));
+    }
+
+    #[test]
+    fn find_wraps_and_ignores_ascii_case() {
+        let sql = "select Name from customers";
+        let (start, end) = find_ascii(sql, "name", 0, true).unwrap();
+        assert_eq!(&sql[start..end], "Name");
+        let again = find_ascii(sql, "name", end, true).unwrap();
+        assert_eq!(again, (start, end));
+        let prev = find_ascii(sql, "FROM", end, false).unwrap();
+        assert_eq!(&sql[prev.0..prev.1], "from");
+    }
+}

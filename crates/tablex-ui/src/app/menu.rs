@@ -37,6 +37,8 @@ pub(super) enum MenuAction {
     Duplicate,
     Cut,
     Copy,
+    CopyCsv,
+    CopySql,
     CopyCells,
     Paste,
     PasteCells,
@@ -113,6 +115,8 @@ impl MenuAction {
             Self::Duplicate => "duplicate",
             Self::Cut => "cut",
             Self::Copy => "copy",
+            Self::CopyCsv => "copy-csv",
+            Self::CopySql => "copy-sql",
             Self::CopyCells => "copy-cells",
             Self::Paste => "paste",
             Self::PasteCells => "paste-cells",
@@ -196,6 +200,8 @@ impl MenuAction {
             "duplicate" => Self::Duplicate,
             "cut" => Self::Cut,
             "copy" => Self::Copy,
+            "copy-csv" => Self::CopyCsv,
+            "copy-sql" => Self::CopySql,
             "copy-cells" => Self::CopyCells,
             "paste" => Self::Paste,
             "paste-cells" => Self::PasteCells,
@@ -335,6 +341,9 @@ impl TableXApp {
         }
         if self.take(cmd_shift(Key::E)) {
             self.apply_menu(MenuAction::ExportTables);
+        } else if self.take(cmd(Key::E)) {
+            // TablePlus: ⌘E opens a new SQL tab. ⌘T (New Tab) does the same here.
+            self.apply_menu(MenuAction::NewSql);
         }
         if self.take(cmd_shift(Key::K)) {
             self.apply_menu(MenuAction::OpenConnection);
@@ -344,11 +353,8 @@ impl TableXApp {
         if self.take(cmd_shift(Key::Enter)) {
             self.apply_menu(MenuAction::RunAll);
         } else if self.take(cmd(Key::Enter)) && workspace {
-            if query.is_some() {
-                self.apply_menu(MenuAction::RunCurrent);
-            } else if let Some(index) = table {
-                self.reload_table(index);
-            }
+            // TablePlus runs the current statement. On a table tab the same chord reloads.
+            self.apply_menu(MenuAction::RunCurrent);
         }
         if self.take(cmd_shift(Key::R)) {
             self.apply_menu(MenuAction::Reconnect);
@@ -365,10 +371,12 @@ impl TableXApp {
             }
         } else if self.take(cmd_shift(Key::F)) {
             self.apply_menu(MenuAction::FindItems);
-        } else if !editing && self.take(cmd(Key::F)) {
-            if workspace && table.is_some() {
+        } else if self.take(cmd(Key::F)) {
+            if workspace && query.is_some() {
+                self.open_sql_find();
+            } else if !editing && workspace && table.is_some() {
                 self.toggle_filters();
-            } else {
+            } else if !editing {
                 self.apply_menu(MenuAction::Find);
             }
         }
@@ -417,7 +425,12 @@ impl TableXApp {
             self.apply_menu(MenuAction::FontDown);
         }
         if self.take(cmd(Key::I)) {
-            self.apply_menu(MenuAction::AddRow);
+            // TablePlus: ⌘I adds a row on a table and beautifies SQL in the editor.
+            if query.is_some() {
+                self.beautify_active_query();
+            } else {
+                self.apply_menu(MenuAction::AddRow);
+            }
         }
         if self.take(cmd_shift(Key::D)) {
             self.apply_menu(MenuAction::SplitRight);
@@ -577,26 +590,30 @@ impl TableXApp {
             MenuAction::Discard => self.discard_table_edits(),
             MenuAction::Preview => self.push_toast("Quick Look is not in this version yet."),
             MenuAction::AddRow => self.stage_insert_row(),
-            MenuAction::Duplicate => self.stub("Duplicate Rows"),
+            MenuAction::Duplicate => self.duplicate_selected_rows(),
             MenuAction::Cut => self.stub("Cut"),
-            MenuAction::Copy | MenuAction::CopyCells => self.copy_selected_row(),
-            MenuAction::Paste | MenuAction::PasteCells => self.stub("Paste"),
+            MenuAction::Copy | MenuAction::CopyCells => self.copy_selected_tsv(),
+            MenuAction::CopyCsv => self.copy_selected_csv(),
+            MenuAction::CopySql => self.copy_selected_sql(),
+            MenuAction::Paste | MenuAction::PasteCells => self.paste_rows(),
             MenuAction::Delete => self.command_backspace(),
-            MenuAction::SelectAll => self.stub("Select All"),
+            MenuAction::SelectAll => self.select_all_rows(),
             MenuAction::LineComment => self.toggle_line_comment(),
             MenuAction::BlockComment => self.stub("Toggle Block Comment"),
             MenuAction::FontUp => self.bump_zoom(1.0),
             MenuAction::FontDown => self.bump_zoom(-1.0),
             MenuAction::Find => {
-                if self.active_table_index().is_some() {
+                if self.active_query_index().is_some() {
+                    self.open_sql_find();
+                } else if self.active_table_index().is_some() {
                     self.toggle_filters();
                 } else {
-                    self.stub("Find");
+                    self.open_sql_find();
                 }
             }
             MenuAction::FindReplace => self.stub("Find and Replace"),
-            MenuAction::FindNext => self.stub("Find Next"),
-            MenuAction::FindPrev => self.stub("Find Previous"),
+            MenuAction::FindNext => self.find_in_sql(true),
+            MenuAction::FindPrev => self.find_in_sql(false),
             MenuAction::FindItems | MenuAction::OpenAnything => self.focus_items(),
             MenuAction::ToggleLeft => {
                 self.show_sidebar = !self.show_sidebar;
@@ -652,10 +669,9 @@ impl TableXApp {
             MenuAction::RunCurrent => {
                 if let Some(index) = self.active_query_index() {
                     self.run_query(index);
-                } else if self.active_table_index().is_some() {
-                    self.push_toast(
-                        "Open an SQL Query tab to run a query. Ctrl+Enter reloads the table.",
-                    );
+                } else if let Some(index) = self.active_table_index() {
+                    self.reload_table(index);
+                    self.push_toast("Reloaded the table.");
                 } else {
                     self.push_toast("Open an SQL Query tab to run a query.");
                 }
@@ -744,20 +760,6 @@ impl TableXApp {
         self.push_toast(format!("Font size {:.0}%.", self.ui_zoom * 100.0));
     }
 
-    fn copy_selected_row(&mut self) {
-        let Some(pairs) = self.active_row() else {
-            self.push_toast("Select a row to copy.");
-            return;
-        };
-        let text = pairs
-            .iter()
-            .map(|(_, value)| value.display())
-            .collect::<Vec<_>>()
-            .join("\t");
-        self.ctx.copy_text(text);
-        self.push_toast("Copied the selected row.");
-    }
-
     fn toggle_line_comment(&mut self) {
         let Some(index) = self.active_query_index() else {
             self.push_toast("Line comments apply to an SQL Query tab.");
@@ -817,8 +819,18 @@ impl TableXApp {
             self.push_toast("Open a table tab first.");
             return;
         };
-        self.tabs[index].mode = mode;
-        self.reload_table(index);
+        let previous = self.tabs[index].mode;
+        if previous != mode {
+            if previous == TableMode::Data && mode != TableMode::Data {
+                self.flush_grid_edit();
+                self.stash_data_edits(index);
+            }
+            self.tabs[index].mode = mode;
+            if mode == TableMode::Data && previous != TableMode::Data {
+                self.tabs[index].restore_held = self.tabs[index].held_edits.is_some();
+            }
+            self.reload_table(index);
+        }
         self.screen = Screen::Workspace;
     }
 
@@ -888,7 +900,7 @@ impl TableXApp {
         (self.tabs[index].kind == TabKind::Table).then_some(index)
     }
 
-    fn active_query_index(&self) -> Option<usize> {
+    pub(super) fn active_query_index(&self) -> Option<usize> {
         let index = self.active_index()?;
         (self.tabs[index].kind == TabKind::Query).then_some(index)
     }

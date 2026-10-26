@@ -20,8 +20,9 @@ pub const RADIUS_SM: u8 = 4;
 pub const RADIUS_MD: u8 = 8;
 pub const RADIUS_LG: u8 = 10;
 
-pub const ROW_H: f32 = 28.0;
-pub const HEADER_H: f32 = 28.0;
+/// TablePlus data rows are 48 px at 2× (144 dpi) → 24 pt.
+pub const ROW_H: f32 = 24.0;
+pub const HEADER_H: f32 = 24.0;
 
 /// TablePlus toolbar on Windows and Linux. macOS uses [`TOOLBAR_H_MACOS`]
 /// because the traffic lights share that row.
@@ -353,26 +354,28 @@ pub struct Palette {
 pub fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
-            canvas: hex(0x1b1c20),
-            sidebar: hex(0x23252b),
+            // Sampled from table-view-brands.png @ 2×: base row (30,30,30),
+            // zebra (41,41,41), header (29,29,29), sidebar (37,37,37).
+            canvas: hex(0x1e1e1e),
+            sidebar: hex(0x252525),
             chrome: hex(0x202228),
             elevated: hex(0x2c2f36),
             button: hex(0x2a2d34),
             input: hex(0x16171b),
-            hover: hex(0x31343c),
-            selection: hex(0x24344c),
-            text: hex(0xe7e8ec),
-            text_muted: hex(0x9aa0ab),
-            text_faint: hex(0x6e7582),
-            separator: hex(0x343740),
+            hover: hex(0x333333),
+            selection: hex(0x3a6284),
+            text: hex(0xdedede),
+            text_muted: hex(0x9a9a9a),
+            text_faint: hex(0x6e6e6e),
+            separator: hex(0x3a3a3a),
             accent: hex(0x4c8dff),
             production: hex(0xe24b4b),
             production_bg: hex(0x3a2224),
             production_text: hex(0xffb4b4),
-            header: hex(0x25272d),
-            zebra: hex(0x202228),
-            // Visible through header / zebra / selection, still a hairline.
-            grid_line: hex(0x3a3f4a),
+            header: hex(0x1d1d1d),
+            zebra: hex(0x292929),
+            // Hairline that still reads on both the base row and the zebra.
+            grid_line: hex(0x3c3c3c),
             danger: hex(0xff8b8b),
             danger_bg: hex(0x481c1c),
             ok: hex(0x3dd68c),

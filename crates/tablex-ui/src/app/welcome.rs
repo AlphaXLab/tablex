@@ -24,7 +24,8 @@ impl TableXApp {
         let pal = theme::palette(ui.visuals().dark_mode);
         egui::Panel::left("welcome-brand")
             .resizable(false)
-            .exact_size(292.0)
+            // welcome-window.png divider sits near x=576 at 2× → 288 pt.
+            .exact_size(288.0)
             .frame(
                 Frame::new()
                     .fill(pal.sidebar)
