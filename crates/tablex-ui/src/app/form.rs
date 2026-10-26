@@ -24,6 +24,8 @@ impl TableXApp {
         if self.schema_edit.is_some() {
             self.show_schema_dialog();
         }
+        self.show_settings_dialog();
+        self.show_save_as_dialog();
         if self.show_form {
             let mut open = true;
             let ctx = self.ctx.clone();

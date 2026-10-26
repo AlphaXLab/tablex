@@ -252,6 +252,27 @@ impl DatabaseSession for MysqlSession {
         exec::run_sql(&self.pool, sql, max_rows.max(1), &self.secret, decode_row).await
     }
 
+    async fn cancel(&self) -> Result<()> {
+        let rows = sqlx::query(
+            "SELECT id FROM information_schema.processlist
+             WHERE id <> CONNECTION_ID() AND command = 'Query'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| exec::sql_err(err, &self.secret))?;
+        for row in rows {
+            let id: i64 = row.try_get("id").unwrap_or(0);
+            if id <= 0 {
+                continue;
+            }
+            let kill = format!("KILL QUERY {id}");
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(kill))
+                .execute(&self.pool)
+                .await;
+        }
+        Ok(())
+    }
+
     async fn set_default_schema(&self, schema: &str) -> Result<()> {
         let schema = schema.trim();
         if schema.is_empty() {

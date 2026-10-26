@@ -397,10 +397,10 @@ impl TableXApp {
             self.status = "Choose a connection".into();
         }
         if quick_look {
-            self.push_toast("Quick Look is not in this version yet.");
+            self.toggle_quick_look();
         }
         if metrics {
-            self.push_toast("Metrics is not in this version yet.");
+            self.show_metrics();
         }
         if open_anything {
             self.apply_menu(super::menu::MenuAction::OpenAnything);
@@ -420,15 +420,11 @@ impl TableXApp {
                 let message = self.status.clone();
                 self.push_toast(message);
             }
-            OverflowAction::Cancel => {
-                self.push_toast("Canceling running queries isn't in this version yet.");
-            }
+            OverflowAction::Cancel => self.cancel_running_queries(),
             OverflowAction::Users => {
                 self.push_toast("Database user management isn't in this version yet.");
             }
-            OverflowAction::Overview => {
-                self.push_toast("Workspace overview isn't in this version yet.");
-            }
+            OverflowAction::Overview => self.show_workspace_overview(),
             OverflowAction::Customize => {
                 self.push_toast("Customize Toolbar isn't in this version yet.");
             }
@@ -2435,6 +2431,11 @@ impl TableXApp {
         let pal = theme::palette(ui.visuals().dark_mode);
         let avail = ui.available_rect_before_wrap();
         let strip_h = 36.0;
+        let page_h = if self.tabs[index].pages.len() > 1 {
+            30.0
+        } else {
+            0.0
+        };
         let split_h = 5.0;
         let ratio = self.editor_ratio;
         let editor_h =
@@ -2448,7 +2449,11 @@ impl TableXApp {
             egui::pos2(avail.min.x, splitter.max.y),
             egui::vec2(avail.width(), strip_h),
         );
-        let lower = Rect::from_min_max(egui::pos2(avail.min.x, strip.max.y), avail.max);
+        let pages = Rect::from_min_size(
+            egui::pos2(avail.min.x, strip.max.y),
+            egui::vec2(avail.width(), page_h),
+        );
+        let lower = Rect::from_min_max(egui::pos2(avail.min.x, pages.max.y), avail.max);
 
         let tab_id = self.tabs[index].id;
         let highlight = self.highlight_sql;
@@ -2473,6 +2478,10 @@ impl TableXApp {
         {
             let mut child = ui.new_child(UiBuilder::new().max_rect(strip));
             self.query_strip(&mut child, index);
+        }
+        if page_h > 0.0 {
+            let mut child = ui.new_child(UiBuilder::new().max_rect(pages));
+            self.query_page_strip(&mut child, index);
         }
 
         let has_rows = self.tabs[index]
@@ -2580,6 +2589,22 @@ impl TableXApp {
                     Rect::from_min_max(egui::pos2(lower.min.x, lower.min.y + banner_h), lower.max);
                 let mut log = ui.new_child(UiBuilder::new().max_rect(log_rect));
                 self.statement_log(&mut log, index);
+            } else if error.is_none() && !loading {
+                let message = self.tabs[index].message.clone();
+                if !message.is_empty() {
+                    let mut note = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
+                        egui::pos2(lower.min.x, lower.min.y + banner_h),
+                        egui::vec2(lower.width(), 28.0),
+                    )));
+                    note.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(message)
+                                .color(pal.text_muted)
+                                .size(12.5),
+                        );
+                    });
+                }
             }
         }
         let _ = pal;
@@ -2600,9 +2625,11 @@ impl TableXApp {
             super::cursor_status(&self.tabs[index].sql, self.tabs[index].cursor);
         let status = format!("line {line}, column {column}, location {location}");
         let mut run = false;
+        let mut stop = false;
         let mut beautify = false;
         let mut limit = self.tabs[index].row_limit;
         let tab_id = self.tabs[index].id;
+        let loading = self.tabs[index].loading;
 
         let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 4.0))));
         child.horizontal(|ui| {
@@ -2612,7 +2639,10 @@ impl TableXApp {
             ui.label(egui::RichText::new(status).color(pal.text_muted).size(12.0));
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if strip_button(ui, "Run Current", true).clicked() {
+                if loading && strip_button(ui, "Stop", true).clicked() {
+                    stop = true;
+                }
+                if strip_button(ui, "Run Current", !loading).clicked() {
                     run = true;
                 }
                 if strip_button(ui, "Beautify", false).clicked() {
@@ -2644,13 +2674,55 @@ impl TableXApp {
         if run {
             self.run_query(index);
         }
+        if stop {
+            self.cancel_running_queries();
+        }
+    }
+
+    fn query_page_strip(&mut self, ui: &mut egui::Ui, index: usize) {
+        let pal = theme::palette(ui.visuals().dark_mode);
+        let rect = ui.max_rect();
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, pal.sidebar);
+        let labels: Vec<(String, bool)> = self.tabs[index]
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(page_index, page)| {
+                let mark = if page.loading {
+                    " …"
+                } else if page.error.is_some() {
+                    " !"
+                } else {
+                    ""
+                };
+                (
+                    format!("Result {}{mark}", page_index + 1),
+                    page_index == self.tabs[index].active_page,
+                )
+            })
+            .collect();
+        let mut pick = None;
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 2.0))));
+        child.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (page_index, (label, active)) in labels.iter().enumerate() {
+                if ui.selectable_label(*active, label.as_str()).clicked() {
+                    pick = Some(page_index);
+                }
+            }
+        });
+        if let Some(page_index) = pick {
+            self.tabs[index].active_page = page_index;
+            self.sync_query_page(index);
+        }
     }
 
     fn sql_editor(&mut self, ui: &mut egui::Ui, index: usize, highlight: bool) {
         let pal = theme::palette(ui.visuals().dark_mode);
         let tab_id = self.tabs[index].id;
         let full = ui.max_rect();
-        let find_h = if self.find_open { 32.0 } else { 0.0 };
+        let find_h = if self.find_open { 64.0 } else { 0.0 };
         if self.find_open {
             let bar = Rect::from_min_size(full.min, egui::vec2(full.width(), find_h));
             self.paint_sql_find_bar(ui, bar);
@@ -2670,6 +2742,9 @@ impl TableXApp {
             Stroke::new(1.0, pal.separator),
         );
 
+        if let Some(connection_id) = self.tabs[index].connection_id {
+            self.ensure_column_catalog(connection_id);
+        }
         let font = theme::mono(13.0);
         let row_h = ui.ctx().fonts_mut(|fonts| fonts.row_height(&font));
         let line_count = self.tabs[index].sql.split('\n').count().max(1);
@@ -2721,6 +2796,34 @@ impl TableXApp {
                     }
                 };
                 let edit_id = ui.make_persistent_id(("sql-body", tab_id));
+                let focused = ui.memory(|memory| memory.has_focus(edit_id));
+                let mut force_complete = self.complete_force;
+                self.complete_force = false;
+                let mut accept_complete = false;
+                let mut close_complete = false;
+                let mut nudge_complete = 0i32;
+                if focused {
+                    let popup = self.complete_open && self.complete_for == tab_id;
+                    ui.input_mut(|input| {
+                        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::Space) {
+                            force_complete = true;
+                        }
+                        if popup {
+                            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                nudge_complete = 1;
+                            }
+                            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                nudge_complete = -1;
+                            }
+                            if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                                accept_complete = true;
+                            }
+                            if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                                close_complete = true;
+                            }
+                        }
+                    });
+                }
                 let jumped = self.find_jump.is_some();
                 if let Some((start, end)) = self.find_jump.take() {
                     let mut state =
@@ -2754,9 +2857,76 @@ impl TableXApp {
                 } else if let Some(range) = edited.cursor_range {
                     self.tabs[index].cursor = range.primary.index.into();
                 }
+                let editor_focus = edited.response.has_focus();
+                if accept_complete {
+                    self.accept_completion(index);
+                } else if close_complete {
+                    self.complete_open = false;
+                    self.complete_dismissed = true;
+                } else if editor_focus || force_complete {
+                    self.refresh_completion(index, force_complete);
+                    if nudge_complete != 0 {
+                        self.nudge_completion(nudge_complete);
+                    }
+                }
             });
         ui.data_mut(|data| data.insert_temp(scroll_id, output.state.clamped_offset().y));
+        if self.complete_open && self.complete_for == tab_id {
+            self.paint_completion(ui, edit_rect.min, index);
+        }
         let _ = dark;
+    }
+
+    fn paint_completion(&mut self, ui: &mut egui::Ui, origin: egui::Pos2, index: usize) {
+        let items: Vec<(String, bool)> = self
+            .complete_items
+            .iter()
+            .enumerate()
+            .map(|(item_index, item)| (item.label.clone(), item_index == self.complete_index))
+            .collect();
+        let row_h = 22.0;
+        let rect = Rect::from_min_size(
+            origin + egui::vec2(8.0, 22.0),
+            egui::vec2(280.0, 8.0 + items.len() as f32 * row_h),
+        );
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            ui.scope_id().with(("sql-complete", self.complete_for)),
+        ));
+        let pal = theme::palette(ui.visuals().dark_mode);
+        painter.rect_filled(rect, CornerRadius::same(6), pal.chrome);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, pal.accent),
+            StrokeKind::Inside,
+        );
+        let pointer = ui.input(|input| input.pointer.interact_pos());
+        let clicked = ui.input(|input| input.pointer.primary_clicked());
+        let mut picked = None;
+        for (item_index, (label, selected)) in items.iter().enumerate() {
+            let row = Rect::from_min_size(
+                rect.min + egui::vec2(4.0, 4.0 + item_index as f32 * row_h),
+                egui::vec2(rect.width() - 8.0, row_h),
+            );
+            let hot = pointer.is_some_and(|pos| row.contains(pos));
+            if *selected || hot {
+                painter.rect_filled(row, CornerRadius::same(4), pal.selection);
+            }
+            painter.text(
+                row.left_center() + egui::vec2(8.0, 0.0),
+                Align2::LEFT_CENTER,
+                label,
+                theme::ui(13.0),
+                pal.text,
+            );
+            if clicked && hot {
+                picked = Some(item_index);
+            }
+        }
+        if let Some(item_index) = picked {
+            self.accept_completion_at(index, item_index);
+        }
     }
 
     fn table_view(&mut self, ui: &mut egui::Ui, index: usize) {

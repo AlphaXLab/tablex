@@ -465,6 +465,17 @@ impl TableXApp {
         self.screen = super::Screen::Workspace;
     }
 
+    pub(super) fn open_sql_replace(&mut self) {
+        if self.active_query_index().is_none() {
+            self.push_toast("Find and Replace works in an SQL Query tab.");
+            return;
+        }
+        self.find_open = true;
+        self.focus_find = false;
+        self.focus_replace = true;
+        self.screen = super::Screen::Workspace;
+    }
+
     pub(super) fn find_in_sql(&mut self, forward: bool) {
         let Some(index) = self.active_query_index() else {
             self.push_toast("Find works in an SQL Query tab.");
@@ -488,6 +499,55 @@ impl TableXApp {
         self.tabs[index].cursor = end;
         self.find_jump = Some((start, end));
         self.find_open = true;
+    }
+
+    pub(super) fn replace_in_sql(&mut self, all: bool) {
+        let Some(index) = self.active_query_index() else {
+            self.push_toast("Find and Replace works in an SQL Query tab.");
+            return;
+        };
+        if self.find_query.is_empty() {
+            self.open_sql_replace();
+            return;
+        }
+        let sql = self.tabs[index].sql.clone();
+        if all {
+            let (next, count) = replace_all_ascii(&sql, &self.find_query, &self.find_replace);
+            if count == 0 {
+                self.push_toast(format!("No match for \"{}\".", self.find_query));
+                return;
+            }
+            self.tabs[index].sql = next;
+            self.tabs[index].cursor = 0;
+            self.push_toast(format!(
+                "Replaced {count} match{}.",
+                if count == 1 { "" } else { "es" }
+            ));
+            return;
+        }
+        let cursor = self.tabs[index].cursor;
+        let needle = self.find_query.chars().count();
+        let at_current = cursor >= needle && {
+            let start = cursor - needle;
+            find_ascii(&sql, &self.find_query, start, true)
+                .is_some_and(|(found, end)| found == start && end == cursor)
+        };
+        let span = if at_current {
+            Some((cursor - needle, cursor))
+        } else {
+            find_ascii(&sql, &self.find_query, cursor, true)
+        };
+        let Some((start, end)) = span else {
+            self.push_toast(format!("No match for \"{}\".", self.find_query));
+            return;
+        };
+        let next = splice_chars(&sql, start, end, &self.find_replace);
+        let cursor = start + self.find_replace.chars().count();
+        self.tabs[index].sql = next;
+        self.tabs[index].cursor = cursor;
+        self.find_jump = Some((start, cursor));
+        self.find_open = true;
+        self.push_toast("Replaced 1 match.");
     }
 
     pub(super) fn beautify_active_query(&mut self) {
@@ -672,38 +732,69 @@ impl TableXApp {
         let mut close = false;
         let mut next = false;
         let mut prev = false;
+        let mut replace_one = false;
+        let mut replace_all = false;
         let mut child =
-            ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 4.0))));
-        child.horizontal(|ui| {
-            ui.label(egui::RichText::new("Find").color(pal.text_muted).size(12.0));
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.find_query)
-                    .desired_width(220.0)
-                    .hint_text("Find in SQL")
-                    .id(ui.make_persistent_id("sql-find")),
-            );
-            if self.focus_find {
-                response.request_focus();
-                self.focus_find = false;
-            }
-            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                next = true;
-            }
-            if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                close = true;
-            }
-            if ui.button("Next").clicked() {
-                next = true;
-            }
-            if ui.button("Previous").clicked() {
-                prev = true;
-            }
-            if ui.button("Close").clicked() {
-                close = true;
-            }
+            ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 3.0))));
+        child.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Find").color(pal.text_muted).size(12.0));
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.find_query)
+                        .desired_width(220.0)
+                        .hint_text("Find in SQL")
+                        .id(ui.make_persistent_id("sql-find")),
+                );
+                if self.focus_find {
+                    response.request_focus();
+                    self.focus_find = false;
+                }
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    next = true;
+                }
+                if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                if ui.button("Next").clicked() {
+                    next = true;
+                }
+                if ui.button("Previous").clicked() {
+                    prev = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Replace")
+                        .color(pal.text_muted)
+                        .size(12.0),
+                );
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.find_replace)
+                        .desired_width(220.0)
+                        .hint_text("Replace with")
+                        .id(ui.make_persistent_id("sql-replace")),
+                );
+                if self.focus_replace {
+                    response.request_focus();
+                    self.focus_replace = false;
+                }
+                if ui.button("Replace").clicked() {
+                    replace_one = true;
+                }
+                if ui.button("Replace All").clicked() {
+                    replace_all = true;
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
         });
         if close {
             self.find_open = false;
+        } else if replace_all {
+            self.replace_in_sql(true);
+        } else if replace_one {
+            self.replace_in_sql(false);
         } else if next {
             self.find_in_sql(true);
         } else if prev {
@@ -850,6 +941,53 @@ fn read_clipboard(ctx: &egui::Context) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// Replace every case-insensitive ASCII match. The search does not wrap inside itself.
+pub(super) fn replace_all_ascii(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+) -> (String, usize) {
+    if needle.is_empty() {
+        return (haystack.to_string(), 0);
+    }
+    let chars: Vec<char> = haystack.chars().collect();
+    let needle_chars: Vec<char> = needle.chars().map(|ch| ch.to_ascii_lowercase()).collect();
+    let width = needle_chars.len();
+    if width == 0 || width > chars.len() {
+        return (haystack.to_string(), 0);
+    }
+    let mut out = String::new();
+    let mut index = 0;
+    let mut count = 0;
+    while index + width <= chars.len() {
+        let matched = chars[index..index + width]
+            .iter()
+            .zip(needle_chars.iter())
+            .all(|(hay, pin)| hay.to_ascii_lowercase() == *pin);
+        if matched {
+            out.push_str(replacement);
+            index += width;
+            count += 1;
+        } else {
+            out.push(chars[index]);
+            index += 1;
+        }
+    }
+    out.extend(chars[index..].iter());
+    (out, count)
+}
+
+fn splice_chars(haystack: &str, start: usize, end: usize, replacement: &str) -> String {
+    let chars: Vec<char> = haystack.chars().collect();
+    let start = start.min(chars.len());
+    let end = end.min(chars.len()).max(start);
+    let mut out = String::new();
+    out.extend(chars[..start].iter());
+    out.push_str(replacement);
+    out.extend(chars[end..].iter());
+    out
+}
+
 /// Case-insensitive ASCII search. Returns char indexes `[start, end)`.
 pub(super) fn find_ascii(
     haystack: &str,
@@ -957,5 +1095,12 @@ mod tests {
         assert_eq!(again, (start, end));
         let prev = find_ascii(sql, "FROM", end, false).unwrap();
         assert_eq!(&sql[prev.0..prev.1], "from");
+    }
+
+    #[test]
+    fn replace_all_keeps_unmatched_text() {
+        let (next, count) = replace_all_ascii("Name name NAME", "name", "city");
+        assert_eq!(count, 3);
+        assert_eq!(next, "city city city");
     }
 }

@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::theme;
 
+mod complete;
 mod edit_actions;
 mod export_ui;
 mod files;
@@ -24,6 +25,7 @@ mod menu;
 mod menu_model;
 mod native_menu;
 mod pending_history;
+mod query_pages;
 mod scripts;
 mod table_sql;
 mod welcome;
@@ -112,6 +114,8 @@ pub struct TableXApp {
     grid_edit: Option<crate::grid::GridEdit>,
     find_open: bool,
     find_query: String,
+    find_replace: String,
+    focus_replace: bool,
     /// Char range `[start, end)` to select in the SQL editor on the next paint.
     find_jump: Option<(usize, usize)>,
     focus_find: bool,
@@ -151,6 +155,28 @@ pub struct TableXApp {
     show_frame_time: bool,
     /// Optional path to append per-frame ms lines (`TABLEX_FRAME_TIME=/tmp/ft.log`).
     frame_time_log: Option<String>,
+    /// Request ids whose results should be ignored after Stop.
+    cancelled_requests: HashSet<u64>,
+    complete_open: bool,
+    complete_for: u64,
+    complete_start: usize,
+    complete_end: usize,
+    complete_prefix: String,
+    complete_items: Vec<complete::Suggestion>,
+    complete_index: usize,
+    /// Escape hides the popup until the token under the caret changes.
+    complete_dismissed: bool,
+    /// Ctrl+Space was pressed this frame. The SQL editor consumes it on the
+    /// next paint, including when the text widget does not yet report focus.
+    complete_force: bool,
+    column_cache: HashMap<Uuid, Vec<complete::CachedColumn>>,
+    columns_requested: HashSet<Uuid>,
+    settings_open: bool,
+    save_as_open: bool,
+    save_as_path: String,
+    nav_back: Vec<NavPlace>,
+    nav_forward: Vec<NavPlace>,
+    nav_suppress: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -255,6 +281,8 @@ enum SideKind {
     },
     /// Fill the Redis inspector body from GET / HGETALL / LRANGE / …
     RedisLoad,
+    /// Schema, table, and column names for the SQL completion popup.
+    ColumnCatalog,
 }
 
 #[derive(Clone, Copy)]
@@ -405,6 +433,27 @@ struct Tab {
     held_edits: Option<edit_actions::HeldEdits>,
     /// Put `held_edits` back when the next Data result arrives.
     restore_held: bool,
+    /// One entry per statement from the last Run Current / Run All.
+    pages: Vec<QueryPage>,
+    active_page: usize,
+}
+
+struct QueryPage {
+    sql: String,
+    /// `0` has not started. `u64::MAX` was skipped or cancelled.
+    request: u64,
+    loading: bool,
+    error: Option<String>,
+    result: Option<ResultSet>,
+    message: String,
+    elapsed_ms: Option<u128>,
+}
+
+#[derive(Clone)]
+struct NavPlace {
+    connection_id: Uuid,
+    schema: String,
+    table: String,
 }
 
 #[derive(Clone)]
@@ -641,6 +690,8 @@ impl TableXApp {
             grid_edit: None,
             find_open: false,
             find_query: String::new(),
+            find_replace: String::new(),
+            focus_replace: false,
             find_jump: None,
             focus_find: false,
             schema_edit: None,
@@ -671,6 +722,24 @@ impl TableXApp {
             frame_time_log: std::env::var("TABLEX_FRAME_TIME")
                 .ok()
                 .filter(|value| value.contains('/') || value.ends_with(".log")),
+            cancelled_requests: HashSet::new(),
+            complete_open: false,
+            complete_for: 0,
+            complete_start: 0,
+            complete_end: 0,
+            complete_prefix: String::new(),
+            complete_items: Vec::new(),
+            complete_index: 0,
+            complete_dismissed: false,
+            complete_force: false,
+            column_cache: HashMap::new(),
+            columns_requested: HashSet::new(),
+            settings_open: false,
+            save_as_open: false,
+            save_as_path: String::new(),
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            nav_suppress: false,
         }
     }
 
@@ -1080,6 +1149,10 @@ impl TableXApp {
                         apply_table_meta(&mut tab.meta, &outcome.result);
                         continue;
                     }
+                    if self.owns_query_request(request_id) {
+                        self.note_query_success(request_id, outcome, elapsed_ms);
+                        continue;
+                    }
                     let mut discarded_edits = false;
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.request == request_id) {
                         let restore = tab.restore_held && tab.mode == TableMode::Data;
@@ -1214,6 +1287,10 @@ impl TableXApp {
                                 fill_sqlite_file_size(path.as_deref(), &mut tab.meta);
                             }
                         }
+                        continue;
+                    }
+                    if self.owns_query_request(request_id) {
+                        self.note_query_failure(request_id, message);
                         continue;
                     }
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.request == request_id) {
@@ -1679,6 +1756,7 @@ impl TableXApp {
         mode: TableMode,
         force_new: bool,
     ) {
+        self.note_navigation(connection_id, schema, table);
         if !force_new {
             if let Some(index) = self.tabs.iter().position(|tab| {
                 tab.kind == TabKind::Table
@@ -1747,6 +1825,8 @@ impl TableXApp {
             nullable_request: 0,
             held_edits: None,
             restore_held: false,
+            pages: Vec::new(),
+            active_page: 0,
         });
         self.active_tab = self.tabs.len() - 1;
         let index = self.active_tab;
@@ -1802,6 +1882,8 @@ impl TableXApp {
             nullable_request: 0,
             held_edits: None,
             restore_held: false,
+            pages: Vec::new(),
+            active_page: 0,
         });
         self.active_tab = self.tabs.len() - 1;
     }
@@ -1869,6 +1951,8 @@ impl TableXApp {
             nullable_request: 0,
             held_edits: None,
             restore_held: false,
+            pages: Vec::new(),
+            active_page: 0,
         });
         self.active_tab = self.tabs.len() - 1;
         self.screen = Screen::Workspace;
@@ -2094,59 +2178,7 @@ impl TableXApp {
     }
 
     fn run_editor(&mut self, index: usize, all: bool) {
-        let Some(tab) = self.tabs.get(index) else {
-            return;
-        };
-        if tab.sql.trim().is_empty() {
-            self.tabs[index].error = Some("Query is empty".into());
-            return;
-        }
-        let Some(connection_id) = tab.connection_id else {
-            self.tabs[index].error = Some("Connect to a database before running SQL".into());
-            return;
-        };
-        if !self.is_connected(connection_id) {
-            self.tabs[index].error = Some("Not connected".into());
-            self.tabs[index].loading = false;
-            return;
-        }
-        let request = self.alloc_request();
-        let cursor = self.tabs[index].cursor;
-        let sql = if all {
-            self.tabs[index].sql.trim().to_string()
-        } else {
-            statement_at(&self.tabs[index].sql, cursor)
-        };
-        if sql.is_empty() {
-            self.tabs[index].error = Some("Query is empty".into());
-            return;
-        }
-        let max_rows = self.tabs[index].row_limit.unwrap_or(u64::MAX);
-        let writes = if all {
-            tablex_core::split_statements(&sql)
-                .iter()
-                .any(|part| !statement_is_read_only(part))
-        } else {
-            !statement_is_read_only(&sql)
-        };
-        if self.read_only && writes {
-            self.tabs[index].loading = false;
-            self.tabs[index].error = Some("Read-only is on. This statement was not run.".into());
-            self.push_toast("Read-only is on. This statement was not run.");
-            return;
-        }
-        self.tabs[index].request = request;
-        self.tabs[index].loading = true;
-        self.tabs[index].error = None;
-        self.tabs[index].log.push(ConsoleEntry {
-            at: timestamp_now(),
-            sql: sql.clone(),
-            failed: false,
-        });
-        self.push_log(sql.clone(), false);
-        self.engine.execute(request, connection_id, sql, max_rows);
-        self.status = "Running query…".into();
-        self.request_tick();
+        self.launch_editor(index, all);
     }
 
     fn load_schema(&mut self, connection_id: Uuid, schema: &str) {
@@ -2274,6 +2306,9 @@ impl TableXApp {
             SideKind::ExportColumns => self.note_export_columns(result),
             SideKind::ExportData { index } => self.note_export_data(index, result),
             SideKind::ExportCatalog { index } => self.note_export_catalog(index, result),
+            SideKind::ColumnCatalog => {
+                self.store_column_catalog(query.connection_id, result);
+            }
             SideKind::RedisLoad => {
                 let pair = self
                     .redis_draft
@@ -2293,6 +2328,9 @@ impl TableXApp {
     }
 
     fn fail_side(&mut self, query: SideQuery, message: &str) {
+        if matches!(query.kind, SideKind::ColumnCatalog) {
+            return;
+        }
         self.log_on_connection(query.connection_id, &format!("-- {message}"));
         if let SideKind::OverviewMeta { schema, name } = &query.kind {
             let sqlite = self

@@ -181,6 +181,9 @@ enum Job {
         schema: String,
         table: String,
     },
+    CancelQuery {
+        connection_id: Uuid,
+    },
 }
 
 pub struct EngineHandle {
@@ -422,6 +425,11 @@ impl EngineHandle {
             schema: schema.into(),
             table: table.into(),
         });
+    }
+
+    /// Stop statements the session is running. The UI drops late results itself.
+    pub fn cancel_query(&self, connection_id: Uuid) {
+        self.send(Job::CancelQuery { connection_id });
     }
 
     pub fn cancel_import(&self, request_id: u64) {
@@ -996,6 +1004,11 @@ async fn dispatch(
                 },
             ),
         },
+        Job::CancelQuery { connection_id } => {
+            if let Ok(session) = lookup(&sessions, connection_id).await {
+                let _ = session.cancel().await;
+            }
+        }
     }
 }
 

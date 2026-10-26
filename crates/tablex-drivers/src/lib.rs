@@ -67,6 +67,10 @@ impl DatabaseSession for OpenSession {
         self.session.execute(sql, max_rows).await
     }
 
+    async fn cancel(&self) -> Result<()> {
+        self.session.cancel().await
+    }
+
     async fn set_default_schema(&self, schema: &str) -> Result<()> {
         self.session.set_default_schema(schema).await
     }
