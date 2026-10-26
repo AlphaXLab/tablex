@@ -36,12 +36,9 @@ pub const TOOLBAR_GLYPH: f32 = 17.0;
 pub const TOOLBAR_ICON_GAP: f32 = 8.0;
 /// Extra space, on top of [`TOOLBAR_ICON_GAP`], between logical groups.
 pub const TOOLBAR_GROUP_EXTRA: f32 = 10.0;
-/// Gap from the 17 pt database glyph box to the dim "SQL" label.
-///
-/// The database stroke ends about 1.5 pt inside that box, so the visible ink
-/// gap is this plus that inset — at least 8 pt, still tighter than a group gap.
-pub const TOOLBAR_SQL_GAP: f32 = 8.0;
-/// Air between the SQL label / the first right icon and the connection pill.
+/// Semibold "SQL" glyph inside its own 28 pt hit target. Cap height tracks the 17 pt icons.
+pub const TOOLBAR_SQL_FONT: f32 = 12.0;
+/// Air between the last left button / the first right icon and the connection pill.
 pub const TOOLBAR_PILL_GAP: f32 = 20.0;
 pub const TOOLBAR_PILL_H: f32 = 26.0;
 /// Floor for the connection pill. The pill gives up width before icon pitch changes.
@@ -74,14 +71,6 @@ pub fn toolbar_vert_pad() -> f32 {
     (toolbar_height() - TOOLBAR_ICON) / 2.0
 }
 
-/// `Ui::add_space` before the "SQL" label when `item_spacing.x` is [`TOOLBAR_ICON_GAP`].
-///
-/// The 17 pt glyph is centered in the 28 pt hit target. This cancels that inset
-/// and the item spacing so the label sits [`TOOLBAR_SQL_GAP`] past the glyph box.
-pub fn toolbar_sql_leading() -> f32 {
-    TOOLBAR_SQL_GAP - (TOOLBAR_ICON - TOOLBAR_GLYPH) * 0.5 - TOOLBAR_ICON_GAP
-}
-
 /// `Ui::add_space` that, together with item spacing, yields [`TOOLBAR_PILL_GAP`].
 pub fn toolbar_pill_leading() -> f32 {
     TOOLBAR_PILL_GAP - TOOLBAR_ICON_GAP
@@ -95,17 +84,6 @@ pub fn toolbar_pill_leading() -> f32 {
 pub fn toolbar_right_cluster_width() -> f32 {
     let gap = TOOLBAR_ICON_GAP;
     gap + toolbar_pill_leading() + 7.0 * TOOLBAR_ICON + 6.0 * gap + 2.0 * TOOLBAR_GROUP_EXTRA
-}
-
-/// Visible gap from the database stroke to the "SQL" label rect.
-///
-/// Ellipse right edge is viewBox x=21 and the stroke is 2, so the ink ends at
-/// x=22 of the 24-wide box.
-#[cfg(test)]
-pub fn toolbar_sql_ink_gap() -> f32 {
-    let ink_right = 21.0 + 1.0;
-    let inset = (24.0 - ink_right) * (TOOLBAR_GLYPH / 24.0);
-    TOOLBAR_SQL_GAP + inset
 }
 
 /// Frame around the toolbar. Left and right differ so both end icons' ink
@@ -139,18 +117,7 @@ mod toolbar_layout_tests {
         assert!((34.0..=38.0).contains(&pitch), "pitch {pitch}");
         assert!((6.0..10.0).contains(&TOOLBAR_ICON_GAP));
         assert!((8.0..14.0).contains(&TOOLBAR_GROUP_EXTRA));
-        assert!((6.0..=12.0).contains(&TOOLBAR_SQL_GAP));
-        let from_glyph =
-            (TOOLBAR_ICON - TOOLBAR_GLYPH) * 0.5 + TOOLBAR_ICON_GAP + toolbar_sql_leading();
-        assert!(
-            (from_glyph - TOOLBAR_SQL_GAP).abs() < 0.1,
-            "sql gap from glyph {from_glyph}"
-        );
-        assert!(
-            toolbar_sql_ink_gap() >= 8.0,
-            "SQL ink gap {}",
-            toolbar_sql_ink_gap()
-        );
+        assert!((11.0..=12.0).contains(&TOOLBAR_SQL_FONT));
         assert!((toolbar_pill_leading() + TOOLBAR_ICON_GAP - TOOLBAR_PILL_GAP).abs() < 0.1);
         for height in [TOOLBAR_H, TOOLBAR_H_MACOS] {
             let pad = (height - TOOLBAR_ICON) / 2.0;
@@ -168,40 +135,6 @@ mod toolbar_layout_tests {
         let margin = toolbar_margin();
         assert_eq!(margin.left, TOOLBAR_EDGE_PAD as i8);
         assert_eq!(margin.right, TOOLBAR_EDGE_PAD_RIGHT as i8);
-    }
-
-    /// The label used to sit on the database icon (negative item gap, PRs #8/#18).
-    #[test]
-    fn sql_label_sits_eight_points_from_the_glyph() {
-        let ctx = egui::Context::default();
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(900.0, 80.0),
-            )),
-            ..Default::default()
-        };
-        let mut gap = None;
-        let output = ctx.run_ui(input, |ui| {
-            ui.spacing_mut().item_spacing.x = TOOLBAR_ICON_GAP;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = TOOLBAR_ICON_GAP;
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(TOOLBAR_ICON, TOOLBAR_ICON),
-                    egui::Sense::hover(),
-                );
-                ui.add_space(toolbar_sql_leading());
-                let label = ui.label(egui::RichText::new("SQL").size(12.0));
-                let glyph_right = rect.center().x + TOOLBAR_GLYPH * 0.5;
-                gap = Some(label.rect.left() - glyph_right);
-            });
-        });
-        output.drop_without_applying_deltas();
-        let gap = gap.expect("toolbar row laid out");
-        assert!(
-            (gap - TOOLBAR_SQL_GAP).abs() < 1.5,
-            "SQL should sit ~{TOOLBAR_SQL_GAP} pt from the glyph, got {gap}"
-        );
     }
 
     /// Same spacing sequence as the workspace toolbar, without the app state.
@@ -238,8 +171,7 @@ mod toolbar_layout_tests {
                 let lock = icon(ui);
                 ui.add_space(TOOLBAR_GROUP_EXTRA);
                 let db = icon(ui);
-                ui.add_space(toolbar_sql_leading());
-                let sql = ui.label(egui::RichText::new("SQL").size(12.0));
+                let sql = icon(ui);
                 ui.add_space(toolbar_pill_leading());
                 let right_w = toolbar_right_cluster_width();
                 let pill_w = (ui.available_width() - right_w).max(TOOLBAR_PILL_MIN);
@@ -262,7 +194,7 @@ mod toolbar_layout_tests {
                     list,
                     lock,
                     db,
-                    sql.rect,
+                    sql,
                     pill,
                     chart,
                     refresh,
@@ -304,8 +236,12 @@ mod toolbar_layout_tests {
         near(list.left() - eye.left(), pitch, "eye pitch");
         near(lock.left() - list.right(), group, "list|lock");
         near(db.left() - lock.right(), group, "lock|db");
-        let glyph_right = db.center().x + TOOLBAR_GLYPH * 0.5;
-        near(sql.left() - glyph_right, TOOLBAR_SQL_GAP, "sql glyph gap");
+        near(sql.left() - db.left(), pitch, "db|sql pitch");
+        near(
+            sql.left() - db.left(),
+            list.left() - eye.left(),
+            "db|sql matches eye|list",
+        );
         near(pill.left() - sql.right(), TOOLBAR_PILL_GAP, "sql|pill");
         near(chart.left() - pill.right(), TOOLBAR_PILL_GAP, "pill|chart");
         near(refresh.left() - chart.left(), pitch, "chart pitch");

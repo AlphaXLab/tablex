@@ -50,6 +50,15 @@ fn lock_panel_width(ui: &mut egui::Ui) {
     ui.set_min_width(width);
 }
 
+/// New Tab is ⌘T / Ctrl+T and opens a SQL query tab.
+fn new_sql_tip() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "New SQL Query (⌘T)"
+    } else {
+        "New SQL Query (Ctrl+T)"
+    }
+}
+
 /// Left inset for macOS traffic lights that share the toolbar row.
 ///
 /// Only reserve space when the lights are actually drawn over this bar
@@ -171,6 +180,7 @@ impl TableXApp {
         let mut quick_look = false;
         let mut open_anything = false;
         let mut metrics = false;
+        let mut new_sql = false;
         let mut overflow = OverflowAction::None;
         let mut sidebar = self.show_sidebar;
         let mut inspector = self.show_inspector;
@@ -270,11 +280,11 @@ impl TableXApp {
                     }
                 }
             });
-            // ~8 pt of ink between the database glyph and this faint label.
-            // `toolbar_sql_leading` cancels the empty side of the 28 pt target.
-            ui.add_space(theme::toolbar_sql_leading());
-            ui.label(egui::RichText::new("SQL").color(pal.text_faint).size(12.0));
-            // 20 pt from the label to the pill. The pill is the only flexible
+            // SQL is its own button at the same pitch as eye | list, not a label on the database icon.
+            if widgets::toolbar_sql(ui, new_sql_tip()).clicked() {
+                new_sql = true;
+            }
+            // 20 pt from the SQL button to the pill. The pill is the only flexible
             // item and shrinks (down to TOOLBAR_PILL_MIN) before the icons move.
             ui.add_space(theme::toolbar_pill_leading());
             let right_w = theme::toolbar_right_cluster_width();
@@ -394,6 +404,9 @@ impl TableXApp {
         }
         if open_anything {
             self.apply_menu(super::menu::MenuAction::OpenAnything);
+        }
+        if new_sql {
+            self.new_query();
         }
         match overflow {
             OverflowAction::None => {}
