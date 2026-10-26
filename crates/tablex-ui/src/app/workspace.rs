@@ -3278,136 +3278,183 @@ impl TableXApp {
                     .max_rect(footer.shrink2(egui::vec2(8.0, 4.0)))
                     .id_salt(("table-footer", self.panes.active_id(), tab_id)),
             );
-            footer_ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let shown = if mode == TableMode::Index {
-                    TableMode::Structure
-                } else {
-                    mode
-                };
-                let pane_id = self.panes.active_id();
-                mode_pick = mode_control(ui, shown, allow_structure, pane_id, tab_id);
-                if allow_structure && matches!(mode, TableMode::Structure | TableMode::Index) {
-                    structure_pick = structure_page_control(ui, mode, pane_id, tab_id);
+            let add_label = match mode {
+                TableMode::Data => {
+                    if is_redis {
+                        "Key"
+                    } else {
+                        "Row"
+                    }
                 }
-                let add_label = match mode {
-                    TableMode::Data => {
-                        if is_redis {
-                            "Key"
-                        } else {
-                            "Row"
+                TableMode::Structure => "Column",
+                TableMode::Index => "Index",
+            };
+            let pane_id = self.panes.active_id();
+            let budget = footer_budget(
+                &footer_ui,
+                mode,
+                allow_structure,
+                dirty_count,
+                &count,
+                add_label,
+            );
+            let fit = footer_fit(footer_ui.max_rect().width(), &budget);
+            // A single pane always uses the centered-count row, so its spacing
+            // stays put. Split panes take that same row only while the count fits.
+            if self.panes.len() <= 1 || fit == FooterFit::Full {
+                footer_ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let shown = if mode == TableMode::Index {
+                        TableMode::Structure
+                    } else {
+                        mode
+                    };
+                    mode_pick = mode_control(ui, shown, allow_structure, pane_id, tab_id);
+                    if allow_structure && matches!(mode, TableMode::Structure | TableMode::Index)
+                    {
+                        structure_pick = structure_page_control(ui, mode, pane_id, tab_id);
+                    }
+                    if allow_structure && plus_button(ui, add_label).clicked() {
+                        add_clicked = true;
+                    }
+                    if dirty_count > 0 && mode == TableMode::Data {
+                        if footer_button(ui, "Commit", true).clicked() {
+                            commit_clicked = true;
+                        }
+                        if footer_button(ui, "Discard", false).clicked() {
+                            discard_clicked = true;
                         }
                     }
-                    TableMode::Structure => "Column",
-                    TableMode::Index => "Index",
-                };
-                if allow_structure && plus_button(ui, add_label).clicked() {
-                    add_clicked = true;
-                }
-                if dirty_count > 0 && mode == TableMode::Data {
-                    if footer_button(ui, "Commit", true).clicked() {
-                        commit_clicked = true;
-                    }
-                    if footer_button(ui, "Discard", false).clicked() {
-                        discard_clicked = true;
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let hits = pager_control(
-                        ui,
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let hits = pager_control(
+                            ui,
+                            can_prev,
+                            can_next,
+                            limit_open,
+                            pane_id,
+                            tab_id,
+                        );
+                        if hits.prev.clicked() && can_prev {
+                            page_delta = -1;
+                        }
+                        if hits.next.clicked() && can_next {
+                            page_delta = 1;
+                        }
+                        if hits.gear.clicked() {
+                            limit_open = !limit_open;
+                            if limit_open {
+                                limit_draft = limit.to_string();
+                                offset_draft = if offset == 0 {
+                                    String::new()
+                                } else {
+                                    offset.to_string()
+                                };
+                            }
+                        }
+                        if limit_open {
+                            egui::Popup::from_response(&hits.gear)
+                                .open_bool(&mut limit_open)
+                                .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+                                .align(egui::RectAlign::TOP_END)
+                                .gap(8.0)
+                                .width(236.0)
+                                .show(|ui| {
+                                    ui.set_min_width(220.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [64.0, 24.0],
+                                            egui::Label::new(
+                                                egui::RichText::new("Limit").color(pal.text),
+                                            ),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut limit_draft)
+                                                .desired_width(128.0)
+                                                .font(theme::mono(13.0)),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [64.0, 24.0],
+                                            egui::Label::new(
+                                                egui::RichText::new("Offset").color(pal.text),
+                                            ),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut offset_draft)
+                                                .hint_text("Offset")
+                                                .desired_width(128.0)
+                                                .font(theme::mono(13.0)),
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add_sized([220.0, 28.0], egui::Button::new("Go"))
+                                        .clicked()
+                                    {
+                                        go = true;
+                                    }
+                                });
+                        }
+                        if footer_button(ui, "Columns", columns_open).clicked() {
+                            columns_clicked = true;
+                        }
+                        if footer_button(ui, "Filters", filters_open).clicked() {
+                            filters_clicked = true;
+                        }
+                        // Whatever is left sits between the row actions and Filters.
+                        // Centering here keeps the count off Commit and Discard.
+                        let gap = ui.available_size();
+                        if gap.x > 8.0 {
+                            let (rect, _) = ui.allocate_exact_size(gap, Sense::hover());
+                            let mut label = ui.painter().clone();
+                            label.shrink_clip_rect(rect);
+                            label.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                &count,
+                                theme::ui(12.5),
+                                pal.text_muted,
+                            );
+                        }
+                    });
+                });
+            } else {
+                let hits = paint_compact_table_footer(
+                    &mut footer_ui,
+                    fit,
+                    &budget,
+                    mode,
+                    allow_structure,
+                    add_label,
+                    &mut CompactFooterInput {
+                        dirty_count,
                         can_prev,
                         can_next,
-                        limit_open,
-                        self.panes.active_id(),
+                        filters_open,
+                        columns_open,
+                        limit_open: &mut limit_open,
+                        limit_draft: &mut limit_draft,
+                        offset_draft: &mut offset_draft,
+                        limit,
+                        offset,
+                        pane_id,
                         tab_id,
-                    );
-                    if hits.prev.clicked() && can_prev {
-                        page_delta = -1;
-                    }
-                    if hits.next.clicked() && can_next {
-                        page_delta = 1;
-                    }
-                    if hits.gear.clicked() {
-                        limit_open = !limit_open;
-                        if limit_open {
-                            limit_draft = limit.to_string();
-                            offset_draft = if offset == 0 {
-                                String::new()
-                            } else {
-                                offset.to_string()
-                            };
-                        }
-                    }
-                    if limit_open {
-                        egui::Popup::from_response(&hits.gear)
-                            .open_bool(&mut limit_open)
-                            .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
-                            .align(egui::RectAlign::TOP_END)
-                            .gap(8.0)
-                            .width(236.0)
-                            .show(|ui| {
-                                ui.set_min_width(220.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [64.0, 24.0],
-                                        egui::Label::new(
-                                            egui::RichText::new("Limit").color(pal.text),
-                                        ),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut limit_draft)
-                                            .desired_width(128.0)
-                                            .font(theme::mono(13.0)),
-                                    );
-                                });
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [64.0, 24.0],
-                                        egui::Label::new(
-                                            egui::RichText::new("Offset").color(pal.text),
-                                        ),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut offset_draft)
-                                            .hint_text("Offset")
-                                            .desired_width(128.0)
-                                            .font(theme::mono(13.0)),
-                                    );
-                                });
-                                ui.add_space(8.0);
-                                if ui
-                                    .add_sized([220.0, 28.0], egui::Button::new("Go"))
-                                    .clicked()
-                                {
-                                    go = true;
-                                }
-                            });
-                    }
-                    if footer_button(ui, "Columns", columns_open).clicked() {
-                        columns_clicked = true;
-                    }
-                    if footer_button(ui, "Filters", filters_open).clicked() {
-                        filters_clicked = true;
-                    }
-                    // Whatever is left sits between the row actions and Filters.
-                    // Centering here keeps the count off Commit and Discard.
-                    let gap = ui.available_size();
-                    if gap.x > 8.0 {
-                        let (rect, _) = ui.allocate_exact_size(gap, Sense::hover());
-                        let mut label = ui.painter().clone();
-                        label.shrink_clip_rect(rect);
-                        label.text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            &count,
-                            theme::ui(12.5),
-                            pal.text_muted,
-                        );
-                    }
-                });
-            });
+                        pal,
+                    },
+                );
+                mode_pick = hits.mode_pick;
+                structure_pick = hits.structure_pick;
+                add_clicked = hits.add_clicked;
+                commit_clicked = hits.commit_clicked;
+                discard_clicked = hits.discard_clicked;
+                page_delta = hits.page_delta;
+                go = hits.go;
+                filters_clicked = hits.filters_clicked;
+                columns_clicked = hits.columns_clicked;
+            }
         }
 
         if log_h > 0.0 {
@@ -4691,6 +4738,382 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+const FOOTER_GAP: f32 = 8.0;
+const FOOTER_ICON: f32 = 28.0;
+const FOOTER_PAGER_W: f32 = 34.0 * 3.0;
+const FOOTER_MODE_SEG: f32 = 96.0;
+const FOOTER_PAGE_SEG: f32 = 84.0;
+
+/// How a table footer spends a narrow row. The wide row (count included) is
+/// [`FooterFit::Full`] and keeps the original centered layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FooterFit {
+    Full,
+    NoCount,
+    Icons,
+    Clip,
+}
+
+struct FooterBudget {
+    left: f32,
+    right_text: f32,
+    right_icons: f32,
+    count: f32,
+}
+
+struct CompactFooterHits {
+    mode_pick: Option<TableMode>,
+    structure_pick: Option<TableMode>,
+    add_clicked: bool,
+    commit_clicked: bool,
+    discard_clicked: bool,
+    page_delta: i64,
+    go: bool,
+    filters_clicked: bool,
+    columns_clicked: bool,
+}
+
+struct CompactFooterInput<'a> {
+    dirty_count: usize,
+    can_prev: bool,
+    can_next: bool,
+    filters_open: bool,
+    columns_open: bool,
+    limit_open: &'a mut bool,
+    limit_draft: &'a mut String,
+    offset_draft: &'a mut String,
+    limit: u64,
+    offset: u64,
+    pane_id: u64,
+    tab_id: u64,
+    pal: theme::Palette,
+}
+
+enum FooterGlyph {
+    Filter,
+    Columns,
+}
+
+fn footer_text_width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), theme::ui(12.5), Color32::WHITE)
+        .size()
+        .x
+}
+
+fn footer_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    footer_text_width(ui, label) + 28.0
+}
+
+fn plus_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    footer_text_width(ui, label) + 40.0
+}
+
+fn sum_with_gaps(widths: &[f32], gap: f32) -> f32 {
+    if widths.is_empty() {
+        0.0
+    } else {
+        widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32
+    }
+}
+
+fn footer_budget(
+    ui: &egui::Ui,
+    mode: TableMode,
+    allow_structure: bool,
+    dirty_count: usize,
+    count: &str,
+    add_label: &str,
+) -> FooterBudget {
+    let mut left = Vec::new();
+    let segments = if allow_structure { 2.0 } else { 1.0 };
+    left.push(FOOTER_MODE_SEG * segments);
+    if allow_structure && matches!(mode, TableMode::Structure | TableMode::Index) {
+        left.push(FOOTER_PAGE_SEG * 2.0);
+    }
+    if allow_structure {
+        left.push(plus_button_width(ui, add_label));
+    }
+    if dirty_count > 0 && mode == TableMode::Data {
+        left.push(footer_button_width(ui, "Commit"));
+        left.push(footer_button_width(ui, "Discard"));
+    }
+    FooterBudget {
+        left: sum_with_gaps(&left, FOOTER_GAP),
+        right_text: sum_with_gaps(
+            &[
+                footer_button_width(ui, "Filters"),
+                footer_button_width(ui, "Columns"),
+                FOOTER_PAGER_W,
+            ],
+            FOOTER_GAP,
+        ),
+        right_icons: sum_with_gaps(&[FOOTER_ICON, FOOTER_ICON, FOOTER_PAGER_W], FOOTER_GAP),
+        count: footer_text_width(ui, count),
+    }
+}
+
+fn footer_fit(available: f32, budget: &FooterBudget) -> FooterFit {
+    let gap = FOOTER_GAP;
+    // Half a point absorbs font rounding so a row that actually fits stays full.
+    let available = available + 0.5;
+    if budget.left + gap + budget.count + gap + budget.right_text <= available {
+        FooterFit::Full
+    } else if budget.left + gap + budget.right_text <= available {
+        FooterFit::NoCount
+    } else if budget.left + gap + budget.right_icons <= available {
+        FooterFit::Icons
+    } else {
+        FooterFit::Clip
+    }
+}
+
+/// Visible widths measured from the left of the footer content.
+/// The left lane ends at or before the right lane starts.
+fn footer_lanes(available: f32, left: f32, right: f32, gap: f32) -> (f32, f32) {
+    let available = available.max(0.0);
+    let left = left.max(0.0);
+    let right = right.max(0.0);
+    let gap = gap.max(0.0);
+    if left + gap + right <= available {
+        (left, (available - right).max(left + gap))
+    } else if left + gap < available {
+        (left, left + gap)
+    } else {
+        (available, available)
+    }
+}
+
+fn footer_lane(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    rtl: bool,
+) -> egui::Ui {
+    let layout = if rtl {
+        Layout::right_to_left(egui::Align::Center)
+    } else {
+        Layout::left_to_right(egui::Align::Center)
+    };
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(layout)
+            .id_salt(salt),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.spacing_mut().item_spacing.x = FOOTER_GAP;
+    child
+}
+
+fn paint_compact_table_footer(
+    ui: &mut egui::Ui,
+    fit: FooterFit,
+    budget: &FooterBudget,
+    mode: TableMode,
+    allow_structure: bool,
+    add_label: &str,
+    input: &mut CompactFooterInput<'_>,
+) -> CompactFooterHits {
+    let mut hits = CompactFooterHits {
+        mode_pick: None,
+        structure_pick: None,
+        add_clicked: false,
+        commit_clicked: false,
+        discard_clicked: false,
+        page_delta: 0,
+        go: false,
+        filters_clicked: false,
+        columns_clicked: false,
+    };
+    let icons = fit != FooterFit::NoCount;
+    let right_nat = if icons {
+        budget.right_icons
+    } else {
+        budget.right_text
+    };
+    let origin = ui.max_rect();
+    let (left_end, right_start) = footer_lanes(origin.width(), budget.left, right_nat, FOOTER_GAP);
+    let left_rect = Rect::from_min_size(origin.min, egui::vec2(left_end, origin.height()));
+    if left_rect.width() >= 1.0 {
+        let mut left = footer_lane(ui, left_rect, ("footer-left", input.pane_id, input.tab_id), false);
+        let shown = if mode == TableMode::Index {
+            TableMode::Structure
+        } else {
+            mode
+        };
+        hits.mode_pick = mode_control(&mut left, shown, allow_structure, input.pane_id, input.tab_id);
+        if allow_structure && matches!(mode, TableMode::Structure | TableMode::Index) {
+            hits.structure_pick = structure_page_control(&mut left, mode, input.pane_id, input.tab_id);
+        }
+        if allow_structure && plus_button(&mut left, add_label).clicked() {
+            hits.add_clicked = true;
+        }
+        if input.dirty_count > 0 && mode == TableMode::Data {
+            if footer_button(&mut left, "Commit", true).clicked() {
+                hits.commit_clicked = true;
+            }
+            if footer_button(&mut left, "Discard", false).clicked() {
+                hits.discard_clicked = true;
+            }
+        }
+    }
+    let right_rect = Rect::from_min_max(
+        egui::pos2(origin.min.x + right_start, origin.min.y),
+        origin.max,
+    );
+    if right_rect.width() >= 1.0 {
+        let mut right = footer_lane(ui, right_rect, ("footer-right", input.pane_id, input.tab_id), true);
+        let pager = pager_control(
+            &mut right,
+            input.can_prev,
+            input.can_next,
+            *input.limit_open,
+            input.pane_id,
+            input.tab_id,
+        );
+        if pager.prev.clicked() && input.can_prev {
+            hits.page_delta = -1;
+        }
+        if pager.next.clicked() && input.can_next {
+            hits.page_delta = 1;
+        }
+        if pager.gear.clicked() {
+            *input.limit_open = !*input.limit_open;
+            if *input.limit_open {
+                *input.limit_draft = input.limit.to_string();
+                *input.offset_draft = if input.offset == 0 {
+                    String::new()
+                } else {
+                    input.offset.to_string()
+                };
+            }
+        }
+        if *input.limit_open {
+            let pal = input.pal;
+            egui::Popup::from_response(&pager.gear)
+                .open_bool(input.limit_open)
+                .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+                .align(egui::RectAlign::TOP_END)
+                .gap(8.0)
+                .width(236.0)
+                .show(|ui| {
+                    ui.set_min_width(220.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [64.0, 24.0],
+                            egui::Label::new(egui::RichText::new("Limit").color(pal.text)),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(input.limit_draft)
+                                .desired_width(128.0)
+                                .font(theme::mono(13.0)),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [64.0, 24.0],
+                            egui::Label::new(egui::RichText::new("Offset").color(pal.text)),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(input.offset_draft)
+                                .hint_text("Offset")
+                                .desired_width(128.0)
+                                .font(theme::mono(13.0)),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    if ui
+                        .add_sized([220.0, 28.0], egui::Button::new("Go"))
+                        .clicked()
+                    {
+                        hits.go = true;
+                    }
+                });
+        }
+        if icons {
+            if footer_icon_button(&mut right, FooterGlyph::Columns, "Columns", input.columns_open)
+                .clicked()
+            {
+                hits.columns_clicked = true;
+            }
+            if footer_icon_button(&mut right, FooterGlyph::Filter, "Filters", input.filters_open)
+                .clicked()
+            {
+                hits.filters_clicked = true;
+            }
+        } else {
+            if footer_button(&mut right, "Columns", input.columns_open).clicked() {
+                hits.columns_clicked = true;
+            }
+            if footer_button(&mut right, "Filters", input.filters_open).clicked() {
+                hits.filters_clicked = true;
+            }
+        }
+    }
+    hits
+}
+
+fn footer_icon_button(
+    ui: &mut egui::Ui,
+    glyph: FooterGlyph,
+    tip: &str,
+    active: bool,
+) -> egui::Response {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(FOOTER_ICON, FOOTER_ICON), Sense::click());
+    let fill = if active {
+        pal.elevated
+    } else if response.hovered() {
+        pal.hover
+    } else {
+        pal.button
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, pal.separator),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0));
+    paint_footer_glyph(ui.painter(), icon_rect, glyph, pal.text);
+    response.on_hover_text(tip)
+}
+
+fn paint_footer_glyph(painter: &egui::Painter, rect: Rect, glyph: FooterGlyph, color: Color32) {
+    let stroke_w = (rect.width() * (2.0 / 24.0)).max(1.15);
+    let stroke = Stroke::new(stroke_w, color);
+    let map = |x: f32, y: f32| {
+        rect.min + egui::vec2(x / 24.0 * rect.width(), y / 24.0 * rect.height())
+    };
+    match glyph {
+        FooterGlyph::Filter => {
+            let points = [
+                (22.0, 3.0),
+                (2.0, 3.0),
+                (10.0, 12.46),
+                (10.0, 19.0),
+                (14.0, 21.0),
+                (14.0, 12.46),
+                (22.0, 3.0),
+            ];
+            for pair in points.windows(2) {
+                painter.line_segment([map(pair[0].0, pair[0].1), map(pair[1].0, pair[1].1)], stroke);
+            }
+        }
+        FooterGlyph::Columns => {
+            let bounds = Rect::from_min_max(map(3.0, 3.0), map(21.0, 21.0));
+            painter.rect_stroke(bounds, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            painter.line_segment([map(9.0, 3.0), map(9.0, 21.0)], stroke);
+            painter.line_segment([map(15.0, 3.0), map(15.0, 21.0)], stroke);
+        }
+    }
+}
+
 fn footer_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let pal = theme::palette(ui.visuals().dark_mode);
     let font = theme::ui(12.5);
@@ -5942,6 +6365,171 @@ mod tests {
     }
 
     #[test]
+    fn footer_fit_drops_the_count_before_the_labels() {
+        let budget = FooterBudget {
+            left: 200.0,
+            right_text: 250.0,
+            right_icons: 160.0,
+            count: 80.0,
+        };
+        assert_eq!(footer_fit(200.0 + 8.0 + 80.0 + 8.0 + 250.0, &budget), FooterFit::Full);
+        assert_eq!(footer_fit(200.0 + 8.0 + 250.0, &budget), FooterFit::NoCount);
+        assert_eq!(footer_fit(200.0 + 8.0 + 160.0, &budget), FooterFit::Icons);
+        assert_eq!(footer_fit(200.0 + 8.0 + 159.0, &budget), FooterFit::Clip);
+    }
+
+    #[test]
+    fn footer_lanes_never_overlap() {
+        let samples = [
+            (900.0, 260.0, 300.0),
+            (520.0, 260.0, 174.0),
+            (341.0, 264.0, 174.0),
+            (281.0, 446.0, 174.0),
+            (40.0, 260.0, 174.0),
+            (0.0, 10.0, 10.0),
+        ];
+        for (available, left, right) in samples {
+            let (left_end, right_start) = footer_lanes(available, left, right, 8.0);
+            assert!(
+                left_end <= right_start + 0.01,
+                "lanes overlap at {available}: {left_end} .. {right_start}"
+            );
+            assert!(right_start <= available + 0.01);
+            assert!(left_end <= available + 0.01);
+            if left + 8.0 >= available {
+                assert_eq!(right_start, available.max(0.0));
+                assert_eq!(left_end, available.max(0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_footer_clips_instead_of_stacking_labels() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut full = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 40.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let data = footer_budget(ui, TableMode::Data, true, 0, "1-4 of 4 rows", "Row");
+                let structure =
+                    footer_budget(ui, TableMode::Structure, true, 0, "1-4 of 4 rows", "Column");
+                // Minimum single-pane content (1100 window, 200 sidebar) still fits the count.
+                assert!(
+                    footer_fit(860.0, &data) == FooterFit::Full,
+                    "data footer changed at single-pane width: left {} count {} right {}",
+                    data.left,
+                    data.count,
+                    data.right_text
+                );
+                assert!(
+                    footer_fit(860.0, &structure) == FooterFit::Full,
+                    "structure footer changed at single-pane width: left {} count {} right {}",
+                    structure.left,
+                    structure.count,
+                    structure.right_text
+                );
+                // Two panes near 1280px: labels collapse, the groups still both fit.
+                assert_eq!(footer_fit(520.0, &data), FooterFit::Icons);
+                // Three panes, and a structure row that is wider than the pane: clip.
+                assert_eq!(footer_fit(340.0, &data), FooterFit::Clip);
+                assert_eq!(footer_fit(340.0, &structure), FooterFit::Clip);
+                let (left_end, right_start) =
+                    footer_lanes(340.0, structure.left, structure.right_icons, 8.0);
+                assert!(structure.left > 340.0);
+                assert_eq!(left_end, 340.0);
+                assert_eq!(right_start, 340.0);
+            },
+        );
+        full.textures_delta.clear();
+
+        let paint = |width: f32, mode: TableMode, label: &str| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 36.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let budget = footer_budget(ui, mode, true, 0, "1-4 of 4 rows", label);
+                    let fit = footer_fit(width, &budget);
+                    assert_ne!(fit, FooterFit::Full);
+                    let mut open = false;
+                    let mut limit_draft = String::new();
+                    let mut offset_draft = String::new();
+                    let _ = paint_compact_table_footer(
+                        ui,
+                        fit,
+                        &budget,
+                        mode,
+                        true,
+                        label,
+                        &mut CompactFooterInput {
+                            dirty_count: 0,
+                            can_prev: false,
+                            can_next: true,
+                            filters_open: false,
+                            columns_open: false,
+                            limit_open: &mut open,
+                            limit_draft: &mut limit_draft,
+                            offset_draft: &mut offset_draft,
+                            limit: 300,
+                            offset: 0,
+                            pane_id: 1,
+                            tab_id: 2,
+                            pal: theme::palette(true),
+                        },
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+
+        for (width, mode, label, name) in [
+            (340.0, TableMode::Data, "Row", "data"),
+            (520.0, TableMode::Data, "Row", "data"),
+            (340.0, TableMode::Structure, "Column", "structure"),
+            (520.0, TableMode::Structure, "Column", "structure"),
+        ] {
+            let shapes = paint(width, mode, label);
+            let mut clips = Vec::new();
+            for clipped in &shapes {
+                if !clips.iter().any(|clip: &Rect| clip == &clipped.clip_rect) {
+                    clips.push(clipped.clip_rect);
+                }
+            }
+            for (index, left) in clips.iter().enumerate() {
+                for right in clips.iter().skip(index + 1) {
+                    let overlap = left.intersect(*right);
+                    assert!(
+                        overlap.width() <= 0.5 || overlap.height() <= 0.5,
+                        "footer clips overlap at {width} {name}: {left:?} vs {right:?}"
+                    );
+                }
+            }
+            let labels = visible_footer_labels(&shapes);
+            for (i, (text_a, rect_a)) in labels.iter().enumerate() {
+                for (text_b, rect_b) in labels.iter().skip(i + 1) {
+                    let overlap = rect_a.intersect(*rect_b);
+                    assert!(
+                        overlap.width() <= 1.0 || overlap.height() <= 1.0,
+                        "{text_a:?} overlaps {text_b:?} at {width} {name}"
+                    );
+                }
+            }
+            assert!(
+                !labels.iter().any(|(text, _)| text.contains(" of ")),
+                "row count stayed on a narrow footer at {width} {name}: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
     fn scrolled_relation_label_stays_under_the_chrome() {
         let ctx = egui::Context::default();
         let raw = egui::RawInput {
@@ -6020,6 +6608,31 @@ mod tests {
         assert!(pragma.contains("c.name"), "{pragma}");
         assert!(pragma.contains(r#"f."table""#), "{pragma}");
         assert!(!pragma.contains("c. name"), "{pragma}");
+    }
+
+    fn visible_footer_labels(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
+        fn walk(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    let visible = rect.intersect(clip);
+                    if visible.width() > 1.0 && visible.height() > 1.0 {
+                        out.push((text.galley.text().to_string(), visible));
+                    }
+                }
+                egui::Shape::Vec(list) => {
+                    for child in list {
+                        walk(child, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut labels = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, clipped.clip_rect, &mut labels);
+        }
+        labels
     }
 
     fn shape_has_label(shape: &egui::Shape, needle: &str) -> bool {

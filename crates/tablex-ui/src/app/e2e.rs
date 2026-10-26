@@ -15,6 +15,7 @@ impl TableXApp {
             return;
         };
         self.request_tick();
+        self.e2e_apply_window_size();
         if mode == "workspace-switch" {
             self.tick_workspace_switch();
             return;
@@ -39,12 +40,21 @@ impl TableXApp {
                     if mode == "diagram" && std::env::var_os("TABLEX_E2E_PNG").is_some() {
                         self.export_diagram_png();
                     }
-                    self.e2e_phase = 3;
+                    if self.e2e_wants_structure() && matches!(mode.as_str(), "panes" | "panes-down")
+                    {
+                        self.e2e_show_structure();
+                        self.e2e_phase = 6;
+                    } else {
+                        self.e2e_phase = 3;
+                    }
                 }
             }
             3 => {
                 self.e2e_mark_ready(&mode);
                 self.e2e_phase = 4;
+            }
+            6 if self.e2e_structure_loaded() => {
+                self.e2e_phase = 3;
             }
             _ => {}
         }
@@ -303,12 +313,20 @@ INSERT INTO e2e_import (id, label) VALUES (2, 'beta');
             }
             3 => {
                 if self.panes_all_have_data(3) {
-                    self.e2e_phase = 4;
+                    if self.e2e_wants_structure() {
+                        self.e2e_show_structure();
+                        self.e2e_phase = 6;
+                    } else {
+                        self.e2e_phase = 4;
+                    }
                 }
             }
             4 => {
                 self.e2e_mark_ready("panes-3");
                 self.e2e_phase = 5;
+            }
+            6 if self.e2e_structure_loaded() => {
+                self.e2e_phase = 4;
             }
             _ => {}
         }
@@ -395,6 +413,57 @@ INSERT INTO e2e_import (id, label) VALUES (2, 'beta');
                     .any(|tab| tab.result.is_some())
             });
         live && other
+    }
+
+    fn e2e_wants_structure(&self) -> bool {
+        std::env::var_os("TABLEX_E2E_STRUCTURE").is_some()
+    }
+
+    /// The focused pane is the one just split into view. Show its table structure
+    /// so a screenshot can check Columns|Indexes against the right-hand controls.
+    fn e2e_show_structure(&mut self) {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.kind == super::TabKind::Table)
+        else {
+            return;
+        };
+        if self.tabs[index].mode != super::TableMode::Structure {
+            self.tabs[index].mode = super::TableMode::Structure;
+            self.reload_table(index);
+        }
+    }
+
+    fn e2e_structure_loaded(&self) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.kind == super::TabKind::Table
+                && tab.mode == super::TableMode::Structure
+                && !tab.loading
+                && (tab.error.is_some()
+                    || tab.result.as_ref().is_some_and(|set| {
+                        set.columns.iter().any(|column| column.name == "nullable")
+                    }))
+        })
+    }
+
+    fn e2e_apply_window_size(&self) {
+        let Ok(spec) = std::env::var("TABLEX_E2E_SIZE") else {
+            return;
+        };
+        let Some((width, height)) = spec.split_once('x').or_else(|| spec.split_once('X')) else {
+            return;
+        };
+        let (Ok(width), Ok(height)) = (width.trim().parse::<f32>(), height.trim().parse::<f32>())
+        else {
+            return;
+        };
+        if width < 200.0 || height < 200.0 {
+            return;
+        }
+        self.ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(
+            eframe::egui::vec2(width, height),
+        ));
     }
 
     fn e2e_mark_ready(&self, mode: &str) {
