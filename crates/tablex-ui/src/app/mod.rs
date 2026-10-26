@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::theme;
 
+mod edit_actions;
 mod export_ui;
 mod files;
 mod form;
@@ -109,6 +110,14 @@ pub struct TableXApp {
     commit_requests: HashMap<u64, u64>,
     commit_failed: bool,
     grid_edit: Option<crate::grid::GridEdit>,
+    find_open: bool,
+    find_query: String,
+    /// Char range `[start, end)` to select in the SQL editor on the next paint.
+    find_jump: Option<(usize, usize)>,
+    focus_find: bool,
+    schema_edit: Option<edit_actions::SchemaEdit>,
+    /// Stops Ctrl+V from pasting twice when both the shortcut and the paste event fire.
+    pasted_this_frame: bool,
     /// Calendar popover opened from a temporal cell's Date Picker… action.
     date_picker: Option<crate::temporal::DatePickerState>,
     field_editor: Option<FieldEditor>,
@@ -392,6 +401,10 @@ struct Tab {
     /// Column name → nullability and default, from the structure query.
     column_meta: HashMap<String, crate::value_menu::ColumnMeta>,
     nullable_request: u64,
+    /// Data-mode edits parked while Structure or Index is showing.
+    held_edits: Option<edit_actions::HeldEdits>,
+    /// Put `held_edits` back when the next Data result arrives.
+    restore_held: bool,
 }
 
 #[derive(Clone)]
@@ -626,6 +639,12 @@ impl TableXApp {
             commit_requests: HashMap::new(),
             commit_failed: false,
             grid_edit: None,
+            find_open: false,
+            find_query: String::new(),
+            find_jump: None,
+            focus_find: false,
+            schema_edit: None,
+            pasted_this_frame: false,
             date_picker: None,
             field_editor: None,
             focus_field: None,
@@ -729,14 +748,25 @@ impl TableXApp {
     }
 
     fn focus_id(&self) -> Option<Uuid> {
+        // The open table or query owns the connection. A connection saved from
+        // the dialog must not steal the workspace (schema picker, export, sidebar)
+        // away from the tab that is on screen.
+        let tab_connection = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.connection_id)
+            .filter(|id| self.store.get(*id).is_some());
+        if matches!(self.screen, Screen::Workspace | Screen::Import) {
+            if let Some(id) = tab_connection {
+                return Some(id);
+            }
+        }
         if let Some(id) = self.selected {
             if self.store.get(id).is_some() {
                 return Some(id);
             }
         }
-        self.tabs
-            .get(self.active_tab)
-            .and_then(|tab| tab.connection_id)
+        tab_connection
     }
 
     fn focused_config(&self) -> Option<ConnectionConfig> {
@@ -1052,11 +1082,32 @@ impl TableXApp {
                     }
                     let mut discarded_edits = false;
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.request == request_id) {
-                        discarded_edits = tab_has_staged_edits(tab);
-                        tab.pending.clear();
-                        tab.pending_deletes.clear();
-                        tab.pending_inserts.clear();
-                        tab.pending_history.clear();
+                        let restore = tab.restore_held && tab.mode == TableMode::Data;
+                        let held = if restore { tab.held_edits.take() } else { None };
+                        tab.restore_held = false;
+                        if held.is_some() {
+                            discarded_edits = false;
+                        } else if tab.mode != TableMode::Data {
+                            // Structure and Index replace the grid. Data edits live in
+                            // `held_edits` until the user comes back to Data.
+                            discarded_edits = false;
+                            tab.pending.clear();
+                            tab.pending_deletes.clear();
+                            tab.pending_inserts.clear();
+                            tab.pending_history.clear();
+                        } else {
+                            discarded_edits = tab_has_staged_edits(tab);
+                            tab.pending.clear();
+                            tab.pending_deletes.clear();
+                            tab.pending_inserts.clear();
+                            tab.pending_history.clear();
+                        }
+                        if let Some(held) = held {
+                            tab.pending = held.pending;
+                            tab.pending_deletes = held.pending_deletes;
+                            tab.pending_inserts = held.pending_inserts;
+                            tab.pending_history = held.pending_history;
+                        }
                         tab.loading = false;
                         tab.error = None;
                         tab.message = outcome.message.clone();
@@ -1694,6 +1745,8 @@ impl TableXApp {
             pk_request: 0,
             column_meta: HashMap::new(),
             nullable_request: 0,
+            held_edits: None,
+            restore_held: false,
         });
         self.active_tab = self.tabs.len() - 1;
         let index = self.active_tab;
@@ -1747,6 +1800,8 @@ impl TableXApp {
             pk_request: 0,
             column_meta: HashMap::new(),
             nullable_request: 0,
+            held_edits: None,
+            restore_held: false,
         });
         self.active_tab = self.tabs.len() - 1;
     }
@@ -1812,6 +1867,8 @@ impl TableXApp {
             pk_request: 0,
             column_meta: HashMap::new(),
             nullable_request: 0,
+            held_edits: None,
+            restore_held: false,
         });
         self.active_tab = self.tabs.len() - 1;
         self.screen = Screen::Workspace;
@@ -1859,6 +1916,10 @@ impl TableXApp {
             return;
         }
         let tab_id = tab.id;
+        self.flush_grid_edit();
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
         let schema = tab.schema.clone();
         let table = tab.table.clone();
         let limit = tab.limit.max(1);
@@ -2508,6 +2569,8 @@ impl TableXApp {
         self.tabs[index].pending_deletes.clear();
         self.tabs[index].pending_inserts.clear();
         self.tabs[index].pending_history.clear();
+        self.tabs[index].held_edits = None;
+        self.tabs[index].restore_held = false;
         self.push_toast("Discarded uncommitted edits.");
     }
 
@@ -2726,15 +2789,15 @@ impl TableXApp {
             .and_then(|id| self.store.get(id))
             .is_some_and(|config| config.engine.is_sql());
         if mode != TableMode::Data || !sql {
-            self.push_toast(match mode {
-                TableMode::Data => "Adding rows is not available for this engine.",
+            match mode {
+                TableMode::Data => {
+                    self.push_toast("Adding rows is not available for this engine.");
+                }
                 TableMode::Structure => {
-                    "Adding columns is not in this version yet. TODO: alter the table on commit."
+                    self.open_schema_edit(edit_actions::SchemaKind::AddColumn);
                 }
-                TableMode::Index => {
-                    "Adding indexes is not in this version yet. TODO: create the index on commit."
-                }
-            });
+                TableMode::Index => self.open_schema_edit(edit_actions::SchemaKind::AddIndex),
+            }
             return;
         }
         if self.tabs[index].result.is_none() {
@@ -2875,28 +2938,6 @@ impl TableXApp {
             self.status = format!("Could not save theme: {err}");
         }
     }
-
-    fn active_row(&self) -> Option<Vec<(String, tablex_core::CellValue)>> {
-        let tab = self.tabs.get(self.active_tab)?;
-        let result = tab.result.as_ref()?;
-        let row_index = self.selected_rows.get(&tab.id)?.first().copied()?;
-        let row = result.rows.get(row_index)?;
-        Some(
-            result
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(index, column)| {
-                    (
-                        column.name.clone(),
-                        row.get(index)
-                            .cloned()
-                            .unwrap_or(tablex_core::CellValue::Null),
-                    )
-                })
-                .collect(),
-        )
-    }
 }
 
 impl eframe::App for TableXApp {
@@ -2909,7 +2950,10 @@ impl eframe::App for TableXApp {
             self.request_tick();
         }
         self.ctx.set_zoom_factor(self.ui_zoom);
+        self.pasted_this_frame = false;
         self.handle_menu_shortcuts();
+        self.copy_from_platform();
+        self.paste_from_platform();
         self.sync_selection();
         self.show_menu_bar(ui);
         self.show_fullscreen_reveal_spacer(ui);
@@ -3038,7 +3082,10 @@ fn fill_sqlite_file_size(path: Option<&str>, meta: &mut TableMeta) {
 }
 
 fn tab_has_staged_edits(tab: &Tab) -> bool {
-    !tab.pending.is_empty() || !tab.pending_deletes.is_empty() || !tab.pending_inserts.is_empty()
+    !tab.pending.is_empty()
+        || !tab.pending_deletes.is_empty()
+        || !tab.pending_inserts.is_empty()
+        || tab.held_edits.is_some()
 }
 
 fn apply_insert_cell(
@@ -3048,7 +3095,7 @@ fn apply_insert_cell(
 ) {
     match value {
         table_sql::PendingValue::Null => {
-            map.remove(column);
+            map.insert(column.to_string(), table_sql::PendingValue::Null);
         }
         other => {
             map.insert(column.to_string(), other.clone());

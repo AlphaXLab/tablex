@@ -174,7 +174,8 @@ pub fn search_field(
 pub fn wide_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
     let pal = colors(ui);
     let width = ui.available_width();
-    let height = 46.0;
+    // TablePlus welcome actions are 76 px at 2× → 38 pt.
+    let height = 38.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let bg = if response.hovered() {
         pal.hover
@@ -196,7 +197,7 @@ pub fn wide_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response
         ),
         StrokeKind::Inside,
     );
-    let icon_rect = Rect::from_min_size(rect.min + egui::vec2(16.0, 15.0), egui::vec2(16.0, 16.0));
+    let icon_rect = Rect::from_min_size(rect.min + egui::vec2(14.0, 11.0), egui::vec2(16.0, 16.0));
     icons::paint(ui.painter(), icon_rect, icon, pal.text);
     ui.painter().text(
         rect.left_center() + egui::vec2(44.0, 0.0),

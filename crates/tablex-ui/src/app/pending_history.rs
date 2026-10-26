@@ -194,10 +194,7 @@ mod tests {
             vec![(0, "title".into(), Some(text("beta")))],
         ));
 
-        apply_snapshot(
-            &mut pending,
-            &[(0, "title".into(), Some(text("beta")))],
-        );
+        apply_snapshot(&mut pending, &[(0, "title".into(), Some(text("beta")))]);
         assert_eq!(
             pending.get(&0).and_then(|m| m.get("title")),
             Some(&text("beta"))
@@ -228,10 +225,7 @@ mod tests {
             vec![(1, "notes".into(), None)],
             vec![(1, "notes".into(), Some(text("hello")))],
         ));
-        apply_snapshot(
-            &mut pending,
-            &[(1, "notes".into(), Some(text("hello")))],
-        );
+        apply_snapshot(&mut pending, &[(1, "notes".into(), Some(text("hello")))]);
         let mut rows = RowStage::default();
         assert!(history.undo(&mut pending, &mut rows));
         assert!(pending.is_empty());
@@ -245,10 +239,7 @@ mod tests {
             vec![(0, "a".into(), Some(text("1")))],
         ));
         let mut pending = HashMap::new();
-        apply_snapshot(
-            &mut pending,
-            &[(0, "a".into(), Some(text("1")))],
-        );
+        apply_snapshot(&mut pending, &[(0, "a".into(), Some(text("1")))]);
         let mut rows = RowStage::default();
         assert!(history.undo(&mut pending, &mut rows));
         assert!(history.can_redo());
@@ -315,8 +306,7 @@ mod tests {
         cfg.host = "127.0.0.1".into();
         cfg.port = 5432;
         cfg.username = "postgres".into();
-        cfg.password =
-            std::env::var("TABLEX_PG_PASSWORD").unwrap_or_else(|_| "postgres".into());
+        cfg.password = std::env::var("TABLEX_PG_PASSWORD").unwrap_or_else(|_| "postgres".into());
         cfg.database = "tablex_test".into();
         cfg.ssl_mode = SslMode::Disable;
 

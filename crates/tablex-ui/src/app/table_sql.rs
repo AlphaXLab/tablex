@@ -16,10 +16,12 @@ pub(super) enum FilterOp {
     Contains,
     IsNull,
     IsNotNull,
+    /// The value is a boolean SQL expression, ANDed as-is. The column is ignored.
+    Raw,
 }
 
 impl FilterOp {
-    pub(super) const ALL: [FilterOp; 7] = [
+    pub(super) const ALL: [FilterOp; 8] = [
         Self::Eq,
         Self::Ne,
         Self::Lt,
@@ -27,6 +29,7 @@ impl FilterOp {
         Self::Contains,
         Self::IsNull,
         Self::IsNotNull,
+        Self::Raw,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -38,6 +41,7 @@ impl FilterOp {
             Self::Contains => "Contains",
             Self::IsNull => "IS NULL",
             Self::IsNotNull => "IS NOT NULL",
+            Self::Raw => "Raw SQL",
         }
     }
 
@@ -323,7 +327,17 @@ fn projection(engine: EngineKind, columns: &[String], hidden: &[String]) -> Opti
 fn where_clause(engine: EngineKind, filters: &[RowFilter]) -> Option<String> {
     let mut parts = Vec::new();
     for filter in filters {
-        if !filter.on || filter.column.trim().is_empty() {
+        if !filter.on {
+            continue;
+        }
+        if filter.op == FilterOp::Raw {
+            let sql = filter.value.trim();
+            if !sql.is_empty() {
+                parts.push(format!("({sql})"));
+            }
+            continue;
+        }
+        if filter.column.trim().is_empty() {
             continue;
         }
         let column = quote_ident(engine, filter.column.trim()).ok()?;
@@ -340,6 +354,7 @@ fn where_clause(engine: EngineKind, filters: &[RowFilter]) -> Option<String> {
             }
             FilterOp::IsNull => format!("{column} IS NULL"),
             FilterOp::IsNotNull => format!("{column} IS NOT NULL"),
+            FilterOp::Raw => continue,
         };
         parts.push(piece);
     }
@@ -667,6 +682,119 @@ fn digits(value: &str) -> bool {
 
 fn leading_zero(value: &str) -> bool {
     value.len() > 1 && value.starts_with('0')
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SchemaChange {
+    AddColumn { name: String, type_name: String },
+    RenameColumn { from: String, to: String },
+    DropColumn { name: String },
+    AddIndex { name: String, columns: String },
+    DropIndex { name: String },
+}
+
+/// One statement for the structure dialog. The dialog shows this text before it runs.
+pub(super) fn schema_change_sql(
+    engine: EngineKind,
+    schema: &str,
+    table: &str,
+    change: &SchemaChange,
+) -> Result<String, String> {
+    if engine == EngineKind::Redis {
+        return Err("Redis has no columns or indexes to alter.".into());
+    }
+    let target = qualified_name(engine, schema, table).map_err(|err| err.to_string())?;
+    match change {
+        SchemaChange::AddColumn { name, type_name } => {
+            let name = quote_ident(engine, name.trim()).map_err(|err| err.to_string())?;
+            let type_name = type_name.trim();
+            if type_name.is_empty() {
+                return Err("Enter a column type.".into());
+            }
+            if type_name.chars().any(|ch| {
+                !(ch.is_ascii_alphanumeric()
+                    || ch == '_'
+                    || ch == '('
+                    || ch == ')'
+                    || ch == ','
+                    || ch == ' ')
+            }) {
+                return Err("Column type has unsupported characters.".into());
+            }
+            let verb = if engine == EngineKind::SqlServer {
+                "ADD"
+            } else {
+                "ADD COLUMN"
+            };
+            Ok(format!("ALTER TABLE {target} {verb} {name} {type_name}"))
+        }
+        SchemaChange::RenameColumn { from, to } => {
+            let from_name = from.trim();
+            let to_name = to.trim();
+            if from_name.is_empty() || to_name.is_empty() {
+                return Err("Enter the current name and the new name.".into());
+            }
+            if engine == EngineKind::SqlServer {
+                let path = if schema.is_empty() {
+                    format!("{table}.{from_name}")
+                } else {
+                    format!("{schema}.{table}.{from_name}")
+                };
+                let path = path.replace('\'', "''");
+                let to_lit = to_name.replace('\'', "''");
+                return Ok(format!("EXEC sp_rename N'{path}', N'{to_lit}', N'COLUMN'"));
+            }
+            let from_sql = quote_ident(engine, from_name).map_err(|err| err.to_string())?;
+            let to_sql = quote_ident(engine, to_name).map_err(|err| err.to_string())?;
+            Ok(format!(
+                "ALTER TABLE {target} RENAME COLUMN {from_sql} TO {to_sql}"
+            ))
+        }
+        SchemaChange::DropColumn { name } => {
+            let name = quote_ident(engine, name.trim()).map_err(|err| err.to_string())?;
+            Ok(format!("ALTER TABLE {target} DROP COLUMN {name}"))
+        }
+        SchemaChange::AddIndex { name, columns } => {
+            let index = quote_ident(engine, name.trim()).map_err(|err| err.to_string())?;
+            let columns = quote_column_list(engine, columns)?;
+            Ok(format!("CREATE INDEX {index} ON {target} ({columns})"))
+        }
+        SchemaChange::DropIndex { name } => {
+            let index = quote_ident(engine, name.trim()).map_err(|err| err.to_string())?;
+            match engine {
+                EngineKind::Mysql => Ok(format!("DROP INDEX {index} ON {target}")),
+                EngineKind::SqlServer => Ok(format!("DROP INDEX {index} ON {target}")),
+                EngineKind::Postgres | EngineKind::Sqlite => {
+                    let omit_schema = schema.is_empty()
+                        || (engine == EngineKind::Sqlite && schema.eq_ignore_ascii_case("main"));
+                    let qualified = if omit_schema {
+                        index
+                    } else {
+                        let schema_sql =
+                            quote_ident(engine, schema).map_err(|err| err.to_string())?;
+                        format!("{schema_sql}.{index}")
+                    };
+                    Ok(format!("DROP INDEX {qualified}"))
+                }
+                EngineKind::Redis => unreachable!(),
+            }
+        }
+    }
+}
+
+fn quote_column_list(engine: EngineKind, columns: &str) -> Result<String, String> {
+    let mut quoted = Vec::new();
+    for part in columns.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        quoted.push(quote_ident(engine, part).map_err(|err| err.to_string())?);
+    }
+    if quoted.is_empty() {
+        return Err("Name the columns in the index.".into());
+    }
+    Ok(quoted.join(", "))
 }
 
 #[cfg(test)]
@@ -1063,7 +1191,10 @@ mod tests {
             &[CellValue::Text("7".into()), CellValue::Null],
         )
         .unwrap();
-        assert_eq!(delete, "DELETE FROM \"billing\".\"orders\" WHERE \"id\" = '7'");
+        assert_eq!(
+            delete,
+            "DELETE FROM \"billing\".\"orders\" WHERE \"id\" = '7'"
+        );
 
         let empty = insert_row_sql(
             EngineKind::Postgres,
@@ -1098,5 +1229,91 @@ mod tests {
             &std::collections::HashMap::new()
         )
         .is_none());
+    }
+
+    #[test]
+    fn raw_sql_filter_is_anded_as_written() {
+        let filters = vec![RowFilter {
+            on: true,
+            column: String::new(),
+            op: FilterOp::Raw,
+            value: "city <> 'London'".into(),
+        }];
+        let clause = where_clause(EngineKind::Sqlite, &filters).unwrap();
+        assert_eq!(clause, "(city <> 'London')");
+        let sql = table_select_sql(
+            EngineKind::Sqlite,
+            "main",
+            "customers",
+            &[],
+            &[],
+            &filters,
+            None,
+            false,
+            10,
+            0,
+        )
+        .unwrap();
+        assert!(sql.contains("WHERE (city <> 'London')"), "{sql}");
+    }
+
+    #[test]
+    fn schema_change_sql_previews_alter_and_index() {
+        let add = schema_change_sql(
+            EngineKind::Sqlite,
+            "main",
+            "customers",
+            &SchemaChange::AddColumn {
+                name: "note".into(),
+                type_name: "TEXT".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(add, "ALTER TABLE \"customers\" ADD COLUMN \"note\" TEXT");
+        let rename = schema_change_sql(
+            EngineKind::Postgres,
+            "public",
+            "customers",
+            &SchemaChange::RenameColumn {
+                from: "city".into(),
+                to: "town".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            rename.contains("RENAME COLUMN \"city\" TO \"town\""),
+            "{rename}"
+        );
+        let index = schema_change_sql(
+            EngineKind::Sqlite,
+            "main",
+            "customers",
+            &SchemaChange::AddIndex {
+                name: "customers_city".into(),
+                columns: "city, name".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            index.contains("CREATE INDEX \"customers_city\" ON \"customers\" (\"city\", \"name\")"),
+            "{index}"
+        );
+        let drop = schema_change_sql(
+            EngineKind::Sqlite,
+            "main",
+            "customers",
+            &SchemaChange::DropColumn {
+                name: "note".into(),
+            },
+        )
+        .unwrap();
+        assert!(drop.contains("DROP COLUMN \"note\""), "{drop}");
+        assert!(schema_change_sql(
+            EngineKind::Redis,
+            "",
+            "customers",
+            &SchemaChange::DropIndex { name: "x".into() },
+        )
+        .is_err());
     }
 }
