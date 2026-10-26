@@ -3556,12 +3556,15 @@ fn sql_tokens(sql: &str) -> Vec<SqlToken> {
             tokens.push(SqlToken::Comment(chars[start..index].iter().collect()));
             continue;
         }
-        if ch == '\'' {
+        // Quotes and brackets are one token. Spaces and keyword case must not
+        // leak into `"notnull"`, `` `table` ``, or `[from]`.
+        if ch == '\'' || ch == '"' || ch == '`' || ch == '[' {
             let start = index;
+            let closer = if ch == '[' { ']' } else { ch };
             index += 1;
             while index < chars.len() {
-                if chars[index] == '\'' {
-                    if index + 1 < chars.len() && chars[index + 1] == '\'' {
+                if chars[index] == closer {
+                    if index + 1 < chars.len() && chars[index + 1] == closer {
                         index += 2;
                         continue;
                     }
@@ -3572,6 +3575,29 @@ fn sql_tokens(sql: &str) -> Vec<SqlToken> {
             }
             tokens.push(SqlToken::String(chars[start..index].iter().collect()));
             continue;
+        }
+        // Multi-character operators stay one token (`||`, `<=`, `->`, …).
+        if matches!(ch, '|' | '<' | '>' | '!' | ':' | '-') {
+            let next = chars.get(index + 1).copied();
+            let glue = match (ch, next) {
+                ('|', Some('|'))
+                | ('<', Some('=' | '>'))
+                | ('>', Some('='))
+                | ('!', Some('='))
+                | (':', Some(':'))
+                | ('-', Some('>')) => true,
+                _ => false,
+            };
+            if glue {
+                let mut end = index + 2;
+                if ch == '-' && chars.get(end) == Some(&'>') {
+                    end += 1;
+                }
+                let op: String = chars[index..end].iter().collect();
+                tokens.push(SqlToken::Word(op));
+                index = end;
+                continue;
+            }
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
             let start = index;
@@ -3600,7 +3626,11 @@ fn sql_tokens(sql: &str) -> Vec<SqlToken> {
 }
 
 fn needs_space(out: &str) -> bool {
-    !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') && !out.ends_with('(')
+    !out.is_empty()
+        && !out.ends_with('\n')
+        && !out.ends_with(' ')
+        && !out.ends_with('(')
+        && !out.ends_with('.')
 }
 
 fn last_word(out: &str) -> Option<String> {
@@ -3835,6 +3865,27 @@ mod tests {
         assert!(pretty.contains("\n    b\nFROM"));
         assert!(pretty.contains("FROM\n    t\nWHERE"));
         assert!(pretty.contains("WHERE\n    name = 'from here'"));
+    }
+
+    #[test]
+    fn beautify_keeps_dots_quotes_and_operators() {
+        // Same function the statement log and the SQL editor Format command use.
+        let sql = r#"SELECT c.name, c."notnull" AS "default", f."table" || f."from" FROM pragma_foreign_key_list(m.name) f WHERE f."from" = c.name"#;
+        let pretty = beautify_sql(sql);
+        assert!(pretty.contains("c.name"), "{pretty}");
+        assert!(pretty.contains(r#"c."notnull""#), "{pretty}");
+        assert!(pretty.contains(r#""default""#), "{pretty}");
+        assert!(pretty.contains(r#"f."table""#), "{pretty}");
+        assert!(pretty.contains(r#"f."from""#), "{pretty}");
+        assert!(pretty.contains("m.name"), "{pretty}");
+        assert!(pretty.contains("||"), "{pretty}");
+        assert!(!pretty.contains("c. name"), "{pretty}");
+        assert!(!pretty.contains(" TABLE "), "{pretty}");
+        assert!(!pretty.contains("| |"), "{pretty}");
+        let ticks = beautify_sql("SELECT a.`table`.b, [from] FROM t");
+        assert!(ticks.contains("`table`"), "{ticks}");
+        assert!(ticks.contains("[from]"), "{ticks}");
+        assert!(!ticks.contains("` table `"), "{ticks}");
     }
 
     #[test]

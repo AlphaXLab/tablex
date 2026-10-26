@@ -355,31 +355,64 @@ pub(super) fn layout(model: &mut Model) {
     model.height = y + row_h + 24.0;
 }
 
+/// Where a relationship meets each table: the referencing column (crow's foot)
+/// and the referenced column, on the sides of the boxes that face each other.
+struct RelationLines {
+    shaft: [(f32, f32); 2],
+    toes: [[(f32, f32); 2]; 3],
+    one: [(f32, f32); 2],
+}
+
+fn column_anchor_y(table: &TableBox, col: usize) -> f32 {
+    table.y + HEADER_H + ROW_H * col as f32 + ROW_H * 0.5
+}
+
+fn relation_lines(from: &TableBox, from_col: usize, to: &TableBox, to_col: usize) -> RelationLines {
+    let many = column_anchor_y(from, from_col);
+    let one_y = column_anchor_y(to, to_col);
+    let from_cx = from.x + from.w * 0.5;
+    let to_cx = to.x + to.w * 0.5;
+    // Facing edges so the segment stays in the gap instead of crossing both boxes.
+    let (many_x, one_x) = if from_cx >= to_cx {
+        (from.x, to.x + to.w)
+    } else {
+        (from.x + from.w, to.x)
+    };
+    let many_pt = (many_x, many);
+    let one_pt = (one_x, one_y);
+    let dx = one_pt.0 - many_pt.0;
+    let dy = one_pt.1 - many_pt.1;
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let ux = dx / len;
+    let uy = dy / len;
+    let nx = -uy;
+    let ny = ux;
+    let reach = 10.0;
+    let spread = 6.0;
+    let meet = (many_pt.0 + ux * reach, many_pt.1 + uy * reach);
+    // Sit the "one" bar just outside the referenced box so the fill does not cover it.
+    let one_out = (one_pt.0 - ux * 1.5, one_pt.1 - uy * 1.5);
+    let bar = 7.0;
+    RelationLines {
+        shaft: [meet, one_out],
+        toes: [
+            [meet, many_pt],
+            [meet, (many_pt.0 + nx * spread, many_pt.1 + ny * spread)],
+            [meet, (many_pt.0 - nx * spread, many_pt.1 - ny * spread)],
+        ],
+        one: [
+            (one_out.0 + nx * bar, one_out.1 + ny * bar),
+            (one_out.0 - nx * bar, one_out.1 - ny * bar),
+        ],
+    }
+}
+
 pub(super) fn render_png(model: &Model) -> Vec<u8> {
     let scale = 2u32;
     let width = ((model.width.max(32.0)) as u32 * scale).clamp(32, 4096);
     let height = ((model.height.max(32.0)) as u32 * scale).clamp(32, 4096);
     let mut pixels = vec![0u8; (width as usize) * (height as usize) * 3];
     fill(&mut pixels, width, 0x1e, 0x1e, 0x1e);
-    for edge in &model.edges {
-        if let (Some(from), Some(to)) = (
-            model.tables.get(edge.from_table),
-            model.tables.get(edge.to_table),
-        ) {
-            let y1 = from.y + HEADER_H + ROW_H * edge.from_col as f32 + ROW_H * 0.5;
-            let y2 = to.y + HEADER_H + ROW_H * edge.to_col as f32 + ROW_H * 0.5;
-            line(
-                &mut pixels,
-                width,
-                height,
-                (from.x + from.w) * scale as f32,
-                y1 * scale as f32,
-                to.x * scale as f32,
-                y2 * scale as f32,
-                [0x6a, 0xa0, 0xff],
-            );
-        }
-    }
     for table in &model.tables {
         let x = (table.x * scale as f32) as i32;
         let y = (table.y * scale as f32) as i32;
@@ -439,7 +472,49 @@ pub(super) fn render_png(model: &Model) -> Vec<u8> {
             );
         }
     }
+    for edge in &model.edges {
+        if let (Some(from), Some(to)) = (
+            model.tables.get(edge.from_table),
+            model.tables.get(edge.to_table),
+        ) {
+            paint_relation_png(
+                &mut pixels,
+                width,
+                height,
+                &relation_lines(from, edge.from_col, to, edge.to_col),
+                scale as f32,
+                [0x6a, 0xa0, 0xff],
+            );
+        }
+    }
     encode_png(width, height, &pixels)
+}
+
+fn paint_relation_png(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    lines: &RelationLines,
+    scale: f32,
+    color: [u8; 3],
+) {
+    let draw = |pixels: &mut [u8], a: (f32, f32), b: (f32, f32)| {
+        line(
+            pixels,
+            width,
+            height,
+            a.0 * scale,
+            a.1 * scale,
+            b.0 * scale,
+            b.1 * scale,
+            color,
+        );
+    };
+    draw(pixels, lines.shaft[0], lines.shaft[1]);
+    for toe in lines.toes {
+        draw(pixels, toe[0], toe[1]);
+    }
+    draw(pixels, lines.one[0], lines.one[1]);
 }
 
 fn lit(value: &str) -> String {
@@ -863,26 +938,6 @@ impl TableXApp {
                     let origin = rect.min + session.pan;
                     let mut painter = ui.painter().clone();
                     painter.set_clip_rect(rect.shrink(1.0));
-                    for edge in &model.edges {
-                        if let (Some(from), Some(to)) = (
-                            model.tables.get(edge.from_table),
-                            model.tables.get(edge.to_table),
-                        ) {
-                            let start = origin
-                                + Vec2::new(
-                                    (from.x + from.w) * zoom,
-                                    (from.y + HEADER_H + ROW_H * edge.from_col as f32 + ROW_H * 0.5)
-                                        * zoom,
-                                );
-                            let end = origin
-                                + Vec2::new(
-                                    to.x * zoom,
-                                    (to.y + HEADER_H + ROW_H * edge.to_col as f32 + ROW_H * 0.5)
-                                        * zoom,
-                                );
-                            painter.line_segment([start, end], Stroke::new(1.5, pal.accent));
-                        }
-                    }
                     for table in &model.tables {
                         let box_rect = Rect::from_min_size(
                             origin + Vec2::new(table.x * zoom, table.y * zoom),
@@ -926,6 +981,23 @@ impl TableXApp {
                                 theme::ui((11.0 * zoom).clamp(8.0, 15.0)),
                                 pal.text_muted,
                             );
+                        }
+                    }
+                    let stroke = Stroke::new(1.5, pal.accent);
+                    for edge in &model.edges {
+                        if let (Some(from), Some(to)) = (
+                            model.tables.get(edge.from_table),
+                            model.tables.get(edge.to_table),
+                        ) {
+                            let lines = relation_lines(from, edge.from_col, to, edge.to_col);
+                            let pt = |p: (f32, f32)| {
+                                origin + Vec2::new(p.0 * zoom, p.1 * zoom)
+                            };
+                            painter.line_segment([pt(lines.shaft[0]), pt(lines.shaft[1])], stroke);
+                            for toe in lines.toes {
+                                painter.line_segment([pt(toe[0]), pt(toe[1])], stroke);
+                            }
+                            painter.line_segment([pt(lines.one[0]), pt(lines.one[1])], stroke);
                         }
                     }
                 }
@@ -1031,6 +1103,31 @@ mod tests {
         );
         apply_fks(&mut model, Some(&fks));
         assert_eq!(model.edges.len(), 1);
+        let edge = &model.edges[0];
+        let orders = &model.tables[edge.from_table];
+        let customers = &model.tables[edge.to_table];
+        assert_eq!(orders.name, "orders");
+        assert_eq!(customers.name, "customers");
+        assert_eq!(orders.columns[edge.from_col].name, "customer_id");
+        assert_eq!(customers.columns[edge.to_col].name, "id");
+        let lines = relation_lines(orders, edge.from_col, customers, edge.to_col);
+        assert!(
+            (lines.toes[0][1].0 - orders.x).abs() < 0.01,
+            "crow's foot anchors on the side of orders that faces customers"
+        );
+        let fk_y = column_anchor_y(orders, edge.from_col);
+        let id_y = column_anchor_y(customers, 0);
+        assert!((lines.toes[0][1].1 - fk_y).abs() < 0.01);
+        let bar_y = (lines.one[0].1 + lines.one[1].1) * 0.5;
+        assert!(
+            (bar_y - id_y).abs() < 2.0,
+            "referenced end should sit on customers.id, bar_y={bar_y} id_y={id_y}"
+        );
+        assert!(
+            (lines.shaft[1].0 - (customers.x + customers.w)).abs() < 2.0,
+            "referenced end should meet the side of customers that faces orders"
+        );
+        assert!(fk_y > id_y);
         assert!(model.width > model.tables[0].w);
         let png = render_png(&model);
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));

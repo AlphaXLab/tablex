@@ -15,6 +15,14 @@ impl TableXApp {
             return;
         };
         self.request_tick();
+        if mode == "workspace-switch" {
+            self.tick_workspace_switch();
+            return;
+        }
+        if mode == "panes-3" {
+            self.tick_panes_three();
+            return;
+        }
         match self.e2e_phase {
             0 => {
                 self.e2e_connect();
@@ -273,6 +281,103 @@ INSERT INTO e2e_import (id, label) VALUES (2, 'beta');
             }),
             _ => true,
         }
+    }
+
+    fn tick_panes_three(&mut self) {
+        match self.e2e_phase {
+            0 => {
+                self.e2e_connect();
+                self.e2e_phase = 1;
+            }
+            1 => {
+                if self.e2e_connected() {
+                    self.split_pane(PaneAxis::Horizontal);
+                    self.e2e_phase = 2;
+                }
+            }
+            2 => {
+                if self.panes_have_data() {
+                    self.split_pane(PaneAxis::Horizontal);
+                    self.e2e_phase = 3;
+                }
+            }
+            3 => {
+                if self.panes_all_have_data(3) {
+                    self.e2e_phase = 4;
+                }
+            }
+            4 => {
+                self.e2e_mark_ready("panes-3");
+                self.e2e_phase = 5;
+            }
+            _ => {}
+        }
+    }
+
+    fn tick_workspace_switch(&mut self) {
+        match self.e2e_phase {
+            0 => {
+                self.e2e_connect();
+                self.e2e_phase = 1;
+            }
+            1 => {
+                if self.e2e_connected()
+                    && self.tabs.iter().any(|tab| tab.kind == super::TabKind::Query)
+                    && self.tabs.iter().any(|tab| tab.table == "customers")
+                {
+                    if self.workspace_id.is_none() {
+                        self.workspace_id = Some(uuid::Uuid::new_v4());
+                    }
+                    self.workspace_name = "Demo".into();
+                    self.save_current_workspace();
+                    self.e2e_phase = 2;
+                }
+            }
+            2 => {
+                self.create_workspace("Scratch".into());
+                self.e2e_phase = 3;
+            }
+            3 => {
+                self.cycle_workspace(1);
+                self.e2e_phase = 4;
+            }
+            4 => {
+                let restored = self.workspace_name == "Demo"
+                    && self.screen == super::Screen::Workspace
+                    && self.tabs.iter().any(|tab| {
+                        tab.kind == super::TabKind::Query && tab.title.contains("Demo")
+                    })
+                    && self.tabs.iter().any(|tab| {
+                        tab.table == "customers"
+                            && tab
+                                .result
+                                .as_ref()
+                                .is_some_and(|set| !set.rows.is_empty())
+                    });
+                if restored {
+                    self.e2e_phase = 5;
+                }
+            }
+            5 => {
+                self.e2e_mark_ready("workspace-switch");
+                self.e2e_phase = 6;
+            }
+            _ => {}
+        }
+    }
+
+    fn panes_all_have_data(&self, count: usize) -> bool {
+        if self.panes.len() < count {
+            return false;
+        }
+        (0..self.panes.len()).all(|index| {
+            let tabs = if index == self.panes.active() {
+                self.tabs.as_slice()
+            } else {
+                self.panes.parked_items(index).0
+            };
+            tabs.iter().any(|tab| tab.result.is_some())
+        })
     }
 
     fn panes_have_data(&self) -> bool {

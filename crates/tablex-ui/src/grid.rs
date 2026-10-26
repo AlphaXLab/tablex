@@ -181,6 +181,8 @@ pub fn data_grid(
     let mut body_scroll_x = 0.0;
     let output = ScrollArea::both()
         .id_salt(("grid-body", tab_id))
+        // The pane `Ui` is salted with the pane id and this tab id. The salt
+        // here keeps two grids in that same scope (results vs structure) apart.
         .auto_shrink([false, false])
         .max_height(body_rect.height())
         .min_scrolled_height(body_rect.height())

@@ -71,7 +71,7 @@ impl TableXApp {
         self.workspace_prompt = true;
     }
 
-    fn create_workspace(&mut self, name: String) {
+    pub(super) fn create_workspace(&mut self, name: String) {
         if self.workspace_id.is_none() {
             self.workspace_id = Some(Uuid::new_v4());
             if self.workspace_name.is_empty() {
@@ -106,7 +106,7 @@ impl TableXApp {
         self.push_toast(format!("Opened workspace {name}."));
     }
 
-    fn save_current_workspace(&mut self) {
+    pub(super) fn save_current_workspace(&mut self) {
         let id = self.workspace_id.unwrap_or_else(Uuid::new_v4);
         self.workspace_id = Some(id);
         if self.workspace_name.trim().is_empty() {

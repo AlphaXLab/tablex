@@ -1400,8 +1400,9 @@ impl TableXApp {
                 .max_rect(body.shrink2(egui::vec2(10.0, 6.0)))
                 .layout(Layout::top_down(egui::Align::Min)),
         );
+        let pane_id = self.panes.active_id();
         ScrollArea::vertical()
-            .id_salt(("query-log", tab_id))
+            .id_salt(("query-log", pane_id, tab_id))
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(&mut body_ui, |ui| {
@@ -1448,8 +1449,11 @@ impl TableXApp {
 
         let mut clear = false;
         let mut highlight_sql = self.highlight_sql;
-        let mut footer_ui =
-            ui.new_child(UiBuilder::new().max_rect(footer.shrink2(egui::vec2(8.0, 1.0))));
+        let mut footer_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(footer.shrink2(egui::vec2(8.0, 1.0)))
+                .id_salt(("log-footer", self.panes.active_id(), tab_id)),
+        );
         footer_ui.horizontal(|ui| {
             if widgets::icon_button(ui, Icon::Trash, "Clear log", false, 24.0).clicked() {
                 clear = true;
@@ -2200,7 +2204,9 @@ impl TableXApp {
         self.panes
             .collapse_empty(&mut self.tabs, &mut self.active_tab);
         if self.panes.len() <= 1 {
-            self.paint_pane_body(ui);
+            let pane_id = self.panes.active_id();
+            let tab_id = self.tabs.get(self.active_tab).map(|tab| tab.id).unwrap_or(0);
+            ui.push_id(("pane", pane_id, tab_id), |ui| self.paint_pane_body(ui));
             return;
         }
         let full = ui.available_rect_before_wrap();
@@ -2212,7 +2218,15 @@ impl TableXApp {
             let rect = super::panes::pane_rect(full, count, index, 4.0, axis);
             self.panes
                 .focus(index, &mut self.tabs, &mut self.active_tab);
-            let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+            let pane_id = self.panes.active_id();
+            let tab_id = self.tabs.get(self.active_tab).map(|tab| tab.id).unwrap_or(0);
+            // Pane id and tab id salt every widget painted in this child, including
+            // Areas, ScrollAreas, and grids that only add their own relative salt.
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(rect)
+                    .id_salt(("pane", pane_id, tab_id)),
+            );
             child.set_clip_rect(rect);
             self.paint_pane_body(&mut child);
             if ui.input(|input| input.pointer.primary_clicked()) {
@@ -2277,7 +2291,11 @@ impl TableXApp {
             rect.bottom(),
             Stroke::new(1.0, pal.separator),
         );
-        let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(egui::vec2(4.0, 3.0))));
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect.shrink2(egui::vec2(4.0, 3.0)))
+                .id_salt(("tab-strip", self.panes.active_id())),
+        );
         let mut close = None;
         let mut back = false;
         let mut forward = false;
@@ -2478,10 +2496,12 @@ impl TableXApp {
             let mut new_anchor = anchor;
             let mut value_action = None;
             if let Some(result) = self.tabs[index].result.as_ref() {
+                let pane_id = self.panes.active_id();
                 let mut child = ui.new_child(
                     UiBuilder::new()
                         .max_rect(grid_body)
-                        .layout(Layout::top_down(egui::Align::Min)),
+                        .layout(Layout::top_down(egui::Align::Min))
+                        .id_salt(("grid", pane_id, tab_id)),
                 );
                 child.shrink_clip_rect(grid_body);
                 let output = grid::data_grid(
@@ -2611,7 +2631,11 @@ impl TableXApp {
                     None => "No limit".to_string(),
                     Some(rows) => format!("{rows} rows"),
                 };
-                egui::ComboBox::from_id_salt(("query-limit", tab_id))
+                egui::ComboBox::from_id_salt((
+                    "query-limit",
+                    self.panes.active_id(),
+                    tab_id,
+                ))
                     .selected_text(label)
                     .width(108.0)
                     .show_ui(ui, |ui| {
@@ -2708,14 +2732,19 @@ impl TableXApp {
         let row_h = ui.ctx().fonts_mut(|fonts| fonts.row_height(&font));
         let line_count = self.tabs[index].sql.split('\n').count().max(1);
         let content_h = row_h * line_count as f32 + 12.0;
-        let scroll_id = ui.scope_id().with(("sql-y", tab_id));
+        let pane_id = self.panes.active_id();
+        let scroll_id = ui.scope_id().with(("sql-y", pane_id, tab_id));
         let scroll_y = ui
             .data(|data| data.get_temp::<f32>(scroll_id))
             .unwrap_or(0.0);
 
-        let mut gutter_ui = ui.new_child(UiBuilder::new().max_rect(gutter_rect));
+        let mut gutter_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(gutter_rect)
+                .id_salt(("sql-gutter", pane_id, tab_id)),
+        );
         ScrollArea::vertical()
-            .id_salt(("gutter", tab_id))
+            .id_salt(("gutter", pane_id, tab_id))
             .scroll_source(ScrollSource::NONE)
             .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
             .vertical_scroll_offset(scroll_y)
@@ -2736,9 +2765,13 @@ impl TableXApp {
 
         let color = pal.text;
         let dark = ui.visuals().dark_mode;
-        let mut edit_ui = ui.new_child(UiBuilder::new().max_rect(edit_rect));
+        let mut edit_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(edit_rect)
+                .id_salt(("sql-editor", pane_id, tab_id)),
+        );
         let output = ScrollArea::both()
-            .id_salt(("sql-scroll", tab_id))
+            .id_salt(("sql-scroll", pane_id, tab_id))
             .auto_shrink([false, false])
             .show(&mut edit_ui, |ui| {
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
@@ -2754,7 +2787,7 @@ impl TableXApp {
                         ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
                     }
                 };
-                let edit_id = ui.make_persistent_id(("sql-body", tab_id));
+                let edit_id = ui.make_persistent_id(("sql-body", pane_id, tab_id));
                 let focused = ui.memory(|memory| memory.has_focus(edit_id));
                 let mut force_complete = self.complete_force;
                 self.complete_force = false;
@@ -3044,10 +3077,12 @@ impl TableXApp {
             }
         }
         if let Some(result) = self.tabs[index].result.as_ref() {
+            let pane_id = self.panes.active_id();
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .max_rect(grid_rect)
-                    .layout(Layout::top_down(egui::Align::Min)),
+                    .layout(Layout::top_down(egui::Align::Min))
+                    .id_salt(("grid", pane_id, tab_id)),
             );
             child.shrink_clip_rect(grid_rect);
             let output = grid::data_grid(
@@ -3102,7 +3137,7 @@ impl TableXApp {
                 ));
             }
             ScrollArea::vertical()
-                .id_salt(("columns-panel", tab_id))
+                .id_salt(("columns-panel", self.panes.active_id(), tab_id))
                 .max_height((columns_h - 64.0).max(36.0))
                 .auto_shrink([false, false])
                 .show(&mut panel, |ui| {
@@ -3140,7 +3175,7 @@ impl TableXApp {
                 Stroke::new(1.0, pal.separator),
             );
             ScrollArea::vertical()
-                .id_salt(("filters-panel", tab_id))
+                .id_salt(("filters-panel", self.panes.active_id(), tab_id))
                 .max_height((filters_h - 44.0).max(40.0))
                 .auto_shrink([false, false])
                 .show(&mut panel, |ui| {
@@ -3161,7 +3196,12 @@ impl TableXApp {
                             } else {
                                 filter.column.clone()
                             };
-                            egui::ComboBox::from_id_salt(("filter-col", tab_id, row_index))
+                            egui::ComboBox::from_id_salt((
+                                "filter-col",
+                                self.panes.active_id(),
+                                tab_id,
+                                row_index,
+                            ))
                                 .selected_text(column_label)
                                 .width(140.0)
                                 .show_ui(ui, |ui| {
@@ -3169,7 +3209,12 @@ impl TableXApp {
                                         ui.selectable_value(&mut filter.column, name.clone(), name);
                                     }
                                 });
-                            egui::ComboBox::from_id_salt(("filter-op", tab_id, row_index))
+                            egui::ComboBox::from_id_salt((
+                                "filter-op",
+                                self.panes.active_id(),
+                                tab_id,
+                                row_index,
+                            ))
                                 .selected_text(filter.op.label())
                                 .width(110.0)
                                 // Default combo height clips the last operator (Raw SQL).
@@ -3228,8 +3273,11 @@ impl TableXApp {
                 footer.top(),
                 Stroke::new(1.0, pal.separator),
             );
-            let mut footer_ui =
-                ui.new_child(UiBuilder::new().max_rect(footer.shrink2(egui::vec2(8.0, 4.0))));
+            let mut footer_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(footer.shrink2(egui::vec2(8.0, 4.0)))
+                    .id_salt(("table-footer", self.panes.active_id(), tab_id)),
+            );
             footer_ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let shown = if mode == TableMode::Index {
@@ -3237,9 +3285,10 @@ impl TableXApp {
                 } else {
                     mode
                 };
-                mode_pick = mode_control(ui, shown, allow_structure);
+                let pane_id = self.panes.active_id();
+                mode_pick = mode_control(ui, shown, allow_structure, pane_id, tab_id);
                 if allow_structure && matches!(mode, TableMode::Structure | TableMode::Index) {
-                    structure_pick = structure_page_control(ui, mode);
+                    structure_pick = structure_page_control(ui, mode, pane_id, tab_id);
                 }
                 let add_label = match mode {
                     TableMode::Data => {
@@ -3265,7 +3314,14 @@ impl TableXApp {
                 }
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let hits = pager_control(ui, can_prev, can_next, limit_open);
+                    let hits = pager_control(
+                        ui,
+                        can_prev,
+                        can_next,
+                        limit_open,
+                        self.panes.active_id(),
+                        tab_id,
+                    );
                     if hits.prev.clicked() && can_prev {
                         page_delta = -1;
                     }
@@ -4670,7 +4726,14 @@ struct PagerHits {
     next: egui::Response,
 }
 
-fn pager_control(ui: &mut egui::Ui, can_prev: bool, can_next: bool, gear_open: bool) -> PagerHits {
+fn pager_control(
+    ui: &mut egui::Ui,
+    can_prev: bool,
+    can_next: bool,
+    gear_open: bool,
+    pane_id: u64,
+    tab_id: u64,
+) -> PagerHits {
     let pal = theme::palette(ui.visuals().dark_mode);
     let height = 28.0;
     let seg = 34.0;
@@ -4696,7 +4759,12 @@ fn pager_control(ui: &mut egui::Ui, can_prev: bool, can_next: bool, gear_open: b
                 Stroke::new(1.0, pal.separator),
             );
         }
-        let response = ui.interact(piece, ui.scope_id().with(("pager", index)), Sense::click());
+        let response = ui.interact(
+            piece,
+            ui.scope_id()
+                .with(("pager", pane_id, tab_id, index)),
+            Sense::click(),
+        );
         let enabled = match index {
             0 => can_prev,
             2 => can_next,
@@ -4726,7 +4794,12 @@ fn pager_control(ui: &mut egui::Ui, can_prev: bool, can_next: bool, gear_open: b
     }
 }
 
-fn structure_page_control(ui: &mut egui::Ui, current: TableMode) -> Option<TableMode> {
+fn structure_page_control(
+    ui: &mut egui::Ui,
+    current: TableMode,
+    pane_id: u64,
+    tab_id: u64,
+) -> Option<TableMode> {
     let pal = theme::palette(ui.visuals().dark_mode);
     let pages = [TableMode::Structure, TableMode::Index];
     let labels = ["Columns", "Indexes"];
@@ -4745,7 +4818,8 @@ fn structure_page_control(ui: &mut egui::Ui, current: TableMode) -> Option<Table
         .shrink(2.0);
         let response = ui.interact(
             piece,
-            ui.scope_id().with(("structure-page", index)),
+            ui.scope_id()
+                .with(("structure-page", pane_id, tab_id, index)),
             Sense::click(),
         );
         if *mode == current {
@@ -4774,7 +4848,13 @@ fn structure_page_control(ui: &mut egui::Ui, current: TableMode) -> Option<Table
     picked
 }
 
-fn mode_control(ui: &mut egui::Ui, current: TableMode, allow_structure: bool) -> Option<TableMode> {
+fn mode_control(
+    ui: &mut egui::Ui,
+    current: TableMode,
+    allow_structure: bool,
+    pane_id: u64,
+    tab_id: u64,
+) -> Option<TableMode> {
     let pal = theme::palette(ui.visuals().dark_mode);
     let modes: &[TableMode] = if allow_structure {
         &[TableMode::Data, TableMode::Structure]
@@ -4801,7 +4881,8 @@ fn mode_control(ui: &mut egui::Ui, current: TableMode, allow_structure: bool) ->
         .shrink(2.0);
         let response = ui.interact(
             piece,
-            ui.scope_id().with(("table-mode", index)),
+            ui.scope_id()
+                .with(("table-mode", pane_id, tab_id, index)),
             Sense::click(),
         );
         if *mode == current {
@@ -5932,6 +6013,13 @@ mod tests {
         assert!(block.contains("WHERE\n    id = 1"));
         let error = format_log_block("2026-10-20 00:26:12.8130", "-- no such table");
         assert_eq!(error, "-- 2026-10-20 00:26:12.8130\n-- no such table");
+        let pragma = format_log_block(
+            "2026-10-20 00:26:12.8130",
+            r#"SELECT c.name, f."table" FROM pragma_foreign_key_list(m.name) f"#,
+        );
+        assert!(pragma.contains("c.name"), "{pragma}");
+        assert!(pragma.contains(r#"f."table""#), "{pragma}");
+        assert!(!pragma.contains("c. name"), "{pragma}");
     }
 
     fn shape_has_label(shape: &egui::Shape, needle: &str) -> bool {
