@@ -49,5 +49,8 @@ pub use secrets::{delete_connection_secrets, hydrate_connection, sync_keychain};
 pub use result::{
     CellValue, ColumnInfo, RelationInfo, RelationKind, ResultSet, SchemaInfo, StatementOutcome,
 };
-pub use store::{default_store_path, demo_database_path, ConnectionStore, ThemePreference};
+pub use store::{
+    default_store_path, demo_database_path, ConnectionStore, SavedPane, SavedTab, SavedWorkspace,
+    ThemePreference,
+};
 pub use url::parse_connection_url;

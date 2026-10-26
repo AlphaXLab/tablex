@@ -22,6 +22,7 @@ pub(super) enum MenuAction {
     ExportTables,
     ExportColumns,
     ImportCsv,
+    ImportTsv,
     ImportJson,
     ImportExcel,
     ImportSql,
@@ -84,6 +85,7 @@ pub(super) enum MenuAction {
     NextWorkspace,
     PrevWorkspace,
     SplitRight,
+    SplitDown,
     Settings,
 }
 
@@ -100,6 +102,7 @@ impl MenuAction {
             Self::ExportTables => "export-tables",
             Self::ExportColumns => "export-columns",
             Self::ImportCsv => "import-csv",
+            Self::ImportTsv => "import-tsv",
             Self::ImportJson => "import-json",
             Self::ImportExcel => "import-excel",
             Self::ImportSql => "import-sql",
@@ -162,6 +165,7 @@ impl MenuAction {
             Self::NextWorkspace => "next-workspace",
             Self::PrevWorkspace => "prev-workspace",
             Self::SplitRight => "split-right",
+            Self::SplitDown => "split-down",
             Self::Settings => "settings",
         }
         .to_string()
@@ -185,6 +189,7 @@ impl MenuAction {
             "export-tables" => Self::ExportTables,
             "export-columns" => Self::ExportColumns,
             "import-csv" => Self::ImportCsv,
+            "import-tsv" => Self::ImportTsv,
             "import-json" => Self::ImportJson,
             "import-excel" => Self::ImportExcel,
             "import-sql" => Self::ImportSql,
@@ -246,6 +251,7 @@ impl MenuAction {
             "next-workspace" => Self::NextWorkspace,
             "prev-workspace" => Self::PrevWorkspace,
             "split-right" => Self::SplitRight,
+            "split-down" => Self::SplitDown,
             "settings" => Self::Settings,
             _ => return None,
         })
@@ -440,6 +446,8 @@ impl TableXApp {
         }
         if self.take(cmd_shift(Key::D)) {
             self.apply_menu(MenuAction::SplitRight);
+        } else if self.take(cmd_alt(Key::D)) {
+            self.apply_menu(MenuAction::SplitDown);
         } else if !editing && self.take(cmd(Key::D)) {
             self.apply_menu(MenuAction::Duplicate);
         }
@@ -567,9 +575,9 @@ impl TableXApp {
             }
             MenuAction::OpenRecent(id) => self.connect_id(id),
             MenuAction::SaveAs => self.open_save_as(),
-            MenuAction::NewWorkspace | MenuAction::NextWorkspace | MenuAction::PrevWorkspace => {
-                self.stub("Workspaces")
-            }
+            MenuAction::NewWorkspace => self.prompt_new_workspace(),
+            MenuAction::NextWorkspace => self.cycle_workspace(1),
+            MenuAction::PrevWorkspace => self.cycle_workspace(-1),
             MenuAction::NewSql | MenuAction::NewTab => self.new_query(),
             MenuAction::Backup => {
                 self.backup_selected();
@@ -584,6 +592,7 @@ impl TableXApp {
             MenuAction::ExportTables => self.open_export_from_menu(false),
             MenuAction::ExportColumns => self.open_export_from_menu(true),
             MenuAction::ImportCsv => self.open_import_kind(SourceKind::Csv),
+            MenuAction::ImportTsv => self.open_import_tsv(),
             MenuAction::ImportJson => self.open_import_kind(SourceKind::Json),
             MenuAction::ImportExcel => self.open_import_kind(SourceKind::Excel),
             MenuAction::ImportSql => self.open_sql_dump(),
@@ -689,7 +698,7 @@ impl TableXApp {
                     self.push_toast("Open an SQL Query tab to run queries.");
                 }
             }
-            MenuAction::Encoding => self.stub("View Using Encoding"),
+            MenuAction::Encoding => self.open_encoding_view(),
             MenuAction::ReloadWorkspace => self.reload_workspace(),
             MenuAction::ReloadTab => self.reload_current_tab(),
             MenuAction::Reconnect => self.reconnect_focused(),
@@ -715,7 +724,8 @@ impl TableXApp {
             }
             MenuAction::ShowData => self.set_table_mode(TableMode::Data),
             MenuAction::ShowStructure => self.set_table_mode(TableMode::Structure),
-            MenuAction::NextPane | MenuAction::PrevPane => self.stub("Select Pane"),
+            MenuAction::NextPane => self.cycle_pane(1),
+            MenuAction::PrevPane => self.cycle_pane(-1),
             MenuAction::Back => self.go_back(),
             MenuAction::Forward => self.go_forward(),
             MenuAction::NextTab => self.cycle_tab(1),
@@ -728,15 +738,12 @@ impl TableXApp {
                     self.push_toast(format!("Tab {} is not open.", index + 1));
                 }
             }
-            MenuAction::SplitRight => self.stub("Split Pane Right"),
+            MenuAction::SplitRight => self.split_pane(super::panes::PaneAxis::Horizontal),
+            MenuAction::SplitDown => self.split_pane(super::panes::PaneAxis::Vertical),
             MenuAction::Settings => {
                 self.settings_open = true;
             }
         }
-    }
-
-    fn stub(&mut self, name: &str) {
-        self.push_toast(format!("{name} is not in this version yet."));
     }
 
     pub(super) fn open_save_as(&mut self) {

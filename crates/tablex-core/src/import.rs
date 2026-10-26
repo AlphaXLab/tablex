@@ -673,6 +673,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn detects_tabs_and_parses_tsv() {
+        let text = "id\tname\n1\tAda\n2\tGrace\n";
+        assert_eq!(detect_delimiter(text), b'\t');
+        let sheet = parse_delimited("people", text, b'\t', true).unwrap();
+        assert_eq!(sheet.columns, vec!["id", "name"]);
+        assert_eq!(sheet.rows.len(), 2);
+        assert_eq!(sheet.rows[1][1].as_deref(), Some("Grace"));
+    }
+
+    #[test]
     fn detects_semicolon_and_keeps_quoted_commas() {
         let text = "name;city;note\nAda;London;\"hello; world\"\n\"Grace Hopper\";New York;ok\n";
         assert_eq!(detect_delimiter(text), b';');

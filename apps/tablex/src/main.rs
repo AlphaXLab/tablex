@@ -7,9 +7,23 @@ fn main() -> eframe::Result {
     let icon = load_app_icon();
 
     let mut options = eframe::NativeOptions::default();
+    let mut initial = [1440.0_f32, 900.0];
+    if std::env::var_os("TABLEX_E2E").is_some() {
+        if let Ok(spec) = std::env::var("TABLEX_E2E_SIZE") {
+            if let Some((width, height)) = spec.split_once('x').or_else(|| spec.split_once('X')) {
+                if let (Ok(width), Ok(height)) =
+                    (width.trim().parse::<f32>(), height.trim().parse::<f32>())
+                {
+                    if width >= 200.0 && height >= 200.0 {
+                        initial = [width, height];
+                    }
+                }
+            }
+        }
+    }
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("TableX")
-        .with_inner_size([1440.0, 900.0])
+        .with_inner_size(initial)
         .with_min_inner_size([1100.0, 680.0]);
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
@@ -25,6 +39,10 @@ fn main() -> eframe::Result {
         .with_title_shown(false)
         .with_titlebar_buttons_shown(true);
     options.viewport = viewport;
+    // Headless runs (Xvfb) cannot create a wgpu surface. Production stays on wgpu.
+    if std::env::var_os("TABLEX_E2E").is_some() {
+        options.renderer = eframe::Renderer::Glow;
+    }
     eframe::run_native(
         "TableX",
         options,

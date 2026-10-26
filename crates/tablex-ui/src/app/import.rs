@@ -305,6 +305,18 @@ impl ImportState {
 }
 
 impl TableXApp {
+    pub(super) fn import_preview_ready(&self) -> bool {
+        self.import
+            .mappings
+            .iter()
+            .any(|row| !row.rows.is_empty())
+    }
+
+    pub(super) fn open_import_tsv(&mut self) {
+        self.import.delimiter = DelimiterChoice::Tab;
+        self.open_import_kind(SourceKind::Csv);
+    }
+
     pub(super) fn open_import_kind(&mut self, kind: SourceKind) {
         self.import.preferred_table = None;
         self.import.mappings.retain(|row| !row.template);
@@ -2607,7 +2619,16 @@ impl TableXApp {
         self.import.mappings.insert(0, template_mapping(&table));
     }
 
-    fn add_import_paths(&mut self, paths: Vec<PathBuf>) {
+    pub(super) fn add_import_paths(&mut self, paths: Vec<PathBuf>) {
+        if self.import.delimiter == DelimiterChoice::Auto
+            && paths.iter().any(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tsv"))
+            })
+        {
+            self.import.delimiter = DelimiterChoice::Tab;
+        }
         let kind = self.import.source_kind;
         let mut added = false;
         for path in paths {

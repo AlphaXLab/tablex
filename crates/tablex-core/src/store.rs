@@ -44,6 +44,46 @@ impl ThemePreference {
     }
 }
 
+/// One restored tab inside a named workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedTab {
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub connection_id: Option<Uuid>,
+    #[serde(default)]
+    pub sql: String,
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub table: String,
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// Tabs that belong to one pane of a workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedPane {
+    #[serde(default)]
+    pub tabs: Vec<SavedTab>,
+    #[serde(default)]
+    pub active_tab: usize,
+}
+
+/// Named snapshot of open panes, tabs, and connections.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedWorkspace {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub panes: Vec<SavedPane>,
+    #[serde(default)]
+    pub active_pane: usize,
+    /// `horizontal` or `vertical`.
+    #[serde(default = "default_axis")]
+    pub axis: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoreFile {
     #[serde(default = "default_version")]
@@ -66,6 +106,14 @@ struct StoreFile {
     /// Statement log under the table footer. Default on for older files.
     #[serde(default = "default_true")]
     show_log: bool,
+    /// Toolbar button ids. Empty means the built-in layout.
+    #[serde(default)]
+    toolbar_items: Vec<String>,
+    #[serde(default)]
+    workspaces: Vec<SavedWorkspace>,
+    /// View Using Encoding selection (`utf-8`, `hex`, …).
+    #[serde(default)]
+    view_encoding: String,
 }
 
 fn default_true() -> bool {
@@ -74,6 +122,10 @@ fn default_true() -> bool {
 
 fn default_version() -> u32 {
     1
+}
+
+fn default_axis() -> String {
+    "horizontal".into()
 }
 
 pub struct ConnectionStore {
@@ -85,6 +137,9 @@ pub struct ConnectionStore {
     show_sidebar: bool,
     show_inspector: bool,
     show_log: bool,
+    toolbar_items: Vec<String>,
+    workspaces: Vec<SavedWorkspace>,
+    view_encoding: String,
 }
 
 impl ConnectionStore {
@@ -100,6 +155,9 @@ impl ConnectionStore {
                 show_sidebar: true,
                 show_inspector: false,
                 show_log: true,
+                toolbar_items: Vec::new(),
+                workspaces: Vec::new(),
+                view_encoding: String::new(),
             });
         }
         let text = fs::read_to_string(&path)?;
@@ -113,6 +171,9 @@ impl ConnectionStore {
             show_sidebar: file.show_sidebar,
             show_inspector: file.show_inspector,
             show_log: file.show_log,
+            toolbar_items: file.toolbar_items,
+            workspaces: file.workspaces,
+            view_encoding: file.view_encoding,
         })
     }
 
@@ -130,6 +191,9 @@ impl ConnectionStore {
             show_sidebar: true,
             show_inspector: false,
             show_log: true,
+            toolbar_items: Vec::new(),
+            workspaces: Vec::new(),
+            view_encoding: String::new(),
         }
     }
 
@@ -152,6 +216,9 @@ impl ConnectionStore {
             show_sidebar: self.show_sidebar,
             show_inspector: self.show_inspector,
             show_log: self.show_log,
+            toolbar_items: self.toolbar_items.clone(),
+            workspaces: self.workspaces.clone(),
+            view_encoding: self.view_encoding.clone(),
         };
         let text = serde_json::to_string_pretty(&file)? + "\n";
         let tmp = self.path.with_extension("json.tmp");
@@ -226,6 +293,31 @@ impl ConnectionStore {
 
     pub fn set_theme(&mut self, theme: ThemePreference) {
         self.theme = theme;
+    }
+
+    /// Empty means the built-in toolbar.
+    pub fn toolbar_items(&self) -> &[String] {
+        &self.toolbar_items
+    }
+
+    pub fn set_toolbar_items(&mut self, items: Vec<String>) {
+        self.toolbar_items = items;
+    }
+
+    pub fn workspaces(&self) -> &[SavedWorkspace] {
+        &self.workspaces
+    }
+
+    pub fn set_workspaces(&mut self, workspaces: Vec<SavedWorkspace>) {
+        self.workspaces = workspaces;
+    }
+
+    pub fn view_encoding(&self) -> &str {
+        &self.view_encoding
+    }
+
+    pub fn set_view_encoding(&mut self, encoding: &str) {
+        self.view_encoding = encoding.to_string();
     }
 }
 
@@ -316,5 +408,47 @@ mod tests {
         assert!(legacy_store.last_schema(id).is_none());
         assert!(!legacy_store.show_system_schemas());
         assert_eq!(legacy_store.chrome(), (true, false, true));
+        assert!(legacy_store.toolbar_items().is_empty());
+        assert!(legacy_store.workspaces().is_empty());
+        assert!(legacy_store.view_encoding().is_empty());
+    }
+
+    #[test]
+    fn remembers_toolbar_encoding_and_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let mut store = ConnectionStore::load(&path).unwrap();
+        store.set_toolbar_items(vec!["sql".into(), "refresh".into()]);
+        store.set_view_encoding("hex");
+        let id = Uuid::new_v4();
+        store.set_workspaces(vec![SavedWorkspace {
+            id,
+            name: "Billing".into(),
+            panes: vec![SavedPane {
+                tabs: vec![SavedTab {
+                    kind: "query".into(),
+                    title: "SQL Query".into(),
+                    connection_id: None,
+                    sql: "select 1".into(),
+                    schema: String::new(),
+                    table: String::new(),
+                    mode: "data".into(),
+                }],
+                active_tab: 0,
+            }],
+            active_pane: 0,
+            axis: "vertical".into(),
+        }]);
+        store.save().unwrap();
+        let loaded = ConnectionStore::load(&path).unwrap();
+        assert_eq!(
+            loaded.toolbar_items(),
+            &["sql".to_string(), "refresh".to_string()]
+        );
+        assert_eq!(loaded.view_encoding(), "hex");
+        assert_eq!(loaded.workspaces().len(), 1);
+        assert_eq!(loaded.workspaces()[0].name, "Billing");
+        assert_eq!(loaded.workspaces()[0].axis, "vertical");
+        assert_eq!(loaded.workspaces()[0].panes[0].tabs[0].sql, "select 1");
     }
 }
