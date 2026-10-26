@@ -15,7 +15,10 @@ use uuid::Uuid;
 use crate::theme;
 
 mod complete;
+mod diagram;
+mod e2e;
 mod edit_actions;
+mod encoding;
 mod export_ui;
 mod files;
 mod form;
@@ -24,12 +27,16 @@ mod import_logic;
 mod menu;
 mod menu_model;
 mod native_menu;
+mod panes;
 mod pending_history;
 mod query_pages;
 mod scripts;
 mod table_sql;
+mod toolbar_custom;
+mod users;
 mod welcome;
 mod workspace;
+mod workspaces;
 
 #[cfg(test)]
 pub(crate) use workspace::sidebar_value_menu;
@@ -177,6 +184,27 @@ pub struct TableXApp {
     nav_back: Vec<NavPlace>,
     nav_forward: Vec<NavPlace>,
     nav_suppress: bool,
+    panes: panes::PaneMemory<Tab>,
+    /// Pane to focus after this frame when a split happens during paint.
+    pane_focus_after: Option<usize>,
+    view_encoding: encoding::ViewEncoding,
+    encoding_open: bool,
+    encoding_title: String,
+    encoding_bytes: Vec<u8>,
+    encoding_text: String,
+    encoding_null: bool,
+    encoding_focus: Option<(u64, usize, usize)>,
+    diagram: Option<diagram::Session>,
+    users: Option<users::Session>,
+    toolbar_custom_open: bool,
+    workspace_prompt: bool,
+    workspace_draft: String,
+    workspace_id: Option<Uuid>,
+    workspace_name: String,
+    pending_restore: Option<tablex_core::SavedWorkspace>,
+    e2e_mode: Option<String>,
+    e2e_phase: u8,
+    e2e_engine: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -283,6 +311,17 @@ enum SideKind {
     RedisLoad,
     /// Schema, table, and column names for the SQL completion popup.
     ColumnCatalog,
+    DiagramColumns {
+        schema: String,
+    },
+    DiagramForeignKeys {
+        schema: String,
+    },
+    UsersList,
+    UserGrants {
+        user: String,
+        host: String,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -308,6 +347,8 @@ struct ScriptBatch {
     toast: String,
     deleted: Vec<(String, String)>,
     refresh: Vec<(String, String)>,
+    /// Refresh the database-user window when this batch finishes.
+    user_admin: bool,
 }
 
 struct LiveConn {
@@ -632,6 +673,13 @@ impl TableXApp {
         theme::apply(&cc.egui_ctx, store.theme());
         let show_system_schemas = store.show_system_schemas();
         let (show_sidebar, show_inspector, show_log) = store.chrome();
+        let view_encoding = encoding::ViewEncoding::parse(store.view_encoding());
+        let e2e_mode = std::env::var("TABLEX_E2E")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let e2e_engine = std::env::var("TABLEX_E2E_ENGINE")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         Self {
             ctx: cc.egui_ctx.clone(),
             store,
@@ -740,6 +788,26 @@ impl TableXApp {
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             nav_suppress: false,
+            panes: panes::PaneMemory::new(),
+            pane_focus_after: None,
+            view_encoding,
+            encoding_open: false,
+            encoding_title: String::new(),
+            encoding_bytes: Vec::new(),
+            encoding_text: String::new(),
+            encoding_null: false,
+            encoding_focus: None,
+            diagram: None,
+            users: None,
+            toolbar_custom_open: false,
+            workspace_prompt: false,
+            workspace_draft: String::new(),
+            workspace_id: None,
+            workspace_name: String::new(),
+            pending_restore: None,
+            e2e_mode,
+            e2e_phase: 0,
+            e2e_engine,
         }
     }
 
@@ -2309,6 +2377,13 @@ impl TableXApp {
             SideKind::ColumnCatalog => {
                 self.store_column_catalog(query.connection_id, result);
             }
+            SideKind::DiagramColumns { schema } => self.note_diagram_columns(&schema, result),
+            SideKind::DiagramForeignKeys { schema } => self.note_diagram_fks(&schema, result),
+            SideKind::UsersList => self.note_users(result),
+            SideKind::UserGrants { user, host } => {
+                let _ = (user, host);
+                self.note_user_grants(result);
+            }
             SideKind::RedisLoad => {
                 let pair = self
                     .redis_draft
@@ -2355,6 +2430,23 @@ impl TableXApp {
             self.fail_export(message);
             return;
         }
+        match &query.kind {
+            SideKind::DiagramColumns { .. } => {
+                self.diagram_failed(message, true);
+                return;
+            }
+            SideKind::DiagramForeignKeys { .. } => {
+                self.diagram_failed(message, false);
+                return;
+            }
+            SideKind::UsersList | SideKind::UserGrants { .. } => {
+                if let Some(session) = self.users.as_mut() {
+                    session.loading = false;
+                    session.status = message.to_string();
+                }
+            }
+            _ => {}
+        }
         self.push_toast(message.to_string());
     }
 
@@ -2393,7 +2485,11 @@ impl TableXApp {
         let batch = self.script_batches.remove(&batch_id).unwrap();
         if batch.failed {
             let message = batch.message;
+            let user_admin = batch.user_admin;
             self.log_on_connection(batch.connection_id, &format!("-- {message}"));
+            if user_admin {
+                self.users_script_finished(false, &message);
+            }
             self.push_toast(message);
             return;
         }
@@ -2413,6 +2509,7 @@ impl TableXApp {
         }
         let refresh = batch.refresh.clone();
         let toast = batch.toast.clone();
+        let user_admin = batch.user_admin;
         for (schema, name) in refresh {
             let indexes: Vec<usize> = self
                 .tabs
@@ -2433,6 +2530,9 @@ impl TableXApp {
             for index in indexes {
                 self.reload_table(index);
             }
+        }
+        if user_admin {
+            self.users_script_finished(true, &toast);
         }
         self.push_toast(toast);
     }
@@ -2983,6 +3083,8 @@ impl eframe::App for TableXApp {
         self.ctx = ui.ctx().clone();
         self.sample_frame_time();
         self.poll();
+        self.finish_pending_restore();
+        self.e2e_tick();
         self.handle_file_drops(ui.ctx());
         if self.busy() {
             self.request_tick();

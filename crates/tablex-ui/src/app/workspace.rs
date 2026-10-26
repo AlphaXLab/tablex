@@ -51,7 +51,7 @@ fn lock_panel_width(ui: &mut egui::Ui) {
 }
 
 /// New Tab is ⌘T / Ctrl+T and opens a SQL query tab.
-fn new_sql_tip() -> &'static str {
+pub(super) fn new_sql_tip() -> &'static str {
     if cfg!(target_os = "macos") {
         "New SQL Query (⌘T)"
     } else {
@@ -64,7 +64,7 @@ fn new_sql_tip() -> &'static str {
 /// Only reserve space when the lights are actually drawn over this bar
 /// (full-size content view, windowed). In fullscreen — or on other platforms —
 /// start the icon cluster at the normal left padding.
-fn toolbar_traffic_light_inset(ui: &egui::Ui) -> f32 {
+pub(super) fn toolbar_traffic_light_inset(ui: &egui::Ui) -> f32 {
     // Keep macOS chrome constants referenced on every target so Linux builds don't warn.
     let _ = theme::TOOLBAR_TRAFFIC_LEFT;
     if !cfg!(target_os = "macos") {
@@ -168,6 +168,14 @@ impl TableXApp {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        if self.toolbar_is_default() {
+            self.toolbar_builtin(ui);
+        } else {
+            self.toolbar_arranged(ui);
+        }
+    }
+
+    fn toolbar_builtin(&mut self, ui: &mut egui::Ui) {
         let chrome_before = (self.show_sidebar, self.show_inspector, self.show_log);
         let pal = theme::palette(ui.visuals().dark_mode);
         let theme_now = self.store.theme();
@@ -312,36 +320,17 @@ impl TableXApp {
             }
             ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             let more = widgets::toolbar_icon(ui, Icon::More, "More", false);
+            let theme_label = format!("Theme: {}", theme_now.label());
             egui::Popup::menu(&more)
                 .align(egui::RectAlign::BOTTOM_END)
                 .gap(6.0)
                 .width(268.0)
                 .show(|ui| {
-                    ui.set_min_width(252.0);
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    if overflow_row(ui, "Backup database…").clicked() {
-                        overflow = OverflowAction::Backup;
+                    let (action, theme) = overflow_menu_rows(ui, &theme_label);
+                    if action != OverflowAction::None {
+                        overflow = action;
                     }
-                    if overflow_row(ui, "Restore database…").clicked() {
-                        overflow = OverflowAction::Restore;
-                    }
-                    overflow_separator(ui);
-                    if overflow_row(ui, "Cancel running queries…").clicked() {
-                        overflow = OverflowAction::Cancel;
-                    }
-                    if overflow_row(ui, "Database user management…").clicked() {
-                        overflow = OverflowAction::Users;
-                    }
-                    overflow_separator(ui);
-                    if overflow_row(ui, "Workspace overview").clicked() {
-                        overflow = OverflowAction::Overview;
-                    }
-                    if overflow_row(ui, "Customize Toolbar…").clicked() {
-                        overflow = OverflowAction::Customize;
-                    }
-                    overflow_separator(ui);
-                    let theme_label = format!("Theme: {}", theme_now.label());
-                    if overflow_row(ui, &theme_label).clicked() {
+                    if theme {
                         toggle_theme = true;
                     }
                 });
@@ -375,103 +364,20 @@ impl TableXApp {
         if (self.show_sidebar, self.show_inspector, self.show_log) != chrome_before {
             self.persist_chrome();
         }
-        if let Some(focus) = schema_pick {
-            match focus {
-                Some(name) => {
-                    if let Some(id) = self.focus_id() {
-                        self.select_schema(id, name.clone());
-                    }
-                    self.push_toast(format!("Showing schema {name}"));
-                }
-                None => {
-                    self.schema_focus = None;
-                    if let Some(id) = self.focus_id() {
-                        self.schema_focus_for = Some(id);
-                    }
-                    self.push_toast("Showing every schema");
-                }
-            }
-        }
-        if open_connections {
-            self.screen = super::Screen::Welcome;
-            self.status = "Choose a connection".into();
-        }
-        if quick_look {
-            self.toggle_quick_look();
-        }
-        if metrics {
-            self.show_metrics();
-        }
-        if open_anything {
-            self.apply_menu(super::menu::MenuAction::OpenAnything);
-        }
-        if new_sql {
-            self.new_query();
-        }
-        match overflow {
-            OverflowAction::None => {}
-            OverflowAction::Backup => {
-                self.backup_selected();
-                let message = self.status.clone();
-                self.push_toast(message);
-            }
-            OverflowAction::Restore => {
-                self.restore_selected();
-                let message = self.status.clone();
-                self.push_toast(message);
-            }
-            OverflowAction::Cancel => self.cancel_running_queries(),
-            OverflowAction::Users => {
-                self.push_toast("Database user management isn't in this version yet.");
-            }
-            OverflowAction::Overview => self.show_workspace_overview(),
-            OverflowAction::Customize => {
-                self.push_toast("Customize Toolbar isn't in this version yet.");
-            }
-        }
-        if toggle_read_only {
-            self.read_only = !self.read_only;
-            let message = if self.read_only {
-                "Read-only is on. Changes are blocked."
-            } else {
-                "Read-only is off."
-            };
-            self.push_toast(message);
-        }
-        if refresh {
-            if let Some(id) = self.focus_id() {
-                if self.is_connected(id) {
-                    if let Some(live) = self.live.get_mut(&id) {
-                        for node in &mut live.schemas {
-                            node.relations = None;
-                            node.loading = false;
-                            node.error = None;
-                        }
-                    }
-                    self.log_schema_list(id);
-                    self.engine.refresh_schemas(id);
-                    self.request_tick();
-                }
-            }
-        }
-        if disconnect {
-            if let Some(id) = self.focus_id() {
-                if self.is_connected(id) {
-                    self.disconnect_id(id);
-                    self.push_toast("Disconnecting…");
-                } else {
-                    self.push_toast("No open connection to disconnect.");
-                }
-            } else {
-                self.push_toast("No open connection to disconnect.");
-            }
-        }
-        if open_import {
-            self.open_import();
-        }
-        if toggle_theme {
-            self.set_theme(theme_now.toggled());
-        }
+        self.apply_toolbar_commands(ToolbarCommand {
+            open_connections,
+            refresh,
+            disconnect,
+            open_import,
+            toggle_theme,
+            toggle_read_only,
+            quick_look,
+            open_anything,
+            metrics,
+            new_sql,
+            overflow,
+            schema_pick,
+        });
     }
 
     pub(super) fn paint_toast(&self) {
@@ -1227,7 +1133,7 @@ impl TableXApp {
         self.engine.set_schema(id, schema);
     }
 
-    fn focused_schema_name(&self) -> Option<String> {
+    pub(super) fn focused_schema_name(&self) -> Option<String> {
         let id = self.focus_id()?;
         self.schema_picks
             .get(&id)
@@ -1289,7 +1195,7 @@ impl TableXApp {
         names
     }
 
-    fn resolved_schema(&self, id: Uuid) -> String {
+    pub(super) fn resolved_schema(&self, id: Uuid) -> String {
         let engine = self.store.get(id).map(|config| config.engine);
         let config = self.store.get(id);
         let all: Vec<String> = self
@@ -2291,6 +2197,58 @@ impl TableXApp {
     }
 
     fn main_area(&mut self, ui: &mut egui::Ui) {
+        self.panes
+            .collapse_empty(&mut self.tabs, &mut self.active_tab);
+        if self.panes.len() <= 1 {
+            self.paint_pane_body(ui);
+            return;
+        }
+        let full = ui.available_rect_before_wrap();
+        let count = self.panes.len();
+        let axis = self.panes.axis;
+        let saved = self.panes.active();
+        let mut clicked = None;
+        for index in 0..count {
+            let rect = super::panes::pane_rect(full, count, index, 4.0, axis);
+            self.panes
+                .focus(index, &mut self.tabs, &mut self.active_tab);
+            let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+            child.set_clip_rect(rect);
+            self.paint_pane_body(&mut child);
+            if ui.input(|input| input.pointer.primary_clicked()) {
+                if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
+                    if rect.contains(pos) {
+                        clicked = Some(index);
+                    }
+                }
+            }
+        }
+        let focus = self
+            .pane_focus_after
+            .take()
+            .or(clicked)
+            .unwrap_or(saved)
+            .min(self.panes.len().saturating_sub(1));
+        self.panes
+            .focus(focus, &mut self.tabs, &mut self.active_tab);
+        let pal = theme::palette(ui.visuals().dark_mode);
+        for index in 0..self.panes.len() {
+            let rect = super::panes::pane_rect(full, self.panes.len(), index, 4.0, axis);
+            let color = if index == focus {
+                pal.accent
+            } else {
+                pal.separator
+            };
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0, color),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    fn paint_pane_body(&mut self, ui: &mut egui::Ui) {
         self.tab_strip(ui);
         if self.tabs.is_empty() {
             self.empty_state(ui);
@@ -2380,7 +2338,7 @@ impl TableXApp {
                     );
                     let close_hit = ui.interact(
                         close_rect,
-                        ui.scope_id().with(("tab-close", index)),
+                        ui.scope_id().with(("tab-close", self.panes.active_id(), index)),
                         Sense::click(),
                     );
                     icons::paint(ui.painter(), close_rect, Icon::Close, pal.text_muted);
@@ -2545,6 +2503,7 @@ impl TableXApp {
                 value_action = output.value_action;
                 new_sel = output.selected;
                 new_anchor = output.anchor;
+                self.note_clicked_cell(tab_id, output.clicked_cell);
             }
             if let Some(action) = value_action {
                 let mut ignored = None;
@@ -3115,6 +3074,7 @@ impl TableXApp {
             edit_cancel = output.edit_cancel;
             edit_move = output.edit_move;
             value_action = output.value_action;
+            self.note_clicked_cell(tab_id, output.clicked_cell);
         } else if loading {
             let mut child = ui.new_child(UiBuilder::new().max_rect(grid_rect));
             child.horizontal(|ui| {
@@ -3671,9 +3631,7 @@ impl TableXApp {
             ItemAction::Clone(schema, name) => self.open_clone(connection_id, &schema, &name),
             ItemAction::Truncate => self.open_truncate_confirm(),
             ItemAction::Delete => self.open_delete_confirm(),
-            ItemAction::Diagram => {
-                self.push_toast("Generate diagram is not in this version yet.");
-            }
+            ItemAction::Diagram => self.open_diagram(),
         }
     }
 
@@ -3948,6 +3906,7 @@ impl TableXApp {
                 toast,
                 deleted,
                 refresh,
+                user_admin: false,
             },
             statements,
         );
@@ -3985,6 +3944,7 @@ impl TableXApp {
                         toast: format!("Cloned {name}."),
                         deleted: Vec::new(),
                         refresh: Vec::new(),
+                        user_admin: false,
                     },
                     scripts::split_sql(&sql),
                 );
@@ -4391,7 +4351,8 @@ struct FieldRow {
     hidden_null: bool,
 }
 
-enum OverflowAction {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OverflowAction {
     None,
     Backup,
     Restore,
@@ -4399,6 +4360,157 @@ enum OverflowAction {
     Users,
     Overview,
     Customize,
+}
+
+pub(super) struct ToolbarCommand {
+    pub open_connections: bool,
+    pub refresh: bool,
+    pub disconnect: bool,
+    pub open_import: bool,
+    pub toggle_theme: bool,
+    pub toggle_read_only: bool,
+    pub quick_look: bool,
+    pub open_anything: bool,
+    pub metrics: bool,
+    pub new_sql: bool,
+    pub overflow: OverflowAction,
+    pub schema_pick: Option<Option<String>>,
+}
+
+impl TableXApp {
+    pub(super) fn apply_toolbar_commands(&mut self, command: ToolbarCommand) {
+        if let Some(focus) = command.schema_pick {
+            match focus {
+                Some(name) => {
+                    if let Some(id) = self.focus_id() {
+                        self.select_schema(id, name.clone());
+                    }
+                    self.push_toast(format!("Showing schema {name}"));
+                }
+                None => {
+                    self.schema_focus = None;
+                    if let Some(id) = self.focus_id() {
+                        self.schema_focus_for = Some(id);
+                    }
+                    self.push_toast("Showing every schema");
+                }
+            }
+        }
+        if command.open_connections {
+            self.screen = super::Screen::Welcome;
+            self.status = "Choose a connection".into();
+        }
+        if command.quick_look {
+            self.toggle_quick_look();
+        }
+        if command.metrics {
+            self.show_metrics();
+        }
+        if command.open_anything {
+            self.apply_menu(super::menu::MenuAction::OpenAnything);
+        }
+        if command.new_sql {
+            self.new_query();
+        }
+        match command.overflow {
+            OverflowAction::None => {}
+            OverflowAction::Backup => {
+                self.backup_selected();
+                let message = self.status.clone();
+                self.push_toast(message);
+            }
+            OverflowAction::Restore => {
+                self.restore_selected();
+                let message = self.status.clone();
+                self.push_toast(message);
+            }
+            OverflowAction::Cancel => self.cancel_running_queries(),
+            OverflowAction::Users => self.open_user_admin(),
+            OverflowAction::Overview => self.show_workspace_overview(),
+            OverflowAction::Customize => self.open_toolbar_custom(),
+        }
+        if command.toggle_read_only {
+            self.read_only = !self.read_only;
+            let message = if self.read_only {
+                "Read-only is on. Changes are blocked."
+            } else {
+                "Read-only is off."
+            };
+            self.push_toast(message);
+        }
+        if command.refresh {
+            if let Some(id) = self.focus_id() {
+                if self.is_connected(id) {
+                    if let Some(live) = self.live.get_mut(&id) {
+                        for node in &mut live.schemas {
+                            node.relations = None;
+                            node.loading = false;
+                            node.error = None;
+                        }
+                    }
+                    self.log_schema_list(id);
+                    self.engine.refresh_schemas(id);
+                    self.request_tick();
+                }
+            }
+        }
+        if command.disconnect {
+            if let Some(id) = self.focus_id() {
+                if self.is_connected(id) {
+                    self.disconnect_id(id);
+                    self.push_toast("Disconnecting…");
+                } else {
+                    self.push_toast("No open connection to disconnect.");
+                }
+            } else {
+                self.push_toast("No open connection to disconnect.");
+            }
+        }
+        if command.open_import {
+            self.open_import();
+        }
+        if command.toggle_theme {
+            self.set_theme(self.store.theme().toggled());
+        }
+    }
+
+    fn note_clicked_cell(&mut self, tab_id: u64, cell: Option<(usize, usize)>) {
+        if let Some((row, column)) = cell {
+            self.encoding_focus = Some((tab_id, row, column));
+        }
+    }
+}
+
+pub(super) fn overflow_menu_rows(ui: &mut egui::Ui, theme_label: &str) -> (OverflowAction, bool) {
+    ui.set_min_width(252.0);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    let mut action = OverflowAction::None;
+    let mut theme = false;
+    if overflow_row(ui, "Backup database…").clicked() {
+        action = OverflowAction::Backup;
+    }
+    if overflow_row(ui, "Restore database…").clicked() {
+        action = OverflowAction::Restore;
+    }
+    overflow_separator(ui);
+    if overflow_row(ui, "Cancel running queries…").clicked() {
+        action = OverflowAction::Cancel;
+    }
+    if overflow_row(ui, "Database user management…").clicked() {
+        action = OverflowAction::Users;
+    }
+    overflow_separator(ui);
+    if overflow_row(ui, "Workspace overview").clicked() {
+        action = OverflowAction::Overview;
+    }
+    if overflow_row(ui, "Customize Toolbar…").clicked() {
+        action = OverflowAction::Customize;
+    }
+    overflow_separator(ui);
+    if overflow_row(ui, theme_label).clicked() {
+        theme = true;
+    }
+    (action, theme)
 }
 
 fn overflow_row(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -4845,7 +4957,7 @@ fn strip_button(ui: &mut egui::Ui, label: &str, primary: bool) -> egui::Response
     response
 }
 
-fn paint_status_pill(
+pub(super) fn paint_status_pill(
     painter: &egui::Painter,
     rect: Rect,
     text: &str,
@@ -4872,7 +4984,7 @@ fn paint_status_pill(
 ///
 /// `active` is the sidebar schema. MySQL and Redis replace the database
 /// segment with it. Postgres and SQL Server append it after the database.
-fn pill_text(
+pub(super) fn pill_text(
     config: &ConnectionConfig,
     version: Option<String>,
     tls: Option<String>,
@@ -6013,7 +6125,7 @@ fn schema_menu_row(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
     response.clicked()
 }
 
-fn is_system_schema(engine: EngineKind, name: &str) -> bool {
+pub(super) fn is_system_schema(engine: EngineKind, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     match engine {
         EngineKind::Postgres => lower.starts_with("pg_") || lower == "information_schema",

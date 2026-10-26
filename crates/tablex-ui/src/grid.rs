@@ -70,6 +70,8 @@ pub struct GridOutput {
     /// `(row delta, column delta)` after Tab / Enter. `None` when focus left the cell.
     pub edit_move: Option<(i32, i32)>,
     pub value_action: Option<CellValueAction>,
+    /// Single click on a cell, in addition to the row selection.
+    pub clicked_cell: Option<(usize, usize)>,
 }
 
 pub fn data_grid(
@@ -104,6 +106,7 @@ pub fn data_grid(
             edit_cancel: false,
             edit_move: None,
             value_action: None,
+            clicked_cell: None,
         };
     }
 
@@ -122,6 +125,7 @@ pub fn data_grid(
             edit_cancel: false,
             edit_move: None,
             value_action: None,
+            clicked_cell: None,
         };
     }
 
@@ -144,6 +148,7 @@ pub fn data_grid(
     let mut edit_cancel = false;
     let mut edit_move = None;
     let mut value_action = None;
+    let mut clicked_cell = None;
     let mut body_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(body_rect)
@@ -221,6 +226,7 @@ pub fn data_grid(
             edit_cancel = rows.edit_cancel;
             edit_move = rows.edit_move;
             value_action = rows.value_action;
+            clicked_cell = rows.clicked_cell;
             extend_sheet(ui, &widths, viewport.height(), row_count, pal);
         });
 
@@ -249,6 +255,7 @@ pub fn data_grid(
         edit_cancel,
         edit_move,
         value_action,
+        clicked_cell,
     }
 }
 
@@ -539,6 +546,7 @@ struct RowPick {
     edit_cancel: bool,
     edit_move: Option<(i32, i32)>,
     value_action: Option<CellValueAction>,
+    clicked_cell: Option<(usize, usize)>,
 }
 
 fn body_rows(
@@ -569,6 +577,7 @@ fn body_rows(
         edit_cancel: false,
         edit_move: None,
         value_action: None,
+        clicked_cell: None,
     };
     let base_len = result.rows.len();
     let n_rows = base_len + trailing.len();
@@ -856,6 +865,9 @@ fn body_rows(
                 let (rows, next_anchor) = click_selection(selected, anchor, row_index, mods);
                 pick.selected = rows;
                 pick.anchor = next_anchor;
+                if let Some(col) = pointer_col {
+                    pick.clicked_cell = Some((row_index, col));
+                }
             }
         }
     }

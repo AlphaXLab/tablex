@@ -65,6 +65,8 @@ pub(super) enum DumpPhase {
     Commit,
     Rollback,
     Failed,
+    /// Held only while a headless run is capturing the finished window.
+    Done,
 }
 
 pub(super) struct DumpImport {
@@ -627,14 +629,6 @@ impl TableXApp {
     }
 
     pub(super) fn open_sql_dump(&mut self) {
-        let Some(connection_id) = self.focus_id().filter(|id| self.is_connected(*id)) else {
-            self.push_toast("Connect to a database first.");
-            return;
-        };
-        if self.read_only {
-            self.push_toast("Read-only is on. This statement was not run.");
-            return;
-        }
         let Some(path) = files::pick_path(PickKind::OpenFile, "Import SQL dump", "") else {
             return;
         };
@@ -645,6 +639,18 @@ impl TableXApp {
                 return;
             }
         };
+        self.start_sql_dump(path, text);
+    }
+
+    pub(super) fn start_sql_dump(&mut self, path: std::path::PathBuf, text: String) {
+        let Some(connection_id) = self.focus_id().filter(|id| self.is_connected(*id)) else {
+            self.push_toast("Connect to a database first.");
+            return;
+        };
+        if self.read_only {
+            self.push_toast("Read-only is on. This statement was not run.");
+            return;
+        }
         let pieces = tablex_core::split_sql_dump(&text);
         if pieces.is_empty() {
             self.push_toast("That file has no SQL statements.");
@@ -712,7 +718,7 @@ impl TableXApp {
                 ui.add(egui::Label::new(title.as_str()).wrap());
                 let total = dump.pieces.len().max(1) as f32;
                 let done = match dump.phase {
-                    DumpPhase::Commit | DumpPhase::Failed => dump.pieces.len(),
+                    DumpPhase::Commit | DumpPhase::Failed | DumpPhase::Done => dump.pieces.len(),
                     DumpPhase::Begin => 0,
                     _ => dump.index,
                 };
@@ -737,7 +743,8 @@ impl TableXApp {
                         });
                 }
                 ui.add_space(8.0);
-                let running = dump.phase != DumpPhase::Failed && dump.error.is_none();
+                let running = !matches!(dump.phase, DumpPhase::Failed | DumpPhase::Done)
+                    && dump.error.is_none();
                 if running && ui.button("Cancel").clicked() {
                     cancel = true;
                 }
@@ -750,16 +757,17 @@ impl TableXApp {
         }
         if cancel || !open {
             if let Some(dump) = &mut self.dump_import {
-                if dump.phase != DumpPhase::Failed && dump.error.is_none() {
+                if !matches!(dump.phase, DumpPhase::Failed | DumpPhase::Done)
+                    && dump.error.is_none()
+                {
                     dump.cancel = true;
                 }
             }
         }
         if !open
-            && self
-                .dump_import
-                .as_ref()
-                .is_some_and(|dump| dump.phase == DumpPhase::Failed || dump.error.is_some())
+            && self.dump_import.as_ref().is_some_and(|dump| {
+                matches!(dump.phase, DumpPhase::Failed | DumpPhase::Done) || dump.error.is_some()
+            })
         {
             self.dump_import = None;
         }
@@ -905,7 +913,7 @@ impl TableXApp {
                     dump.phase = DumpPhase::Failed;
                 }
             }
-            DumpPhase::Failed => {}
+            DumpPhase::Failed | DumpPhase::Done => {}
         }
     }
 
@@ -919,8 +927,16 @@ impl TableXApp {
             connection_id,
             &format!("-- imported {count} statements from {name}"),
         );
-        self.dump_import = None;
         self.refresh_connection_schemas(connection_id);
+        if self.e2e_mode.is_some() {
+            if let Some(dump) = self.dump_import.as_mut() {
+                dump.phase = DumpPhase::Done;
+                dump.index = dump.pieces.len();
+                dump.error = None;
+            }
+        } else {
+            self.dump_import = None;
+        }
         self.push_toast(format!("Imported {count} statements."));
     }
 

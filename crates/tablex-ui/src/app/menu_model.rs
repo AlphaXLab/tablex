@@ -151,6 +151,7 @@ pub(super) fn workspace_menu(
                     label: "Import".into(),
                     items: vec![
                         item("From CSV…", None, MenuAction::ImportCsv),
+                        item("From TSV…", None, MenuAction::ImportTsv),
                         item("From JSON…", None, MenuAction::ImportJson),
                         item("From Excel…", None, MenuAction::ImportExcel),
                         item("From SQL Dump…", None, MenuAction::ImportSql),
@@ -399,6 +400,11 @@ pub(super) fn workspace_menu(
                     "Split Pane Right",
                     Some(cmd_shift(Key::D)),
                     MenuAction::SplitRight,
+                ),
+                item(
+                    "Split Pane Down",
+                    Some(cmd_alt(Key::D)),
+                    MenuAction::SplitDown,
                 ),
             ],
         },
