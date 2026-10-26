@@ -25,6 +25,10 @@ fn main() -> eframe::Result {
         .with_title_shown(false)
         .with_titlebar_buttons_shown(true);
     options.viewport = viewport;
+    // Headless runs (Xvfb) cannot create a wgpu surface. Production stays on wgpu.
+    if std::env::var_os("TABLEX_E2E").is_some() {
+        options.renderer = eframe::Renderer::Glow;
+    }
     eframe::run_native(
         "TableX",
         options,

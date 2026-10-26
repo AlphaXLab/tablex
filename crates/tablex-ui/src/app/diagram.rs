@@ -948,7 +948,7 @@ impl TableXApp {
         }
     }
 
-    fn export_diagram_png(&mut self) {
+    pub(super) fn export_diagram_png(&mut self) {
         let Some(model) = self.diagram.as_ref().and_then(|session| session.model.clone()) else {
             self.push_toast("The diagram is still loading.");
             return;

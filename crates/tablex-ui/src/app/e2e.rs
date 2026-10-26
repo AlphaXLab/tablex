@@ -28,6 +28,9 @@ impl TableXApp {
             }
             2 => {
                 if self.e2e_ready(&mode) {
+                    if mode == "diagram" && std::env::var_os("TABLEX_E2E_PNG").is_some() {
+                        self.export_diagram_png();
+                    }
                     self.e2e_phase = 3;
                 }
             }
