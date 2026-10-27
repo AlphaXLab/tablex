@@ -79,20 +79,16 @@ impl eframe::App for HostedApp {
         #[cfg(target_os = "macos")]
         {
             let ctx = ui.ctx().clone();
+            // Space changes and the title-bar hide that follows them do not
+            // deliver input. Observers wake us; while full screen we sample
+            // every frame so a mid-swipe overlap cannot stay reserved.
+            macos::install_inset_observers(&ctx);
             let inset = macos::fullscreen_top_inset(frame) / ctx.zoom_factor();
             let id = eframe::egui::Id::unique(macos::FULLSCREEN_TOP_INSET_ID);
-            let prev: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
             ctx.data_mut(|d| d.insert_temp(id, inset));
-            if (inset - prev).abs() > 0.1 && std::env::var_os("TABLEX_DEBUG_CHROME").is_some() {
-                eprintln!("fullscreen top inset {prev:.1} -> {inset:.1} pt");
-            }
             let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            if (inset - prev).abs() > 0.1 || inset > 0.0 {
-                // Title bar is sliding or shown: follow it smoothly.
+            if fullscreen || inset > 0.0 || macos::inset_burst_active() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
-            } else if fullscreen {
-                // Menu-bar reveal doesn't send us input events; poll for it.
-                ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
         }
         self.inner.ui(ui, frame);
@@ -117,5 +113,6 @@ impl eframe::App for HostedApp {
     }
 }
 
+mod fullscreen_inset;
 #[cfg(target_os = "macos")]
 mod macos;

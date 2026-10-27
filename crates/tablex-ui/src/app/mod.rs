@@ -3112,8 +3112,10 @@ impl eframe::App for TableXApp {
 
 impl TableXApp {
     /// macOS full screen: when the menu bar is revealed, AppKit slides its title bar
-    /// down over the window. The host measures that overlap and stores it under
-    /// `tablex.fullscreen_top_inset`; reserve it so the toolbar moves down with it.
+    /// down over the window. The host measures that overlap from the live title-bar
+    /// window every frame and stores it under `tablex.fullscreen_top_inset`. Zero
+    /// means the title bar is hidden — reserve nothing, or a Space swipe leaves a
+    /// black strip. A positive value pushes the toolbar down with the reveal.
     fn show_fullscreen_reveal_spacer(&self, ui: &mut egui::Ui) {
         let id = egui::Id::unique("tablex.fullscreen_top_inset");
         let inset: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
