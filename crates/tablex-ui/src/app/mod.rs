@@ -2598,6 +2598,10 @@ impl TableXApp {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
+        // An emptied pane must yield to its sibling before later shortcut code
+        // (or this same frame's paint) indexes `self.tabs`.
+        self.panes
+            .collapse_empty(&mut self.tabs, &mut self.active_tab);
     }
 
     fn commit_table_edits(&mut self) {

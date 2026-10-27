@@ -1063,9 +1063,13 @@ impl TableXApp {
         }
         ui.add_space(6.0);
         if quiet_button(ui, Icon::Plus, "Add files…").clicked() {
-            match pick_import_files(self.import.source_kind) {
-                Some(paths) if !paths.is_empty() => self.add_import_paths(paths),
-                _ => {}
+            if let Some(message) = super::files::picker_unavailable_message() {
+                self.push_toast(message);
+            } else {
+                match pick_import_files(self.import.source_kind) {
+                    Some(paths) if !paths.is_empty() => self.add_import_paths(paths),
+                    _ => {}
+                }
             }
         }
         ui.add_space(8.0);

@@ -11,6 +11,10 @@ impl TableXApp {
         if !self.workspace_prompt {
             return;
         }
+        if super::menu::consume_escape(&self.ctx) {
+            self.workspace_prompt = false;
+            return;
+        }
         let mut open = true;
         let mut save = false;
         let mut draft = self.workspace_draft.clone();

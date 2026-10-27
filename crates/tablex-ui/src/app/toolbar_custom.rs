@@ -132,6 +132,10 @@ impl TableXApp {
         if !self.toolbar_custom_open {
             return;
         }
+        if super::menu::consume_escape(&self.ctx) {
+            self.toolbar_custom_open = false;
+            return;
+        }
         let mut open = true;
         let mut rows = draft_rows(self.store.toolbar_items());
         let mut reset = false;

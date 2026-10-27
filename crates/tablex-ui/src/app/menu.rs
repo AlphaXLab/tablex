@@ -556,7 +556,10 @@ impl TableXApp {
             self.apply_menu(MenuAction::Forward);
         }
         if workspace {
-            if let Some(index) = table {
+            // Re-read after Close Tab. `table` was captured at the start of this
+            // function, and closing the last tab in the pane leaves `self.tabs`
+            // empty until the sibling pane is restored.
+            if let Some(index) = self.active_table_index() {
                 let panels = self.tabs[index].filters_open
                     || self.tabs[index].columns_open
                     || self.tabs[index].limit_open;
@@ -829,6 +832,10 @@ impl TableXApp {
         if !self.save_as_open {
             return;
         }
+        if consume_escape(&self.ctx) {
+            self.save_as_open = false;
+            return;
+        }
         let mut open = true;
         let mut save = false;
         let mut browse = false;
@@ -898,6 +905,10 @@ impl TableXApp {
 
     pub(super) fn show_settings_dialog(&mut self) {
         if !self.settings_open {
+            return;
+        }
+        if consume_escape(&self.ctx) {
+            self.settings_open = false;
             return;
         }
         let mut open = true;
@@ -1432,6 +1443,12 @@ pub(super) fn ctrl_cmd(key: Key) -> KeyboardShortcut {
         Modifiers::ALT | Modifiers::SHIFT | Modifiers::COMMAND
     };
     KeyboardShortcut::new(mods, key)
+}
+
+/// Dialogs do not close on Escape unless a caller consumes it. Filter panels
+/// take the key first, while a table filter row is open.
+pub(super) fn consume_escape(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
 }
 
 pub(super) fn fullscreen_shortcut() -> KeyboardShortcut {
