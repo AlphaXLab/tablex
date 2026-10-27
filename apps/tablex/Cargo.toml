@@ -31,7 +31,14 @@ tablex-ui = { path = "../../crates/tablex-ui" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSProcessInfo"] }
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSString",
+    "NSProcessInfo",
+    "NSNotification",
+    "NSOperation",
+    "block2",
+] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSApplication",
@@ -39,8 +46,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSMenu",
     "NSMenuItem",
     "NSResponder",
+    "NSScreen",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
+    "objc2-core-foundation",
     "objc2-core-graphics",
     "objc2-quartz-core",
 ] }
