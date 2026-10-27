@@ -1061,6 +1061,50 @@ mod tests {
     }
 
     #[test]
+    fn boolean_update_writes_keywords_not_quoted_strings() {
+        let sql = update_sql(
+            EngineKind::Sqlite,
+            "main",
+            "customers",
+            &["id".into()],
+            &["id".into(), "is_active".into(), "flag".into()],
+            &[
+                CellValue::Text("1".into()),
+                CellValue::Text("1".into()),
+                CellValue::Text("0".into()),
+            ],
+            &[
+                ("is_active".into(), PendingValue::Bool(false)),
+                ("flag".into(), PendingValue::Default),
+            ],
+        )
+        .unwrap();
+        assert!(
+            sql.contains("\"is_active\" = FALSE"),
+            "{sql}"
+        );
+        assert!(sql.contains("\"flag\" = DEFAULT"), "{sql}");
+        assert!(!sql.contains("'FALSE'"), "{sql}");
+        assert!(!sql.contains("'DEFAULT'"), "{sql}");
+
+        let null_sql = update_sql(
+            EngineKind::Postgres,
+            "public",
+            "customers",
+            &["id".into()],
+            &["id".into(), "is_active".into()],
+            &[
+                CellValue::Text("1".into()),
+                CellValue::Text("true".into()),
+            ],
+            &[("is_active".into(), PendingValue::Null)],
+        )
+        .unwrap();
+        assert!(null_sql.contains("\"is_active\" = NULL"), "{null_sql}");
+        assert!(!null_sql.contains("'NULL'"), "{null_sql}");
+    }
+
+    #[test]
     fn update_uses_the_original_key_when_the_key_itself_changes() {
         let sql = update_sql(
             EngineKind::Postgres,

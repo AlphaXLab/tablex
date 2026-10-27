@@ -481,7 +481,15 @@ impl TableXApp {
                 self.apply_menu(MenuAction::SelectTab(index));
             }
         }
-        if !editing && self.take(bare(Key::Space)) && workspace {
+        // Space toggles the right sidebar, unless a boolean cell is selected:
+        // then it flips TRUE/FALSE the same way the cell menu does. An open
+        // popup keeps the key so the menu can handle it.
+        if !editing
+            && workspace
+            && !egui::Popup::is_any_open(&self.ctx)
+            && self.take(bare(Key::Space))
+            && !self.toggle_focused_bool()
+        {
             self.apply_menu(MenuAction::ToggleRight);
         }
         if self.take(bare_ctrl(Key::Backtick)) {

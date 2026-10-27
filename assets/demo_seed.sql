@@ -1,8 +1,8 @@
-INSERT INTO customers (id, name, email, city) VALUES
-    (1, 'Ada Lovelace', 'ada@example.com', 'London'),
-    (2, 'Grace Hopper', 'grace@example.com', 'New York'),
-    (3, 'Margaret Hamilton', 'margaret@example.com', 'Cambridge'),
-    (4, 'Katherine Johnson', 'katherine@example.com', 'Hampton');
+INSERT INTO customers (id, name, email, city, is_active) VALUES
+    (1, 'Ada Lovelace', 'ada@example.com', 'London', 1),
+    (2, 'Grace Hopper', 'grace@example.com', 'New York', 0),
+    (3, 'Margaret Hamilton', 'margaret@example.com', 'Cambridge', NULL),
+    (4, 'Katherine Johnson', 'katherine@example.com', 'Hampton', 1);
 
 INSERT INTO orders (id, customer_id, total, status) VALUES
     (1, 1, 120.50, 'paid'),

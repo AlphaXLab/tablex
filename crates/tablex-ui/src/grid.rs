@@ -162,14 +162,19 @@ pub fn data_grid(
     apply_scroll_axis_lock(&mut body_ui, tab_id, pointer_in_grid);
     let row_count = result.rows.len() + trailing.len();
     // Column type flags once per frame (not per cell) — avoids to_ascii_lowercase allocs.
-    let col_kind: Vec<(bool, bool)> = result
+    let col_kind: Vec<ColKind> = result
         .columns
         .iter()
-        .map(|column| {
-            (
-                is_numeric(column.type_name.as_str()),
-                is_temporal(column.type_name.as_str()),
-            )
+        .enumerate()
+        .map(|(index, column)| {
+            let meta_bool = column_meta.get(index).is_some_and(|meta| meta.boolean);
+            let boolean =
+                meta_bool || crate::value_menu::is_bool_column(column.type_name.as_str());
+            ColKind {
+                numeric: !boolean && is_numeric(column.type_name.as_str()),
+                temporal: !boolean && is_temporal(column.type_name.as_str()),
+                boolean,
+            }
         })
         .collect();
     // Sticky header is painted outside the ScrollArea (so it does not move on
@@ -529,7 +534,9 @@ fn measure_column(
                     .layout_no_wrap(shown, font.clone(), Color32::WHITE)
                     .size()
                     .x;
-                if is_temporal(&column.type_name) {
+                if is_temporal(&column.type_name)
+                    || crate::value_menu::is_bool_column(&column.type_name)
+                {
                     w + TEMPORAL_CHEVRON
                 } else {
                     w
@@ -551,12 +558,19 @@ struct RowPick {
     clicked_cell: Option<(usize, usize)>,
 }
 
+#[derive(Clone, Copy)]
+struct ColKind {
+    numeric: bool,
+    temporal: bool,
+    boolean: bool,
+}
+
 fn body_rows(
     ui: &mut egui::Ui,
     tab_id: u64,
     result: &ResultSet,
     widths: &[f32],
-    col_kind: &[(bool, bool)],
+    col_kind: &[ColKind],
     viewport: Rect,
     selected: &[usize],
     anchor: usize,
@@ -683,8 +697,9 @@ fn body_rows(
             Stroke::new(1.0, pal.grid_line),
         );
 
+        let pointer_in_row = pointer.is_some_and(|pos| rect.contains(pos));
         let pointer_col = pointer.and_then(|pos| {
-            if !rect.contains(pos) {
+            if !pointer_in_row {
                 return None;
             }
             column_at_x(widths, pos.x - rect.min.x)
@@ -698,7 +713,12 @@ fn body_rows(
             let key = (row_index, col_index);
             let shown = overlay.get(&key).or_else(|| row.get(col_index));
             let cell = shown.unwrap_or(&CellValue::Null);
-            let (numeric, temporal) = col_kind.get(col_index).copied().unwrap_or((false, false));
+            let kind = col_kind.get(col_index).copied().unwrap_or(ColKind {
+                numeric: false,
+                temporal: false,
+                boolean: false,
+            });
+            let (numeric, temporal, boolean) = (kind.numeric, kind.temporal, kind.boolean);
             let editing = edit
                 .as_ref()
                 .is_some_and(|edit| edit.row == row_index && edit.column == col_index);
@@ -756,7 +776,7 @@ fn body_rows(
                     }
                 }
             } else {
-                paint_cell(ui, cell_rect, cell, numeric, temporal, pal);
+                paint_cell(ui, cell_rect, cell, numeric, temporal, boolean, pal);
                 let menu_id = ui
                     .scope_id()
                     .with(("value-menu", tab_id, row_index, col_index));
@@ -766,21 +786,55 @@ fn body_rows(
                 if secondary {
                     egui::Popup::open_id(ui.ctx(), menu_id);
                 }
-                // Temporal cells always show the chevron. Other types show it on
-                // hover, while the menu is open, or after a right-click.
-                let show_chevron =
-                    value_menus && (temporal || response.hovered() || menu_open || secondary);
+                // The chevron used to exist only while the row `response.hovered()`.
+                // Hit-testing uses the previous frame and the later widget wins, so
+                // the chevron stole the hover, the next frame the row was not
+                // hovered, and the chevron was not built. The id under the pointer
+                // alternated every frame: the glyph flickered, and a click's press
+                // and release landed on different widgets, so the menu never opened.
+                // Pointer geometry does not depend on which widget won hover, so the
+                // button stays mounted for every column kind that has one (bool,
+                // enum, date, text, …) while the pointer is in the row or on the
+                // button, and while its menu is open.
+                let pointer_on_chevron =
+                    pointer.is_some_and(|pos| temporal_chevron_rect(cell_rect).contains(pos));
+                let show_chevron = value_menus
+                    && (temporal
+                        || boolean
+                        || pointer_in_row
+                        || pointer_on_chevron
+                        || menu_open
+                        || secondary);
+                // Double-click anywhere on a boolean cell opens the same menu.
+                // Force it open: the second click of a double-click on the chevron
+                // would otherwise toggle the menu shut.
+                let open_bool_menu = boolean
+                    && value_menus
+                    && response.double_clicked()
+                    && pointer_col == Some(col_index);
+                if open_bool_menu {
+                    egui::Popup::open_id(ui.ctx(), menu_id);
+                }
                 if show_chevron {
                     let chevron = paint_temporal_chevron(
                         ui, cell_rect, tab_id, row_index, col_index, pal, true,
                     );
+                    if chevron.clicked() || open_bool_menu {
+                        pick.clicked_cell = Some((row_index, col_index));
+                    }
                     let text = match cell {
                         CellValue::Null => String::new(),
                         CellValue::Text(text) => text.clone(),
                     };
                     let copy_text = match cell {
                         CellValue::Null => "NULL".to_string(),
-                        CellValue::Text(text) => text.clone(),
+                        CellValue::Text(text) => {
+                            if boolean {
+                                crate::value_menu::bool_cell_label(cell)
+                            } else {
+                                text.clone()
+                            }
+                        }
                     };
                     let type_name = result
                         .columns
@@ -788,37 +842,75 @@ fn body_rows(
                         .map(|column| column.type_name.clone())
                         .unwrap_or_default();
                     let meta = column_meta.get(col_index).copied().unwrap_or_default();
-                    let model = cell_value_menu(&crate::value_menu::ValueMenuSpec {
-                        type_name: &type_name,
-                        nullable: meta.nullable,
-                        has_default: meta.has_default,
-                        editable,
-                    });
-                    egui::Popup::menu(&chevron)
-                        .id(menu_id)
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-                        .align(egui::RectAlign::BOTTOM_END)
-                        .gap(2.0)
-                        .width(crate::value_menu::MENU_WIDTH)
-                        .show(|ui| {
-                            ui.set_min_width(crate::value_menu::MENU_MIN_WIDTH);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            if let Some(entry) = crate::value_menu::show_value_menu(ui, &model) {
-                                pick.value_action = Some(CellValueAction {
-                                    row: row_index,
-                                    column: col_index,
-                                    entry,
-                                    anchor: cell_rect,
-                                    text: text.clone(),
-                                    type_name: type_name.clone(),
-                                    copy_text: copy_text.clone(),
-                                });
-                            }
+                    if boolean {
+                        let current = crate::value_menu::bool_token_of_cell(cell);
+                        let model = crate::value_menu::bool_menu(
+                            meta.nullable,
+                            meta.has_default,
+                            editable,
+                            current,
+                        );
+                        egui::Popup::menu(&chevron)
+                            .id(menu_id)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                            .anchor(cell_rect)
+                            .align(egui::RectAlign::BOTTOM_START)
+                            .gap(4.0)
+                            .width(crate::value_menu::BOOL_MENU_WIDTH)
+                            .frame(crate::value_menu::bool_menu_frame(ui.style()))
+                            .show(|ui| {
+                                ui.set_min_width(crate::value_menu::BOOL_MENU_WIDTH - 8.0);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                if let Some(entry) = crate::value_menu::show_bool_menu(ui, &model)
+                                {
+                                    pick.value_action = Some(CellValueAction {
+                                        row: row_index,
+                                        column: col_index,
+                                        entry,
+                                        anchor: cell_rect,
+                                        text: text.clone(),
+                                        type_name: type_name.clone(),
+                                        copy_text: copy_text.clone(),
+                                    });
+                                }
+                            });
+                        if open_bool_menu {
+                            egui::Popup::open_id(ui.ctx(), menu_id);
+                        }
+                    } else {
+                        let model = cell_value_menu(&crate::value_menu::ValueMenuSpec {
+                            type_name: &type_name,
+                            nullable: meta.nullable,
+                            has_default: meta.has_default,
+                            editable,
                         });
+                        egui::Popup::menu(&chevron)
+                            .id(menu_id)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                            .align(egui::RectAlign::BOTTOM_END)
+                            .gap(2.0)
+                            .width(crate::value_menu::MENU_WIDTH)
+                            .show(|ui| {
+                                ui.set_min_width(crate::value_menu::MENU_MIN_WIDTH);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                if let Some(entry) = crate::value_menu::show_value_menu(ui, &model)
+                                {
+                                    pick.value_action = Some(CellValueAction {
+                                        row: row_index,
+                                        column: col_index,
+                                        entry,
+                                        anchor: cell_rect,
+                                        text: text.clone(),
+                                        type_name: type_name.clone(),
+                                        copy_text: copy_text.clone(),
+                                    });
+                                }
+                            });
+                    }
                 }
-                let on_this_chevron = show_chevron
-                    && pointer.is_some_and(|pos| temporal_chevron_rect(cell_rect).contains(pos));
+                let on_this_chevron = show_chevron && pointer_on_chevron;
                 let open_editor = editable
+                    && !boolean
                     && response.double_clicked()
                     && pointer_col == Some(col_index)
                     && pick.value_action.is_none()
@@ -850,13 +942,10 @@ fn body_rows(
                     let width = widths[col_index];
                     let cell_rect =
                         Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(width, row_h));
-                    let temporal = col_kind
-                        .get(col_index)
-                        .is_some_and(|(_, temporal)| *temporal);
-                    if value_menus
-                        && (temporal || response.hovered())
-                        && temporal_chevron_rect(cell_rect).contains(pos)
-                    {
+                    // The button is showing whenever the pointer is in this
+                    // row (or the column always paints one). A hit on its rect
+                    // must not change the row selection.
+                    if value_menus && temporal_chevron_rect(cell_rect).contains(pos) {
                         return true;
                     }
                     x += width;
@@ -961,9 +1050,14 @@ fn paint_cell(
     cell: &CellValue,
     numeric: bool,
     temporal: bool,
+    boolean: bool,
     pal: Palette,
 ) {
-    let chevron_reserve = if temporal { TEMPORAL_CHEVRON } else { 0.0 };
+    let chevron_reserve = if temporal || boolean {
+        TEMPORAL_CHEVRON
+    } else {
+        0.0
+    };
     let text_rect = Rect::from_min_max(
         egui::pos2(rect.min.x + CELL_PAD_X, rect.min.y),
         egui::pos2(
@@ -992,8 +1086,15 @@ fn paint_cell(
             paint_galley_in_row(&painter, rect, left, galley, pal.text_faint);
         }
         CellValue::Text(text) => {
+            let shown;
+            let label = if boolean {
+                shown = crate::value_menu::bool_cell_label(cell);
+                shown.as_str()
+            } else {
+                text.as_str()
+            };
             let galley = painter.layout_job(truncate_job(
-                text,
+                label,
                 FontId::monospace(12.0),
                 pal.text,
                 max_w,
@@ -1599,6 +1700,121 @@ mod tests {
         if let Ok(dir) = std::env::var("TABLEX_EVIDENCE_DIR") {
             let path = std::path::Path::new(&dir).join("header-scroll-sync-frames.csv");
             let _ = std::fs::write(&path, &csv);
+        }
+    }
+
+    /// Hover-gated chevrons (text, enum-like) and always-on ones (date, bool)
+    /// must stay under the pointer and open on a single click. The old code
+    /// created the button only while the row reported hovered, then the button
+    /// took that hover, so the widget id alternated every frame and clicks missed.
+    #[test]
+    fn menu_chevron_stays_stable_and_opens_for_every_cell_kind() {
+        use eframe::egui::{Event, PointerButton};
+
+        let ctx = egui::Context::default();
+        let result = ResultSet {
+            columns: vec![
+                ColumnInfo {
+                    name: "note".into(),
+                    type_name: "text".into(),
+                },
+                ColumnInfo {
+                    name: "created_at".into(),
+                    type_name: "timestamp".into(),
+                },
+                ColumnInfo {
+                    name: "status".into(),
+                    type_name: "enum".into(),
+                },
+                ColumnInfo {
+                    name: "is_active".into(),
+                    type_name: "boolean".into(),
+                },
+            ],
+            rows: vec![vec![
+                CellValue::Text("hello".into()),
+                CellValue::Text("2024-01-02 03:04:05".into()),
+                CellValue::Text("paid".into()),
+                CellValue::Text("true".into()),
+            ]],
+            truncated: false,
+        };
+        let widths = vec![100.0_f32, 140.0, 120.0, 110.0];
+        let meta = vec![crate::value_menu::ColumnMeta {
+            nullable: true,
+            has_default: true,
+            boolean: false,
+        }; 4];
+        // Right edge of each column, inset to the chevron's center. Row 0 sits
+        // under the 24 pt header.
+        let mut cursor = 0.0_f32;
+        let mut centers = Vec::new();
+        for width in &widths {
+            cursor += width;
+            centers.push(egui::pos2(cursor - 2.0 - TEMPORAL_CHEVRON * 0.5, 36.0));
+        }
+
+        let paint = |ui: &mut egui::Ui| {
+            let width_id = ui.scope_id().with(("grid-widths", 7u64));
+            ui.data_mut(|data| data.insert_temp(width_id, widths.clone()));
+            data_grid(
+                ui,
+                7,
+                &result,
+                &[],
+                0,
+                None,
+                &HashSet::new(),
+                &HashMap::new(),
+                None,
+                true,
+                &meta,
+                true,
+                &[],
+                &HashSet::new(),
+            );
+        };
+
+        for (index, pos) in centers.into_iter().enumerate() {
+            egui::Popup::close_all(&ctx);
+            for _ in 0..3 {
+                let mut full = ctx.run_ui(pointer_input(pos, false, false), &paint);
+                full.textures_delta.clear();
+            }
+            let mut full = ctx.run_ui(pointer_input(pos, true, false), &paint);
+            full.textures_delta.clear();
+            let mut full = ctx.run_ui(pointer_input(pos, false, true), &paint);
+            full.textures_delta.clear();
+            assert!(
+                egui::Popup::is_any_open(&ctx),
+                "column {index} chevron at {pos:?} did not open its menu"
+            );
+        }
+
+        fn pointer_input(pos: egui::Pos2, pressed: bool, released: bool) -> egui::RawInput {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0))),
+                focused: true,
+                ..Default::default()
+            };
+            input.events.push(Event::PointerMoved(pos));
+            if pressed {
+                input.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            if released {
+                input.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            input
         }
     }
 }

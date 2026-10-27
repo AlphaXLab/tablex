@@ -2812,6 +2812,81 @@ impl TableXApp {
         }
     }
 
+    /// Flip the selected boolean cell between TRUE and FALSE. Returns false when
+    /// the focused cell is not a boolean column, so Space can keep toggling the
+    /// right sidebar.
+    fn toggle_focused_bool(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some((tab_id, row, column)) = self.encoding_focus else {
+            return false;
+        };
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        if self.tabs[index].mode != TableMode::Data {
+            return false;
+        }
+        let Some(result) = self.tabs[index].result.clone() else {
+            return false;
+        };
+        let Some(info) = result.columns.get(column) else {
+            return false;
+        };
+        let meta = self.tabs[index]
+            .column_meta
+            .get(&info.name)
+            .copied()
+            .unwrap_or_default();
+        if !(meta.boolean || crate::value_menu::is_bool_column(&info.type_name)) {
+            return false;
+        }
+        let name = info.name.clone();
+        let base = result.rows.len();
+        let pending_value = if row >= base {
+            self.tabs[index]
+                .pending_inserts
+                .get(row - base)
+                .and_then(|cells| cells.get(&name))
+                .cloned()
+        } else {
+            self.tabs[index]
+                .pending
+                .get(&row)
+                .and_then(|cells| cells.get(&name))
+                .cloned()
+        };
+        let current = if let Some(value) = pending_value {
+            match value {
+                table_sql::PendingValue::Bool(flag) => flag,
+                table_sql::PendingValue::Text(text) => {
+                    crate::value_menu::parse_bool_token(&text).unwrap_or(false)
+                }
+                table_sql::PendingValue::Null
+                | table_sql::PendingValue::Default
+                | table_sql::PendingValue::Now => false,
+            }
+        } else if row >= base {
+            false
+        } else {
+            let cell = result
+                .rows
+                .get(row)
+                .and_then(|cells| cells.get(column))
+                .cloned()
+                .unwrap_or(CellValue::Null);
+            crate::value_menu::cell_matches_bool(&cell, true)
+        };
+        self.write_cell(
+            tab_id,
+            row,
+            column,
+            table_sql::PendingValue::Bool(!current),
+        );
+        true
+    }
+
     fn write_cell(
         &mut self,
         tab_id: u64,
@@ -2877,9 +2952,22 @@ impl TableXApp {
                 .and_then(|cells| cells.get(col))
                 .cloned()
                 .unwrap_or(CellValue::Null);
+            let type_name = result
+                .columns
+                .get(col)
+                .map(|info| info.type_name.as_str())
+                .unwrap_or("");
+            let boolean = self.tabs[index]
+                .column_meta
+                .get(column)
+                .is_some_and(|meta| meta.boolean)
+                || crate::value_menu::is_bool_column(type_name);
             let same = match (&original, &value) {
                 (CellValue::Null, table_sql::PendingValue::Null) => true,
                 (CellValue::Text(text), table_sql::PendingValue::Text(next)) => text == next,
+                (cell, table_sql::PendingValue::Bool(flag)) if boolean => {
+                    crate::value_menu::cell_matches_bool(cell, *flag)
+                }
                 _ => false,
             };
             let pending = &mut self.tabs[index].pending;

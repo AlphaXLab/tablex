@@ -31,6 +31,9 @@ pub struct ValueMenuSpec<'a> {
 pub struct ColumnMeta {
     pub nullable: bool,
     pub has_default: bool,
+    /// Declared type is a boolean (including MySQL `tinyint(1)` / SQLite `BOOLEAN`).
+    /// The result-set type name is sometimes only `TINYINT` or `INTEGER`.
+    pub boolean: bool,
 }
 
 impl Default for ColumnMeta {
@@ -39,6 +42,7 @@ impl Default for ColumnMeta {
         Self {
             nullable: true,
             has_default: false,
+            boolean: false,
         }
     }
 }
@@ -96,7 +100,8 @@ pub fn value_kind(type_name: &str) -> ValueKind {
         return ValueKind::Array;
     }
     let head = lower.split('(').next().unwrap_or(&lower).trim();
-    if is_bool(head) {
+    // Full type string, so `tinyint(1)` is a bool and bare `tinyint` is not.
+    if is_bool_column(&lower) {
         ValueKind::Bool
     } else if is_uuid(head) {
         ValueKind::Uuid
@@ -219,6 +224,10 @@ pub fn parse_column_meta(result: &Option<ResultSet>) -> HashMap<String, ColumnMe
         let name = column.name.to_ascii_lowercase();
         name == "default" || name == "column_default" || name == "dflt_value"
     });
+    let type_at = set.columns.iter().position(|column| {
+        let name = column.name.to_ascii_lowercase();
+        name == "type" || name == "column_type" || name == "data_type" || name == "type_name"
+    });
     for row in &set.rows {
         let name = match row.get(name_at) {
             Some(CellValue::Text(text)) if !text.is_empty() => text.clone(),
@@ -235,11 +244,16 @@ pub fn parse_column_meta(result: &Option<ResultSet>) -> HashMap<String, ColumnMe
             Some(CellValue::Text(text)) => !text.trim().is_empty(),
             Some(CellValue::Null) | None => false,
         });
+        let boolean = type_at.is_some_and(|index| match row.get(index) {
+            Some(CellValue::Text(text)) => is_bool_column(text),
+            Some(CellValue::Null) | None => false,
+        });
         map.insert(
             name,
             ColumnMeta {
                 nullable,
                 has_default,
+                boolean,
             },
         );
     }
@@ -269,8 +283,256 @@ fn separator() -> ValueMenuItem {
     }
 }
 
-fn is_bool(head: &str) -> bool {
+/// Postgres `boolean` / `bool`, SQL Server `bit`, MySQL `BOOL` / `tinyint(1)`,
+/// and SQLite declared types with bool affinity (`BOOLEAN`, `BOOL`).
+///
+/// `tinyint` and `tinyint(4)` stay integers. Arrays stay arrays.
+pub fn is_bool_column(type_name: &str) -> bool {
+    let raw = type_name.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("[]")
+        || lower == "array"
+        || lower.starts_with("array(")
+        || lower.ends_with(" array")
+    {
+        return false;
+    }
+    let compact: String = lower.split_whitespace().collect();
+    if let Some(rest) = compact.strip_prefix("tinyint") {
+        // MySQL BOOL/BOOLEAN are TINYINT(1). The display width is the signal.
+        if rest == "(1)" || rest == "(1)unsigned" {
+            return true;
+        }
+    }
+    let head = lower.split('(').next().unwrap_or(&lower).trim();
     matches!(head, "bool" | "boolean" | "bit")
+}
+
+/// `TRUE` / `FALSE` / `1` / `0` / `t` / `f` / `yes` / `no`. Not `NULL` or `DEFAULT`.
+pub fn parse_bool_token(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "t" | "true" | "y" | "yes" => Some(true),
+        "0" | "f" | "false" | "n" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Which boolean-menu row matches a cell, including staged `DEFAULT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoolToken {
+    True,
+    False,
+    Null,
+    Default,
+}
+
+pub fn bool_token_of_text(text: &str) -> Option<BoolToken> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("default") {
+        return Some(BoolToken::Default);
+    }
+    if trimmed.eq_ignore_ascii_case("null") {
+        return Some(BoolToken::Null);
+    }
+    parse_bool_token(trimmed).map(|flag| {
+        if flag {
+            BoolToken::True
+        } else {
+            BoolToken::False
+        }
+    })
+}
+
+pub fn bool_token_of_cell(cell: &CellValue) -> Option<BoolToken> {
+    match cell {
+        CellValue::Null => Some(BoolToken::Null),
+        CellValue::Text(text) => bool_token_of_text(text),
+    }
+}
+
+pub fn cell_matches_bool(cell: &CellValue, flag: bool) -> bool {
+    match bool_token_of_cell(cell) {
+        Some(BoolToken::True) => flag,
+        Some(BoolToken::False) => !flag,
+        _ => false,
+    }
+}
+
+/// Cell text for a boolean column: `TRUE` / `FALSE` / `NULL` / `DEFAULT`.
+pub fn bool_cell_label(cell: &CellValue) -> String {
+    match bool_token_of_cell(cell) {
+        Some(BoolToken::True) => "TRUE".into(),
+        Some(BoolToken::False) => "FALSE".into(),
+        Some(BoolToken::Null) => "NULL".into(),
+        Some(BoolToken::Default) => "DEFAULT".into(),
+        None => match cell {
+            CellValue::Null => "NULL".into(),
+            CellValue::Text(text) => text.clone(),
+        },
+    }
+}
+
+/// TablePlus boolean dropdown width.
+pub const BOOL_MENU_WIDTH: f32 = 156.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoolMenuItem {
+    pub entry: ValueMenuEntry,
+    pub label: &'static str,
+    pub enabled: bool,
+    pub current: bool,
+}
+
+/// `TRUE`, `FALSE`, then a separator and `NULL` / `DEFAULT` only when they apply.
+pub fn bool_menu(
+    nullable: bool,
+    has_default: bool,
+    editable: bool,
+    current: Option<BoolToken>,
+) -> Vec<BoolMenuItem> {
+    let mut rows = vec![
+        bool_item(
+            ValueMenuEntry::True,
+            "TRUE",
+            editable,
+            current == Some(BoolToken::True),
+        ),
+        bool_item(
+            ValueMenuEntry::False,
+            "FALSE",
+            editable,
+            current == Some(BoolToken::False),
+        ),
+    ];
+    let mut tail = Vec::new();
+    if nullable {
+        tail.push(bool_item(
+            ValueMenuEntry::Null,
+            "NULL",
+            editable,
+            current == Some(BoolToken::Null),
+        ));
+    }
+    if has_default {
+        tail.push(bool_item(
+            ValueMenuEntry::Default,
+            "DEFAULT",
+            editable,
+            current == Some(BoolToken::Default),
+        ));
+    }
+    if !tail.is_empty() {
+        rows.push(BoolMenuItem {
+            entry: ValueMenuEntry::Separator,
+            label: "",
+            enabled: false,
+            current: false,
+        });
+        rows.extend(tail);
+    }
+    rows
+}
+
+fn bool_item(
+    entry: ValueMenuEntry,
+    label: &'static str,
+    enabled: bool,
+    current: bool,
+) -> BoolMenuItem {
+    BoolMenuItem {
+        entry,
+        label,
+        enabled,
+        current,
+    }
+}
+
+pub fn bool_menu_frame(style: &egui::Style) -> egui::Frame {
+    let dark = style.visuals.dark_mode;
+    let pal = theme::palette(dark);
+    egui::Frame::popup(style)
+        .corner_radius(CornerRadius::same(10))
+        .fill(if dark {
+            Color32::from_rgb(44, 44, 46)
+        } else {
+            pal.elevated
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if dark {
+                Color32::from_rgb(72, 72, 76)
+            } else {
+                pal.separator
+            },
+        ))
+        .inner_margin(egui::Margin::symmetric(4, 6))
+        .shadow(style.visuals.window_shadow)
+}
+
+/// Paint the boolean dropdown. The current value is filled; hover moves the fill.
+pub fn show_bool_menu(ui: &mut egui::Ui, items: &[BoolMenuItem]) -> Option<ValueMenuEntry> {
+    let pal = theme::palette(ui.visuals().dark_mode);
+    let mut picked = None;
+    let mut rows = Vec::new();
+    for item in items {
+        if item.entry == ValueMenuEntry::Separator {
+            ui.add_space(4.0);
+            let width = ui.available_width();
+            let (line, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), Sense::hover());
+            ui.painter().hline(
+                line.x_range().shrink(8.0),
+                line.center().y,
+                Stroke::new(1.0, pal.separator),
+            );
+            ui.add_space(4.0);
+            continue;
+        }
+        let width = ui.available_width().max(BOOL_MENU_WIDTH - 16.0);
+        let sense = if item.enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), sense);
+        rows.push((rect, response, item));
+    }
+    // Resting state (pointer still on the cell chevron) highlights the current
+    // value. Once a row is hovered, the highlight follows that row.
+    let any_hover = rows
+        .iter()
+        .any(|(_, response, item)| item.enabled && response.hovered());
+    for (rect, response, item) in rows {
+        let hot = (item.enabled && response.hovered()) || (item.current && !any_hover);
+        if hot {
+            let pill = rect.shrink2(egui::vec2(4.0, 1.0));
+            ui.painter()
+                .rect_filled(pill, CornerRadius::same(6), pal.accent);
+        }
+        let color = if !item.enabled {
+            pal.text_faint
+        } else if hot {
+            Color32::WHITE
+        } else {
+            pal.text
+        };
+        ui.painter().text(
+            rect.left_center() + egui::vec2(14.0, 0.0),
+            Align2::LEFT_CENTER,
+            item.label,
+            theme::ui(13.0),
+            color,
+        );
+        if item.enabled && response.clicked() {
+            picked = Some(item.entry);
+        }
+    }
+    picked
 }
 
 fn is_uuid(head: &str) -> bool {
@@ -746,6 +1008,7 @@ mod tests {
             Some(&ColumnMeta {
                 nullable: false,
                 has_default: true,
+                boolean: false,
             })
         );
         assert_eq!(
@@ -753,6 +1016,7 @@ mod tests {
             Some(&ColumnMeta {
                 nullable: true,
                 has_default: false,
+                boolean: false,
             })
         );
         assert_eq!(
@@ -760,8 +1024,165 @@ mod tests {
             Some(&ColumnMeta {
                 nullable: true,
                 has_default: false,
+                boolean: false,
             })
         );
         assert!(parse_column_meta(&None).is_empty());
+    }
+
+    #[test]
+    fn bool_columns_cover_postgres_mysql_and_sqlite_declared_types() {
+        assert!(is_bool_column("boolean"));
+        assert!(is_bool_column("BOOL"));
+        assert!(is_bool_column("Boolean"));
+        assert!(is_bool_column("bit"));
+        assert!(is_bool_column("tinyint(1)"));
+        assert!(is_bool_column("TINYINT(1)"));
+        assert!(is_bool_column("tinyint(1) unsigned"));
+        assert!(is_bool_column("BOOLEAN"));
+        assert!(!is_bool_column("tinyint"));
+        assert!(!is_bool_column("tinyint(4)"));
+        assert!(!is_bool_column("TINYINT(4)"));
+        assert!(!is_bool_column("integer"));
+        assert!(!is_bool_column("boolean[]"));
+        assert!(!is_bool_column("bit varying"));
+        assert_eq!(value_kind("tinyint(1)"), ValueKind::Bool);
+        assert_eq!(value_kind("tinyint(1) unsigned"), ValueKind::Bool);
+        assert_eq!(value_kind("BOOLEAN"), ValueKind::Bool);
+        assert_eq!(value_kind("tinyint"), ValueKind::Numeric);
+        assert_eq!(value_kind("tinyint(4)"), ValueKind::Numeric);
+    }
+
+    #[test]
+    fn bool_tokens_normalize_driver_spellings() {
+        assert_eq!(parse_bool_token("true"), Some(true));
+        assert_eq!(parse_bool_token("FALSE"), Some(false));
+        assert_eq!(parse_bool_token("1"), Some(true));
+        assert_eq!(parse_bool_token("0"), Some(false));
+        assert_eq!(parse_bool_token("t"), Some(true));
+        assert_eq!(parse_bool_token("f"), Some(false));
+        assert_eq!(parse_bool_token("yes"), Some(true));
+        assert_eq!(parse_bool_token("no"), Some(false));
+        assert_eq!(parse_bool_token("DEFAULT"), None);
+        assert_eq!(parse_bool_token("NULL"), None);
+        assert_eq!(
+            bool_token_of_cell(&CellValue::Text("1".into())),
+            Some(BoolToken::True)
+        );
+        assert_eq!(
+            bool_token_of_cell(&CellValue::Null),
+            Some(BoolToken::Null)
+        );
+        assert_eq!(
+            bool_token_of_cell(&CellValue::Text("DEFAULT".into())),
+            Some(BoolToken::Default)
+        );
+        assert!(cell_matches_bool(&CellValue::Text("true".into()), true));
+        assert!(!cell_matches_bool(&CellValue::Text("0".into()), true));
+        assert!(!cell_matches_bool(&CellValue::Null, false));
+        assert_eq!(bool_cell_label(&CellValue::Text("1".into())), "TRUE");
+        assert_eq!(bool_cell_label(&CellValue::Text("f".into())), "FALSE");
+        assert_eq!(bool_cell_label(&CellValue::Null), "NULL");
+    }
+
+    fn bool_labels(items: &[BoolMenuItem]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| {
+                if item.entry == ValueMenuEntry::Separator {
+                    "---".to_string()
+                } else {
+                    format!(
+                        "{}|{}|{}",
+                        item.label,
+                        if item.enabled { "on" } else { "off" },
+                        if item.current { "current" } else { "" }
+                    )
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bool_menu_matches_tableplus_and_omits_null_or_default_when_absent() {
+        assert_eq!(
+            bool_labels(&bool_menu(true, true, true, Some(BoolToken::True))),
+            expect(&["TRUE|on|current", "FALSE|on|", "---", "NULL|on|", "DEFAULT|on|"])
+        );
+        assert_eq!(
+            bool_labels(&bool_menu(true, false, true, Some(BoolToken::Null))),
+            expect(&["TRUE|on|", "FALSE|on|", "---", "NULL|on|current"])
+        );
+        assert_eq!(
+            bool_labels(&bool_menu(false, true, true, Some(BoolToken::False))),
+            expect(&["TRUE|on|", "FALSE|on|current", "---", "DEFAULT|on|"])
+        );
+        assert_eq!(
+            bool_labels(&bool_menu(false, false, true, Some(BoolToken::True))),
+            expect(&["TRUE|on|current", "FALSE|on|"])
+        );
+        assert_eq!(
+            bool_labels(&bool_menu(true, true, false, Some(BoolToken::True))),
+            expect(&[
+                "TRUE|off|current",
+                "FALSE|off|",
+                "---",
+                "NULL|off|",
+                "DEFAULT|off|",
+            ])
+        );
+    }
+
+    #[test]
+    fn structure_type_marks_mysql_tinyint1_and_sqlite_boolean() {
+        let set = ResultSet {
+            columns: vec![
+                ColumnInfo {
+                    name: "name".into(),
+                    type_name: "text".into(),
+                },
+                ColumnInfo {
+                    name: "type".into(),
+                    type_name: "text".into(),
+                },
+                ColumnInfo {
+                    name: "nullable".into(),
+                    type_name: "text".into(),
+                },
+                ColumnInfo {
+                    name: "default".into(),
+                    type_name: "text".into(),
+                },
+            ],
+            rows: vec![
+                vec![
+                    CellValue::Text("is_active".into()),
+                    CellValue::Text("tinyint(1)".into()),
+                    CellValue::Text("YES".into()),
+                    CellValue::Text("1".into()),
+                ],
+                vec![
+                    CellValue::Text("flag".into()),
+                    CellValue::Text("BOOLEAN".into()),
+                    CellValue::Text("NO".into()),
+                    CellValue::Null,
+                ],
+                vec![
+                    CellValue::Text("qty".into()),
+                    CellValue::Text("tinyint(4)".into()),
+                    CellValue::Text("YES".into()),
+                    CellValue::Null,
+                ],
+            ],
+            truncated: false,
+        };
+        let map = parse_column_meta(&Some(set));
+        assert!(map.get("is_active").unwrap().boolean);
+        assert!(map.get("is_active").unwrap().nullable);
+        assert!(map.get("is_active").unwrap().has_default);
+        assert!(map.get("flag").unwrap().boolean);
+        assert!(!map.get("flag").unwrap().nullable);
+        assert!(!map.get("flag").unwrap().has_default);
+        assert!(!map.get("qty").unwrap().boolean);
     }
 }

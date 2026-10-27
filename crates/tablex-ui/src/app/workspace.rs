@@ -1604,6 +1604,79 @@ impl TableXApp {
                         let width =
                             (ui.available_width() - chevron_w - ui.spacing().item_spacing.x)
                                 .max(40.0);
+                        if field.boolean {
+                            let label = bool_field_label(field);
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(width, 24.0),
+                                Sense::click(),
+                            );
+                            let fill = if response.hovered() { pal.hover } else { pal.input };
+                            ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+                            ui.painter().text(
+                                rect.left_center() + egui::vec2(8.0, 0.0),
+                                Align2::LEFT_CENTER,
+                                &label,
+                                theme::mono(13.0),
+                                if label == "NULL" {
+                                    pal.text_faint
+                                } else {
+                                    pal.text
+                                },
+                            );
+                            if field.dirty {
+                                ui.painter().rect_stroke(
+                                    rect.expand(1.0),
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0, pal.accent),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let menu = widgets::icon_button(
+                                ui,
+                                Icon::ChevronDown,
+                                "Value actions",
+                                false,
+                                22.0,
+                            );
+                            let anchor = rect;
+                            if response.clicked() {
+                                egui::Popup::open_id(
+                                    ui.ctx(),
+                                    egui::Popup::default_response_id(&menu),
+                                );
+                            }
+                            let current = crate::value_menu::bool_token_of_text(&label);
+                            let model = crate::value_menu::bool_menu(
+                                field.nullable,
+                                field.has_default,
+                                editable,
+                                current,
+                            );
+                            egui::Popup::menu(&menu)
+                                .align(egui::RectAlign::BOTTOM_START)
+                                .anchor(anchor)
+                                .gap(4.0)
+                                .width(crate::value_menu::BOOL_MENU_WIDTH)
+                                .frame(crate::value_menu::bool_menu_frame(ui.style()))
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                                .show(|ui| {
+                                    ui.set_min_width(crate::value_menu::BOOL_MENU_WIDTH - 8.0);
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    if let Some(entry) =
+                                        crate::value_menu::show_bool_menu(ui, &model)
+                                    {
+                                        actions.push(FieldMenuAction {
+                                            entry,
+                                            name: field.name.clone(),
+                                            index: field.index,
+                                            draft: field.draft.clone(),
+                                            copy: field.copy.clone(),
+                                            type_name: field.type_name.clone(),
+                                            anchor,
+                                        });
+                                    }
+                                });
+                        } else {
                         // INFINITY fills the allocated region without reporting a
                         // larger desired width back into the panel (growth loop).
                         let field_id = ui.make_persistent_id(("row-field", tab_id, &field.name));
@@ -1684,6 +1757,7 @@ impl TableXApp {
                                     });
                                 }
                             });
+                        }
                     });
                     if field.draft != before {
                         typed.push((
@@ -2113,6 +2187,7 @@ impl TableXApp {
                 .get(&column.name)
                 .copied()
                 .unwrap_or_default();
+            let boolean = meta.boolean || crate::value_menu::is_bool_column(&column.type_name);
             fields.push(FieldRow {
                 name: column.name.clone(),
                 type_name: column.type_name.clone(),
@@ -2125,6 +2200,7 @@ impl TableXApp {
                 nullable: meta.nullable,
                 has_default: meta.has_default,
                 hidden_null: any_null,
+                boolean,
             });
         }
         Some(fields)
@@ -4440,6 +4516,25 @@ fn field_is_dirty(tab: &super::Tab, base: usize, row: usize, column: &str) -> bo
     }
 }
 
+fn bool_field_label(field: &FieldRow) -> String {
+    if field.hint == "(multiple values)" {
+        return "(multiple values)".into();
+    }
+    if let Some(token) = crate::value_menu::bool_token_of_text(&field.draft) {
+        return match token {
+            crate::value_menu::BoolToken::True => "TRUE".into(),
+            crate::value_menu::BoolToken::False => "FALSE".into(),
+            crate::value_menu::BoolToken::Null => "NULL".into(),
+            crate::value_menu::BoolToken::Default => "DEFAULT".into(),
+        };
+    }
+    if field.draft.is_empty() {
+        "NULL".into()
+    } else {
+        field.draft.clone()
+    }
+}
+
 struct FieldRow {
     name: String,
     type_name: String,
@@ -4452,6 +4547,7 @@ struct FieldRow {
     nullable: bool,
     has_default: bool,
     hidden_null: bool,
+    boolean: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
