@@ -477,6 +477,11 @@ pub fn bool_menu_frame(style: &egui::Style) -> egui::Frame {
 
 /// Paint the boolean dropdown. The current value is filled; hover moves the fill.
 pub fn show_bool_menu(ui: &mut egui::Ui, items: &[BoolMenuItem]) -> Option<ValueMenuEntry> {
+    // The menu rows are focusable. Consume Escape here and ask the popup to
+    // close so this press does not fall through to "clear focus" only.
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        ui.close();
+    }
     let pal = theme::palette(ui.visuals().dark_mode);
     let mut picked = None;
     let mut rows = Vec::new();

@@ -349,6 +349,8 @@ pub struct Palette {
     pub danger_bg: Color32,
     pub ok: Color32,
     pub ok_bg: Color32,
+    /// Staged cell edit. Amber in both themes so it stays visible on the row fill.
+    pub edited_bg: Color32,
 }
 
 pub fn palette(dark: bool) -> Palette {
@@ -380,6 +382,7 @@ pub fn palette(dark: bool) -> Palette {
             danger_bg: hex(0x481c1c),
             ok: hex(0x3dd68c),
             ok_bg: hex(0x1c3a2c),
+            edited_bg: Color32::from_rgb(102, 82, 32),
         }
     } else {
         Palette {
@@ -406,6 +409,7 @@ pub fn palette(dark: bool) -> Palette {
             danger_bg: hex(0xfde8e8),
             ok: hex(0x0e7a43),
             ok_bg: hex(0xe3f6eb),
+            edited_bg: Color32::from_rgb(255, 243, 196),
         }
     }
 }

@@ -317,6 +317,13 @@ impl TableXApp {
         let table = self.active_table_index();
         let query = self.active_query_index();
 
+        // Close a cell value menu on the first Escape, before any editor or
+        // panel sees the key. The press must not cancel an in-progress edit,
+        // clear the row selection, or discard staged changes.
+        if egui::Popup::is_any_open(&self.ctx) && self.take(bare(Key::Escape)) {
+            egui::Popup::close_all(&self.ctx);
+        }
+
         // More specific chords first. consume_shortcut ignores extra Shift and Alt.
         if self.take(cmd_shift(Key::O)) {
             self.apply_menu(MenuAction::NewSql);

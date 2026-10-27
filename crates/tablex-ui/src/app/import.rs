@@ -1658,6 +1658,7 @@ impl TableXApp {
             false,
             &[],
             &std::collections::HashSet::new(),
+            None,
         );
         self.import.preview_selected = output.selected;
         self.import.preview_anchor = output.anchor;

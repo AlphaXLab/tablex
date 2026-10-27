@@ -28,6 +28,34 @@ pub async fn seed_demo(session: &dyn DatabaseSession) -> Result<()> {
             )
             .await?;
     }
+    // Short boolean header so the default width is the FALSE + chevron floor,
+    // not the column name. Existing demo files keep their rows.
+    let has_verified = session
+        .execute(
+            "SELECT COUNT(*) AS n FROM pragma_table_info('customers') WHERE name = 'verified'",
+            1,
+        )
+        .await?;
+    let missing_verified = has_verified
+        .result
+        .as_ref()
+        .and_then(|set| set.rows.first())
+        .and_then(|row| row.first())
+        .is_none_or(|cell| cell.display() == "0");
+    if missing_verified {
+        session
+            .execute(
+                "ALTER TABLE customers ADD COLUMN verified BOOLEAN DEFAULT 0",
+                1,
+            )
+            .await?;
+        session
+            .execute("UPDATE customers SET verified = 1 WHERE id = 1", 1)
+            .await?;
+        session
+            .execute("UPDATE customers SET verified = NULL WHERE id = 3", 1)
+            .await?;
+    }
     let count = session
         .execute("SELECT COUNT(*) AS n FROM customers", 1)
         .await?;

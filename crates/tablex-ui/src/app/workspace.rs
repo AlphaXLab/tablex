@@ -2595,6 +2595,8 @@ impl TableXApp {
                     true,
                     &[],
                     &std::collections::HashSet::new(),
+                    self.encoding_focus
+                        .and_then(|(id, row, col)| (id == tab_id).then_some((row, col))),
                 );
                 value_action = output.value_action;
                 new_sel = output.selected;
@@ -3176,6 +3178,8 @@ impl TableXApp {
                 true,
                 &trailing,
                 &deleted,
+                self.encoding_focus
+                    .and_then(|(id, row, col)| (id == tab_id).then_some((row, col))),
             );
             new_sel = output.selected;
             new_anchor = output.anchor;
