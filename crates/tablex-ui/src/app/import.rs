@@ -179,6 +179,9 @@ pub(super) struct ImportState {
     show_log: bool,
     error: Option<String>,
     error_dialog: Option<String>,
+    /// Swallow the click that closed the dialog so the status button under it
+    /// cannot open the same dialog again on the next frame.
+    error_dialog_block: bool,
     column_map: Option<ColumnMapDraft>,
     describe_request: u64,
     status: String,
@@ -230,6 +233,7 @@ impl Default for ImportState {
             show_log: true,
             error: None,
             error_dialog: None,
+            error_dialog_block: false,
             column_map: None,
             describe_request: 0,
             status: "Choose a source, then preview it.".into(),
@@ -1563,7 +1567,13 @@ impl TableXApp {
                             status_response
                                 .clone()
                                 .on_hover_text("Click to read the full error");
-                            if status_response.clicked() {
+                            let pointer_down = ui.input(|input| input.pointer.primary_down());
+                            if accept_import_error_click(
+                                self.import.error_dialog.is_some(),
+                                &mut self.import.error_dialog_block,
+                                pointer_down,
+                                status_response.clicked(),
+                            ) {
                                 show_error = Some(if message.is_empty() {
                                     "The import failed.".to_string()
                                 } else {
@@ -1707,12 +1717,18 @@ impl TableXApp {
         let Some(message) = self.import.error_dialog.clone() else {
             return;
         };
+        if super::menu::consume_escape(ctx) {
+            self.dismiss_import_error();
+            return;
+        }
         let mut open = true;
         let mut close = false;
-        egui::Window::new("Import error")
+        egui::Window::new("Import failed")
+            .id(egui::Id::unique("import-failed"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            .fade_out(false)
             .title_frame(theme::sheet_title_frame(ctx))
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(460.0)
@@ -1724,8 +1740,13 @@ impl TableXApp {
                 }
             });
         if !open || close {
-            self.import.error_dialog = None;
+            self.dismiss_import_error();
         }
+    }
+
+    fn dismiss_import_error(&mut self) {
+        self.import.error_dialog = None;
+        self.import.error_dialog_block = true;
     }
 
     fn show_column_map(&mut self, ctx: &egui::Context) {
@@ -2112,6 +2133,8 @@ impl TableXApp {
         self.import.busy = true;
         self.import.importing = true;
         self.import.error = None;
+        self.import.error_dialog = None;
+        self.import.error_dialog_block = false;
         self.import.status = format!("Importing {} source(s)…", sources.len());
         let into = match self.import.target_kind {
             TargetKind::Database => self.import.target_schema.clone(),
@@ -3190,6 +3213,21 @@ fn target_choices(suggestions: &[String], current: &str) -> Vec<String> {
     choices
 }
 
+/// The status row sits under the dialog. A click that closes the dialog must
+/// not open it again, including the release on the following frame.
+pub(super) fn accept_import_error_click(
+    dialog_open: bool,
+    block: &mut bool,
+    pointer_down: bool,
+    clicked: bool,
+) -> bool {
+    if dialog_open || *block {
+        *block = pointer_down;
+        return false;
+    }
+    clicked
+}
+
 fn status_text(mapping: &UiMapping) -> String {
     match mapping.run_status {
         None => "—".into(),
@@ -3385,4 +3423,25 @@ fn quiet_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
         pal.text,
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accept_import_error_click;
+
+    #[test]
+    fn closing_the_failure_dialog_does_not_reopen_it() {
+        let mut block = false;
+        assert!(accept_import_error_click(false, &mut block, false, true));
+        assert!(!block);
+
+        assert!(!accept_import_error_click(true, &mut block, true, true));
+        assert!(block);
+
+        block = true;
+        assert!(!accept_import_error_click(false, &mut block, false, true));
+        assert!(!block);
+
+        assert!(accept_import_error_click(false, &mut block, false, true));
+    }
 }

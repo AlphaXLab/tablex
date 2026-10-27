@@ -137,12 +137,19 @@ impl TableXApp {
     pub(super) fn prompt_for(&mut self, purpose: PathPurpose) {
         let title = purpose.title().to_string();
         let suggested = self.path_suggestion(&purpose);
-        if files::native_picker_ready() {
-            if let Some(paths) = self.native_paths(&purpose, &title, &suggested) {
-                self.apply_paths(purpose, paths);
-            }
+        if !files::native_picker_ready() {
+            self.open_path_prompt(purpose, title, suggested);
             return;
         }
+        match self.native_pick(&purpose, &title, &suggested) {
+            files::Picked::One(path) => self.apply_paths(purpose, vec![path]),
+            files::Picked::Many(paths) => self.apply_paths(purpose, paths),
+            files::Picked::Cancel => {}
+            files::Picked::Unavailable => self.open_path_prompt(purpose, title, suggested),
+        }
+    }
+
+    fn open_path_prompt(&mut self, purpose: PathPurpose, title: String, suggested: String) {
         self.path_prompt = Some(PathPrompt {
             title,
             path: suggested,
@@ -285,22 +292,17 @@ impl TableXApp {
         }
     }
 
-    fn native_paths(
-        &mut self,
-        purpose: &PathPurpose,
-        title: &str,
-        suggested: &str,
-    ) -> Option<Vec<PathBuf>> {
+    fn native_pick(&self, purpose: &PathPurpose, title: &str, suggested: &str) -> files::Picked {
         match purpose {
-            PathPurpose::ImportAdd => self.native_import_files(),
-            PathPurpose::ImportOutput => files::pick_folder(title).map(|path| vec![path]),
+            PathPurpose::ImportAdd => files::option_paths(self.native_import_files()),
+            PathPurpose::ImportOutput => files::option_path(files::pick_folder(title)),
             PathPurpose::ImportJobSave => {
-                files::pick_import_job(true, Path::new(suggested)).map(|path| vec![path])
+                files::option_path(files::pick_import_job(true, Path::new(suggested)))
             }
             PathPurpose::ImportJobOpen => {
-                files::pick_import_job(false, Path::new(suggested)).map(|path| vec![path])
+                files::option_path(files::pick_import_job(false, Path::new(suggested)))
             }
-            _ => files::pick_path(purpose.pick_kind(), title, suggested).map(|path| vec![path]),
+            _ => files::pick_path(purpose.pick_kind(), title, suggested),
         }
     }
 
@@ -452,7 +454,7 @@ fn normalize_path(raw: &str) -> PathBuf {
 }
 
 fn home_dir() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| ".".into())
+    files::user_home()
 }
 
 fn default_export_dir() -> String {

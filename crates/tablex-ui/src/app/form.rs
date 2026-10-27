@@ -21,6 +21,7 @@ const CONFIRM_DIALOG_WIDTH: f32 = 420.0;
 
 impl TableXApp {
     pub(super) fn overlays(&mut self) {
+        self.show_open_anything();
         self.show_encoding_view();
         self.show_diagram();
         self.show_users();

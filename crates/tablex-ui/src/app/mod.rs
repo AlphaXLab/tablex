@@ -27,6 +27,7 @@ mod import_logic;
 mod menu;
 mod menu_model;
 mod native_menu;
+mod open_anything;
 mod panes;
 mod path_prompt;
 mod pending_history;
@@ -122,6 +123,8 @@ pub struct TableXApp {
     item_nav_follow: bool,
     /// In-app path field used when the machine has no native file dialog.
     path_prompt: Option<path_prompt::PathPrompt>,
+    /// Centered Ctrl/Cmd+P palette. Distinct from the sidebar item filter.
+    open_anything: Option<open_anything::OpenAnythingState>,
     fullscreen: bool,
     /// Short confirmation for toolbar actions. Empty when nothing should show.
     toast: String,
@@ -757,6 +760,7 @@ impl TableXApp {
             item_nav_query: String::new(),
             item_nav_follow: false,
             path_prompt: None,
+            open_anything: None,
             fullscreen: false,
             toast: String::new(),
             toast_until: 0.0,

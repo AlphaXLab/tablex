@@ -706,7 +706,8 @@ impl TableXApp {
             MenuAction::FindReplace => self.open_sql_replace(),
             MenuAction::FindNext => self.find_in_sql(true),
             MenuAction::FindPrev => self.find_in_sql(false),
-            MenuAction::FindItems | MenuAction::OpenAnything => self.focus_items(),
+            MenuAction::FindItems => self.focus_items(),
+            MenuAction::OpenAnything => self.open_anything_palette(),
             MenuAction::ToggleLeft => {
                 self.show_sidebar = !self.show_sidebar;
                 self.persist_chrome();

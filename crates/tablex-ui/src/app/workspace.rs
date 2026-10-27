@@ -7217,7 +7217,7 @@ pub(super) fn is_system_schema(engine: EngineKind, name: &str) -> bool {
     }
 }
 
-fn schema_row_visible(
+pub(super) fn schema_row_visible(
     engine: Option<EngineKind>,
     name: &str,
     show_system: bool,
