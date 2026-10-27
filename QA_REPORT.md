@@ -2,7 +2,7 @@
 
 Hands-on pass on Linux (XFCE, X11, 1920×1200, `WINIT_X11_SCALE_FACTOR=1`, lavapipe). The app was driven with real mouse and keyboard input (`xdotool`), not by reading the UI code alone. Base is `main` at `ecaf325`. Branch `cursor/qa-sweep-8c0c`. Pull request: https://github.com/AlphaXLab/tablex/pull/32
 
-PR #33 (the boolean cell menu) merged during this pass. This branch was rebased onto that main.
+PR #33 (the boolean cell menu) merged during this pass. This branch was rebased onto that main. After the rebase, a name-column drag moved the email header from x=439 to x=536, Ctrl+X copied `1\tone\talpha` and staged the delete (then Discard), and the structure footer read `1-12 of 12 rows`. `rebase-resize-after.png`, `rebase-cut.png`, `rebase-structure-footer.png`. `cargo test --workspace` passed.
 
 The boolean cell chevron, and the TRUE / FALSE / NULL / DEFAULT menu another agent is adding, were **skipped**.
 
