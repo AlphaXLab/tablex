@@ -1408,6 +1408,9 @@ impl TableXApp {
                 .max_rect(body.shrink2(egui::vec2(10.0, 6.0)))
                 .layout(Layout::top_down(egui::Align::Min)),
         );
+        // Same as the grid: a wheel flick must not park the log in the empty
+        // rubber-band region, which hides every statement until you scroll back.
+        body_ui.spacing_mut().scroll.kinetic.rubber_band = false;
         let pane_id = self.panes.active_id();
         // Same id `ScrollArea` persists under, so we can see whether sticking
         // moved the offset after this frame's content was painted.
@@ -3369,10 +3372,23 @@ impl TableXApp {
             });
         }
 
-        let can_prev = offset > 0;
-        let can_next = match row_total {
-            Some(total) => offset + (row_count as u64) < total,
-            None => row_count as u64 >= limit,
+        // Structure and Index grids are the definition rows, not the data page.
+        // Reusing the data-table total made "1-12 of 48 rows" on a 12-column table.
+        let data_page = mode == TableMode::Data;
+        let page_offset = if data_page { offset } else { 0 };
+        let page_total = if data_page {
+            row_total
+        } else {
+            Some(row_count as u64)
+        };
+        let can_prev = data_page && offset > 0;
+        let can_next = if data_page {
+            match row_total {
+                Some(total) => offset + (row_count as u64) < total,
+                None => row_count as u64 >= limit,
+            }
+        } else {
+            false
         };
         let mut go = false;
         let mut page_delta = 0i64;
@@ -3383,7 +3399,12 @@ impl TableXApp {
         let mut add_clicked = false;
         let mut commit_clicked = false;
         let mut discard_clicked = false;
-        let count = footer_status(new_sel.len(), offset, row_count, row_total);
+        let count = footer_status(
+            if data_page { new_sel.len() } else { 0 },
+            page_offset,
+            row_count,
+            page_total,
+        );
         {
             ui.painter()
                 .rect_filled(footer, CornerRadius::ZERO, pal.chrome);
