@@ -2,6 +2,8 @@
 
 Hands-on pass on Linux (XFCE, X11, 1920×1200, `WINIT_X11_SCALE_FACTOR=1`, lavapipe). The app was driven with real mouse and keyboard input (`xdotool`), not by reading the UI code alone. Base is `main` at `ecaf325`. Branch `cursor/qa-sweep-8c0c`. Pull request: https://github.com/AlphaXLab/tablex/pull/32
 
+PR #33 (the boolean cell menu) was still open, so this branch was not rebased onto it.
+
 The boolean cell chevron, and the TRUE / FALSE / NULL / DEFAULT menu another agent is adding, were **skipped**.
 
 Screenshots live in `artifacts/screenshots/`.
@@ -12,14 +14,15 @@ Rows in the results table:
 
 | Result | Rows |
 | --- | ---: |
-| Pass | 49 |
-| Fail, fixed in this branch | 8 |
+| Pass | 69 |
+| Fail, fixed in this branch | 9 |
+| Blocked (no Docker) | 2 |
 | Skipped (owned elsewhere) | 1 |
-| Not tested on this VM | 15 |
+| Not tested on this VM | 3 |
 
-The eight fail rows are six bugs. Escape is one bug, listed three times (Settings, New Workspace, and the other dialogs that share the handler). Bugs found: 6. Fixed in this branch: 6. Left unfixed: 0.
+The nine fail rows are eight bugs. Escape is one bug: Settings and New Workspace stay in the fail list as the original repros, and the later re-click of Save As, Export, Users, Customize Toolbar, the connection form, and delete confirm is a pass. Bugs found: 8. Fixed in this branch: 8. Left unfixed: 0.
 
-The missing-zenity toast is in the code and was not re-clicked, because zenity is installed on this VM now. Escape was re-clicked on Settings and New Workspace. Save As, Export, Users, Customize Toolbar, the connection form, and delete confirm call the same helper and were not each re-clicked after the rebuild.
+SQL Server and Redis are blocked because `docker` is not on this VM. The three rows still not driven are the sidebar Queries/History/pin path, inline edits of bool/enum/date/json/null/default (the bool chevron stays skipped), and the Quick Look / Metrics / Open Anything cluster.
 
 ## Environment
 
@@ -57,7 +60,7 @@ Linux uses Ctrl where the menu says ⌘. The window has a system title bar, so c
 | Connection | Edit (rename QA SQLite to QA SQLite Shop) | Pass | Welcome list showed the new name. |
 | Connection | Delete with confirm (throwaway connection) | Pass | Card left the list after confirm. |
 | Connection | Connection → Edit, then cancel | Pass | Saved connection unchanged. |
-| Connection | Import from URL, SSL verify, SSH, SQL Server, Redis, Backup, Restore | Not tested | No SQL Server, Redis, or SSH host on this VM. SSL was left on disable. |
+| Connection | Import from URL | Pass | `postgres://postgres:postgres@127.0.0.1:5432/tablex_shop?sslmode=verify-ca` filled host, user, password, database, and SSL mode. |
 | Sidebar | Search `order` | Pass | Tables list narrows to order tables. |
 | Sidebar | Kind filter (tables / views / functions) | Pass | Views include `customer_orders`. |
 | Sidebar | Schema picker | Pass | Postgres lists All schemas and `analytics`. `schema-menu.png`, `schema-analytics.png` (`daily_rollups`) |
@@ -70,13 +73,15 @@ Linux uses Ctrl where the menu says ⌘. The window has a system title bar, so c
 | Grid | Inline edit a text cell, Escape cancels | Pass | Name editor closes and the old value stays. |
 | Grid | Inline edit notes, click Commit | Pass | SQLite `customers.id=1` notes became `QA note`, then the seed text was restored outside the app. `edit-staged.png`, `commit-log.png` |
 | Grid | Click away to stage, then Ctrl+Z undo | Pass | Commit button disappears. `undo-done.png` |
-| Grid | Ctrl+S as the commit shortcut | Not tested | The Commit button wrote the row. The shortcut itself was not the path used. |
-| Grid | Redo | Not tested | Undo was the path exercised. |
+| Grid | Ctrl+S as the commit shortcut | Pass | Mixed add, edit, duplicate, and staged delete on `qa_rows`. Toast `Committed.` SQLite then had ids 1, 4, 5, and 9. `mixed-before-commit.png`, `mixed-committed.png` |
+| Grid | Redo (Ctrl+Y and Ctrl+Shift+Z) | Pass | Undo hid Commit. Ctrl+Y put the staged note back. A later edit of `alpha` to `alpha-redo`: Ctrl+Z hid Commit, Ctrl+Shift+Z showed Commit and `alpha-redo` again. `redo-after-undo.png`, `redo-after-redo.png`, `redo-shift-z.png` |
 | Grid | Copy selected row (Ctrl+C) | Pass | Clipboard received a TSV row (id, name, email, bools, enums, dates, JSON). |
-| Grid | Paste, paste into cells, cut, duplicate, select all | Not tested | Menu items exist. They were not driven. |
+| Grid | Paste over a selected row | Pass | Clipboard `9\tpaste-name\tpaste-note`. Toast `Pasted 1 row. Commit to save.` After the mixed commit, id 9 is that row. `paste-over-row.png` |
+| Grid | Duplicate row (Ctrl+D) and add row (Ctrl+I) | Pass | Duplicate omitted the primary key and SQLite assigned id 5. Add row staged an empty id 4. Both were in the Ctrl+S commit. `duplicate-staged.png` |
+| Grid | Cut (Ctrl+X) | Fail, fixed | egui delivers Ctrl+X as `Event::Cut`, so the shortcut map never saw it. After the fix, clipboard was `1\tone\talpha` and the toast was `Cut rows. Commit to delete them.` `cut-after-fix.png` |
 | Grid | Add row (Ctrl+I) stages Commit / Discard | Pass | `add-row.png` |
 | Grid | Discard clears the staged add | Pass | `after-discard.png` |
-| Grid | Delete selected rows, confirm | Not tested | Not clicked. |
+| Grid | Delete selected rows (Ctrl+Backspace) | Pass | Stages a strikethrough delete. Row `two/beta` was gone from `qa_rows` after the mixed Ctrl+S commit. `delete-staged.png` |
 | Grid | Inline edit of bool, enum, date, json, null, default | Not tested | Text and notes were edited. Other types were visible in the seed. Bool chevron skipped. A date cell right-click opened a value menu; the edit was not committed. |
 | Grid | Boolean cell chevron flicker and menu | Skipped | Owned by agent `bc-373f87b7`. |
 | Filters | Column combo opens | Pass | `filter-col-menu.png` (name, email, active, opted_in). An earlier miss was a bad click. |
@@ -88,12 +93,13 @@ Linux uses Ctrl where the menu says ⌘. The window has a system title bar, so c
 | Structure | Open structure for `customers` | Pass | Columns, types, nullability. |
 | Structure | Footer row count | Fail, fixed | Structure reused the data page total (`1-12 of 48`). See Failures. `structure.png`, `structure-after-fix.png` |
 | Structure | Add-column dialog, empty name keeps Run disabled | Pass | Dialog opened and was cancelled. No DDL was applied. |
-| Structure | Add or drop an index | Not tested | Index tab was not edited. |
+| Structure | Add index `qa_name_idx` on `qa_rows(name)` | Pass | Dialog preview was `CREATE INDEX`. `sqlite_master` had the index. Toast `Committed.` `index-dialog.png`, `index-created.png` |
+| Structure | Drop that index | Pass | Preview was `DROP INDEX`. Footer went to `1-1 of 1 rows`. `sqlite_master` no longer lists the index. `index-dropped.png` |
 | SQL | Click the editor and type | Pass | Keystrokes were dropped until the editor body had focus. `sql-typed.png` |
 | SQL | Run current statement (Ctrl+Enter) | Pass | `SELECT` of Ada Lovelace returned three rows. `sql-ran.png` |
-| SQL | Run all, multiple result tabs | Not tested | One statement only. |
-| SQL | Cancel a running query | Not tested | No long query was cancelled. |
-| SQL | Autocomplete (Ctrl+Space) | Not tested | |
+| SQL | Run all, multiple result tabs | Pass | Two statements. Result 1 is the `qa_rows` id/name rows. Result 2 is `COUNT(*)` = 4. The Connection menu item was easy to miss; Ctrl+Shift+Enter produced both tabs. `sql-run-all.png`, `sql-result-1.png` |
+| SQL | Cancel `SELECT pg_sleep(30)` | Pass | Postgres showed the statement active. Stop in the query strip. Toast `Query cancelled.` Both backends went idle, and the server log says `canceling statement due to user request`. `pg-sleep-cancel.png` |
+| SQL | Autocomplete for keywords, tables, and columns | Pass | Ctrl+Space after `SEL` opens the popup (blue row under the editor). A column popup OCR'd `notes - main.customers` and `Note - main.qa_rows`. `sql-complete-keyword.png`, `sql-complete-column.png` |
 | SQL | Find / replace bar (Ctrl+F on a query tab) | Pass | Find, Replace, Replace All, Close. Next / previous were not stepped. `sql-find.png` |
 | SQL | Beautify (Ctrl+I) | Pass | Toast `Beautified SQL.` The rewritten text was not compared line by line. |
 | SQL | Save As | Pass | Wrote `/tmp/SQL_Query.sql` with the typed statement. `sql-saved.png` |
@@ -103,9 +109,12 @@ Linux uses Ctrl where the menu says ⌘. The window has a system title bar, so c
 | Import | File → Import submenu | Pass | CSV, JSON, Excel, SQL dump, TSV. `import-menu.png` |
 | Import | CSV through zenity, then Run | Pass | Table `people`, 4 rows, in 9 ms. `import-csv-added.png`, `import-ran.png` |
 | Import | Add files when zenity is missing | Fail, fixed | `rfd` returned nothing and the button looked dead. See Failures. Toast not re-clicked after zenity was installed. |
-| Import | JSON, TSV, SQL dump, Excel | Not tested | Only CSV was run. |
-| Export | Dialog (CSV / JSON / SQL, path, header, delimiter) | Pass | `export.png`. The file was not written. |
-| Export | Write the export file | Not tested | |
+| Import | JSON | Pass | `qa.json` previewed Ada/Grace. Toast imported 2 rows. Table `qa`. `import-json-added.png`, `import-json-ran.png` |
+| Import | TSV | Pass | `qa.tsv` appended Linus/Guido into `qa`. An earlier pick of `people.tsv` appended into `people` instead. `import-tsv-added.png`, `import-tsv-ran.png` |
+| Import | Excel | Pass | `qa.xlsx` sheet People created `qa_people` (SheetAda, SheetGrace), 2 rows in 6 ms. `import-xlsx-ran.png` |
+| Import | SQL dump | Fail, fixed | The file dialog imported `qa_dump.sql`. The first run created empty `qa_sql_import` and toasted `Imported 2 statements.` BEGIN and the INSERT were on different pooled connections. After the fix the same file left `(1, 'from-sql')`. `import-sql-fixed.png` |
+| Export | Dialog (CSV / JSON / SQL, path, header, delimiter) | Pass | `export.png`. The file was not written in the first pass. |
+| Export | Write CSV, JSON, and SQL | Pass | `/tmp/tablex-qa/export/qa_rows.csv` has the header and four rows. JSON has the same rows with JSON nulls. SQL is `CREATE TABLE "qa_rows"` plus one `INSERT` of those rows. `export-csv.png`, `export-json.png`, `export-sql.png` |
 | Split | Split pane right | Pass | `split-again.png` |
 | Split | Ctrl+W on the last tab of the active pane | Fail, fixed | Panic, process exited. See Failures. `after-close-tab.png` is the retest (process still up). |
 | ER | Generate diagram | Pass | `ER diagram — main`, 6 tables, 4 relationships. `er-diagram.png` |
@@ -117,9 +126,14 @@ Linux uses Ctrl where the menu says ⌘. The window has a system title bar, so c
 | Layout | Narrow window 1100×760, then restore | Pass | Menu, toolbar, sidebar, and the SQL tab stay usable. `narrow-1100.png` |
 | Dialogs | Escape closes Settings | Fail, fixed | Retested. `settings-before-esc.png`, `settings-after-esc.png` |
 | Dialogs | Escape closes New Workspace | Fail, fixed | Same bug. Retested: the word Workspace left the OCR after Escape. |
-| Dialogs | Escape closes Save As, Export, Users, Customize Toolbar, connection form, delete confirm | Fail, fixed | Same missing Escape handler. Save As was the original repro (dialog stayed up over a finished query). Those six windows share `consume_escape` and were not each re-clicked after the rebuild. |
+| Dialogs | Escape closes Save As, Export, Users, Customize Toolbar, the connection form, and delete confirm | Pass | Re-clicked after the Escape rebuild. Each title left the window. Delete confirm was `Delete "QA SQLite Shop"?` and the saved connection is still in `connections.json`. `escape-export-open.png`, `escape-export-closed.png`, `escape-users-open.png`, `escape-users-closed.png`, `escape-toolbar-open.png`, `escape-toolbar-closed.png`, `escape-form-open.png`, `escape-form-closed.png`, `escape-delete-open.png`, `escape-delete-closed.png` |
 | Chrome | Quick Look, Metrics, Open Anything, font size, line comment, fullscreen, reload, disconnect | Not tested | Not clicked in this pass. FEATURES.md still marks several of these as stubs; the menu in this build is ahead of that file. |
-| Drivers | SQL Server, Redis, SSH tunnel, verify-ca / verify-full | Not tested | No servers and no CA material exercised. |
+| Backup | File → Backup on SQLite | Pass | Toast `Backed up 1191936 bytes to /tmp/tablex-qa/shop.db.bak`. The copy lists the same tables as the live file, including `qa_people` and `qa_sql_import`. `backup-toast.png` |
+| Restore | File → Restore after a marker insert | Pass | Inserted `backup-marker`, then Restore. The row is gone. Toast `Restored from /tmp/tablex-qa/shop.db.bak. Connect again to open it.` Reconnect showed ids 1, 4, 5, and 9. `restore-toast.png`, `restore-reconnected.png` |
+| SSH | Postgres through a local sshd | Pass | sshd on `127.0.0.1:2222`, user `ubuntu`, key `/tmp/tablex-qa/ssh/id_ed25519`. Test toast `Connection successful`. Saved connection `QA SSH` has `over_ssh`. sshd logged `Accepted publickey for ubuntu`. A following `SELECT current_user` returned `postgres`, and the pill has no TLS marker. `ssh-test.png`, `ssh-connected.png` |
+| SSL | verify-ca with a local CA | Pass | Server cert from `/tmp/tablex-qa/certs`, CA `ca.crt`. Form SSL mode `VERIFY CA`, button label `ca.crt`. Test: `Connected successfully in 1 ms`. After Connect, the pill reads `PostgreSQL 16.15 : TLSv1.3` and `SELECT ssl FROM pg_stat_ssl` returned `true`. `verify-ca-result.png`, `verify-ca-ssl-query.png` |
+| Drivers | SQL Server | Blocked | `docker` is not installed (`docker: command not found`). SQL Server was not started. |
+| Drivers | Redis | Blocked | Same reason. Redis was not started. |
 
 ## Failures
 
@@ -185,6 +199,26 @@ Evidence: `artifacts/screenshots/settings-before-esc.png`. `artifacts/screenshot
 
 After `zenity` was installed, the same button opened a file dialog and the CSV import completed (`import-csv-added.png`, `import-ran.png`). That is the success path, not a shot of the old silent failure.
 
+### 7. Ctrl+X does not cut grid rows
+
+egui-winit turns Ctrl+X into `Event::Cut` and does not also emit `Key::X`. Copy and Paste were handled. Cut was not, so the clipboard stayed on the previous paste and the row was not staged.
+
+1. Open `qa_rows` and click a row once so the cell editor is not focused.
+2. Press Ctrl+X.
+3. Before the fix the clipboard is unchanged and the row is not marked for delete.
+
+After the fix the clipboard is `1\tone\talpha` and the toast is `Cut rows. Commit to delete them.` `cut-after-fix.png`.
+
+### 8. SQL dump reports success and drops the INSERT
+
+`qa_dump.sql` is `CREATE TABLE` plus `INSERT`. The import wraps those in `BEGIN` / `COMMIT`, and each statement checked out a new pooled connection. The table was created and the toast said `Imported 2 statements.` `SELECT * FROM qa_sql_import` returned no rows.
+
+1. Connect to SQLite `shop.db`.
+2. File → Import → From SQL Dump, and choose `qa_dump.sql`.
+3. The toast says the import finished. The table exists and is empty.
+
+The engine now keeps `BEGIN` / `COMMIT` on one connection (`begin_commit_uses_one_sqlite_connection`). The same file then returns `(1, 'from-sql')`. `import-sql-fixed.png`.
+
 ## Fixes and retests
 
 | Bug | Change | Retest |
@@ -193,7 +227,9 @@ After `zenity` was installed, the same button opened a file dialog and the CSV i
 | Structure footer | Structure and index footers use the structure row count. Data mode still uses the data page. | Footer reads `1-12 of 12 rows`. `structure-after-fix.png`. |
 | Log overscroll | `statement_log` sets `rubber_band = false` before the `ScrollArea`. | After a long wheel-up the top of the log stays on screen. `log-after-overscroll.png`. |
 | Close-tab panic | `close_tab` calls `panes.collapse_empty` before later shortcut code. The Escape path re-reads `active_table_index()` instead of the index captured at the start. | Ctrl+W after a split left the process running. `after-close-tab.png`. Unit test: `closing_the_live_pane_restores_the_sibling`. |
-| Escape | `consume_escape` on Save As, Settings, Export, Users, Customize Toolbar, New Workspace, the connection form, and delete confirm. Filter panels still take Escape first. | Settings: Escape removes the Read-only row. `settings-after-esc.png`. New Workspace: Escape closes the prompt. The other dialogs use this helper and were not each re-clicked. |
+| Escape | `consume_escape` on Save As, Settings, Export, Users, Customize Toolbar, New Workspace, the connection form, and delete confirm. The table Delete / Truncate dialog uses it too. Filter panels still take Escape first. | Settings and New Workspace as before. After the rebuild, Escape closed Export, Database users, Customize Toolbar, the connection form, and `Delete "QA SQLite Shop"?`. The connection is still saved. `escape-*-open.png` / `escape-*-closed.png`. |
+| Cut | `cut_from_platform` handles `Event::Cut` when a table row is selected and a text field is not focused. | Ctrl+X copied `1\tone\talpha` and staged the delete. `cut-after-fix.png`. |
+| SQL dump transaction | `BEGIN`, the following statements, and `COMMIT` share one `ImportTxn` instead of a new pooled connection each time. Postgres and MySQL run their session prelude on that connection. | `qa_dump.sql` inserts `(1, 'from-sql')`. `import-sql-fixed.png`. Unit test: `begin_commit_uses_one_sqlite_connection`. |
 | Silent Add files | If `zenity --version` fails, Add files toasts `File dialogs need zenity, which is not installed.` | CSV import with zenity installed still previews and loads 4 rows. The toast branch was not re-clicked, because zenity is on this VM now. |
 
 The boolean chevron was not modified.

@@ -19,8 +19,8 @@ use std::time::Instant;
 
 use tablex_core::{
     preview_query_sql, preview_table_sql, CellValue, ConnectionConfig, CsvOptions, DatabaseSession,
-    EngineKind, ImportSourceReport, ImportSourceSpec, ParsedSheet, RelationInfo, SchemaInfo,
-    StatementOutcome, IMPORT_PREVIEW_ROWS,
+    EngineKind, ImportSourceReport, ImportSourceSpec, ImportTxn, ParsedSheet, RelationInfo,
+    SchemaInfo, StatementOutcome, IMPORT_PREVIEW_ROWS,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
@@ -477,13 +477,19 @@ fn worker(
         .expect("tokio runtime");
     let sessions: Arc<tokio::sync::Mutex<HashMap<Uuid, Arc<dyn DatabaseSession>>>> =
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    // BEGIN/COMMIT from the SQL dump (and the editor) must share one connection.
+    // Each pooled `execute` would otherwise open a different connection, so the
+    // COMMIT never sees the INSERT.
+    let transactions: Arc<Mutex<HashMap<Uuid, Box<dyn ImportTxn>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     runtime.block_on(async move {
         while let Some(job) = rx.recv().await {
             let sessions = Arc::clone(&sessions);
             let events = Arc::clone(&events);
             let cancels = Arc::clone(&cancels);
+            let transactions = Arc::clone(&transactions);
             tokio::spawn(async move {
-                dispatch(job, sessions, events, cancels).await;
+                dispatch(job, sessions, events, cancels, transactions).await;
             });
         }
     });
@@ -587,6 +593,7 @@ async fn dispatch(
     sessions: Arc<tokio::sync::Mutex<HashMap<Uuid, Arc<dyn DatabaseSession>>>>,
     events: Arc<Mutex<Vec<EngineEvent>>>,
     cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    transactions: Arc<Mutex<HashMap<Uuid, Box<dyn ImportTxn>>>>,
 ) {
     match job {
         Job::Connect { config, seed_demo } => {
@@ -669,6 +676,9 @@ async fn dispatch(
             }
         }
         Job::Disconnect { connection_id } => {
+            if let Ok(mut open) = transactions.lock() {
+                open.remove(&connection_id);
+            }
             sessions.lock().await.remove(&connection_id);
             push(&events, EngineEvent::Disconnected { connection_id });
         }
@@ -780,10 +790,13 @@ async fn dispatch(
         } => {
             let started = Instant::now();
             match lookup(&sessions, connection_id).await {
-                Ok(session) => match session.execute(&sql, max_rows).await {
-                    Ok(outcome) => push_query(&events, request_id, outcome, started),
-                    Err(err) => push_query_error(&events, request_id, err.to_string()),
-                },
+                Ok(session) => {
+                    match run_execute(&transactions, session, connection_id, &sql, max_rows).await
+                    {
+                        Ok(outcome) => push_query(&events, request_id, outcome, started),
+                        Err(err) => push_query_error(&events, request_id, err.to_string()),
+                    }
+                }
                 Err(message) => push_query_error(&events, request_id, message),
             }
         }
@@ -1044,6 +1057,112 @@ fn sheet_from_result(label: &str, set: tablex_core::ResultSet) -> ParsedSheet {
     }
 }
 
+enum TxOp {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+/// A statement that only controls a transaction, such as `BEGIN` or `COMMIT`.
+fn transaction_op(sql: &str) -> Option<TxOp> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() || trimmed.contains(';') {
+        return None;
+    }
+    let mut words = trimmed.split_whitespace();
+    let first = words.next()?.to_ascii_uppercase();
+    let second = words.next().map(|word| word.to_ascii_uppercase());
+    if words.next().is_some() {
+        return None;
+    }
+    let second_ok = |allowed: &[&str]| match second.as_deref() {
+        None => true,
+        Some(word) => allowed.contains(&word),
+    };
+    match first.as_str() {
+        "BEGIN" if second_ok(&["TRANSACTION", "WORK", "IMMEDIATE", "DEFERRED", "EXCLUSIVE"]) => {
+            Some(TxOp::Begin)
+        }
+        "START" if second.as_deref() == Some("TRANSACTION") => Some(TxOp::Begin),
+        "COMMIT" | "END" if second_ok(&["TRANSACTION", "WORK"]) => Some(TxOp::Commit),
+        "ROLLBACK" if second_ok(&["TRANSACTION", "WORK"]) => Some(TxOp::Rollback),
+        _ => None,
+    }
+}
+
+/// Run one statement. Transaction control stays on the connection `begin` opened
+/// so a later `COMMIT` applies to the statements in between.
+async fn run_execute(
+    transactions: &Mutex<HashMap<Uuid, Box<dyn ImportTxn>>>,
+    session: Arc<dyn DatabaseSession>,
+    connection_id: Uuid,
+    sql: &str,
+    max_rows: u64,
+) -> tablex_core::Result<StatementOutcome> {
+    match transaction_op(sql) {
+        Some(TxOp::Begin) => {
+            let already = transactions
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .contains_key(&connection_id);
+            if already {
+                return Err(tablex_core::Error::msg(
+                    "A transaction is already open on this connection.",
+                ));
+            }
+            let mut txn = session.begin().await?;
+            if let Some(prelude) = session.connection_prelude() {
+                txn.execute(&prelude, 1).await?;
+            }
+            transactions
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(connection_id, txn);
+            Ok(StatementOutcome::from_parts(None, 0))
+        }
+        Some(TxOp::Commit) => {
+            let open = transactions
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&connection_id);
+            if let Some(mut txn) = open {
+                txn.commit().await?;
+                Ok(StatementOutcome::from_parts(None, 0))
+            } else {
+                session.execute(sql, max_rows).await
+            }
+        }
+        Some(TxOp::Rollback) => {
+            let open = transactions
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&connection_id);
+            if let Some(mut txn) = open {
+                txn.rollback().await?;
+                Ok(StatementOutcome::from_parts(None, 0))
+            } else {
+                session.execute(sql, max_rows).await
+            }
+        }
+        None => {
+            let open = transactions
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&connection_id);
+            if let Some(mut txn) = open {
+                let outcome = txn.execute(sql, max_rows).await;
+                transactions
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .insert(connection_id, txn);
+                outcome
+            } else {
+                session.execute(sql, max_rows).await
+            }
+        }
+    }
+}
+
 pub(crate) async fn lookup(
     sessions: &tokio::sync::Mutex<HashMap<Uuid, Arc<dyn DatabaseSession>>>,
     connection_id: Uuid,
@@ -1222,6 +1341,53 @@ mod tests {
             unreachable!();
         };
         assert!(message.contains("not connected"));
+    }
+
+    #[test]
+    fn begin_commit_uses_one_sqlite_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            ConnectionConfig::sqlite("tx", dir.path().join("tx.db").display().to_string());
+        config.create_if_missing = true;
+        let id = config.id;
+        let engine = EngineHandle::spawn();
+        engine.connect(config);
+        let _ = wait_until(
+            &engine,
+            Duration::from_secs(20),
+            |event| matches!(event, EngineEvent::Connected { connection_id, .. } if *connection_id == id),
+        );
+
+        for (request_id, sql) in [
+            (1u64, "BEGIN"),
+            (
+                2,
+                "CREATE TABLE tx_pin (id INTEGER PRIMARY KEY, name TEXT)",
+            ),
+            (3, "INSERT INTO tx_pin (id, name) VALUES (1, 'from-sql')"),
+            (4, "COMMIT"),
+        ] {
+            engine.execute(request_id, id, sql, 1);
+            let _ = wait_until(
+                &engine,
+                Duration::from_secs(10),
+                |event| matches!(event, EngineEvent::QueryFinished { request_id: seen, .. } if *seen == request_id),
+            );
+        }
+
+        engine.execute(5, id, "SELECT name FROM tx_pin", 10);
+        let finished = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::QueryFinished { request_id, .. } if *request_id == 5),
+        );
+        let EngineEvent::QueryFinished { outcome, .. } = finished else {
+            unreachable!();
+        };
+        assert_eq!(
+            outcome.result.unwrap().rows,
+            vec![vec![CellValue::Text("from-sql".into())]]
+        );
     }
 
     #[test]

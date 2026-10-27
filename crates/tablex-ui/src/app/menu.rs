@@ -1004,7 +1004,7 @@ impl TableXApp {
         ));
     }
 
-    fn cut_selection(&mut self) {
+    pub(super) fn cut_selection(&mut self) {
         let text_focused = self.ctx.egui_wants_keyboard_input();
         if !text_focused {
             let table = self.active_table_index().is_some_and(|index| {

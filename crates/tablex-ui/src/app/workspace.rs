@@ -4334,6 +4334,13 @@ impl TableXApp {
     }
 
     fn show_destructive_dialog(&mut self, ctx: &egui::Context) {
+        if self.destructive.is_none() {
+            return;
+        }
+        if super::menu::consume_escape(ctx) {
+            self.destructive = None;
+            return;
+        }
         let Some(action) = self.destructive.as_ref().map(|dialog| dialog.action) else {
             return;
         };

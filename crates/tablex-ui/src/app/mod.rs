@@ -3238,6 +3238,7 @@ impl eframe::App for TableXApp {
         self.ctx.set_zoom_factor(self.ui_zoom);
         self.pasted_this_frame = false;
         self.handle_menu_shortcuts();
+        self.cut_from_platform();
         self.copy_from_platform();
         self.paste_from_platform();
         self.sync_selection();
