@@ -6,7 +6,7 @@ PR #33 (the boolean cell menu) merged during this pass. This branch was rebased 
 
 The boolean cell chevron was left untested. PR #33 added that menu.
 
-Screenshots live in `artifacts/screenshots/`.
+Screenshot names below are plain filenames. The files are in the QA agent's artifacts, not in this repo.
 
 ## Counts
 
@@ -50,7 +50,7 @@ Linux uses Ctrl where the menu says ⌘. The window has a system title bar, so c
 
 | Area | Check | Result | Notes |
 | --- | --- | --- | --- |
-| Launch | App window on lavapipe | Pass | 1440×900. First launch needed `libxkbcommon-x11` on the host. `artifacts/screenshots/00-welcome.png` |
+| Launch | App window on lavapipe | Pass | 1440×900. First launch needed `libxkbcommon-x11` on the host. `00-welcome.png` |
 | Welcome | Saved connections list, groups, badges | Pass | Three cards: QA SQLite Shop, QA Postgres, QA MySQL. `00-welcome.png` |
 | Welcome | Search connections (`mysql`, no-match `zzz`) | Pass | List filters. No screenshot kept. |
 | Welcome | Hover a connection card | Pass | No flicker that dropped the card. |
@@ -147,7 +147,7 @@ Drag on the painted separator between two columns does not change the width. The
 2. Press on the vertical separator in the header and drag slowly to the right.
 3. The column width stays put. A click there can also sort the next column.
 
-Evidence: `artifacts/screenshots/resize-before.png`, `artifacts/screenshots/resize-after.png`.
+Evidence: `resize-before.png`, `resize-after.png`.
 
 ### 2. Structure footer shows the data page
 
@@ -157,7 +157,7 @@ On the Structure tab the footer still says `1-12 of 48 rows` for `customers`, wh
 2. Switch to Structure.
 3. Read the footer.
 
-Evidence: `artifacts/screenshots/structure.png`.
+Evidence: `structure.png`.
 
 ### 3. Statement log blanks on a long scroll-up
 
@@ -167,7 +167,7 @@ The log `ScrollArea` has rubber-band scrolling. Wheeling up past the top parks t
 2. Wheel up inside the log for longer than the content height.
 3. The log body goes blank.
 
-Evidence: `artifacts/screenshots/log-scrolled-up.png` (content visible before the overscroll), `artifacts/screenshots/log-after-overscroll.png` (after the fix the top line stays visible).
+Evidence: `log-scrolled-up.png` (content visible before the overscroll), `log-after-overscroll.png` (after the fix the top line stays visible).
 
 ### 4. Ctrl+W panics when the active pane’s last tab closes
 
@@ -178,7 +178,7 @@ With the workspace split, closing the only tab in the focused pane indexes `self
 3. Press Ctrl+W.
 4. The process dies: `index out of bounds: the len is 0 but the index is 0` at `menu.rs` (the Escape handler used a tab index captured before Close Tab).
 
-The crash frame was an empty desktop and was not kept. The retest screenshot is `artifacts/screenshots/after-close-tab.png` (window still open, toast still drawing).
+The crash frame was an empty desktop and was not kept. The retest screenshot is `after-close-tab.png` (window still open, toast still drawing).
 
 ### 5. Escape does not close dialogs
 
@@ -188,7 +188,7 @@ egui windows stay up until their close control is hit. The shortcut handler only
 2. Press Escape.
 3. The dialog stays. On Save As, a query started behind the dialog still ran and the dialog remained on top.
 
-Evidence: `artifacts/screenshots/settings-before-esc.png`. `artifacts/screenshots/new-workspace.png` is the workspace prompt before Escape (the dim dialog is easy to miss in OCR; the live pass saw the title, then saw it gone).
+Evidence: `settings-before-esc.png`. `new-workspace.png` is the workspace prompt before Escape (the dim dialog is easy to miss in OCR; the live pass saw the title, then saw it gone).
 
 ### 6. Import → Add files does nothing when zenity is missing
 
