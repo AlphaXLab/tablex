@@ -385,6 +385,14 @@ impl TableXApp {
         if self.toast.is_empty() || now >= self.toast_until {
             return;
         }
+        // Every toast goes through `push_toast`, so this covers commit, undo,
+        // copy, and the rest. `request_repaint_after` only applies to the
+        // current frame; a later 50ms tick (reload, query) replaces it. While
+        // the toast is still on screen, schedule the wake that hides it even
+        // if the pointer never moves.
+        let remaining = (self.toast_until - now).max(0.0);
+        self.ctx
+            .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
         let text = self.toast.clone();
         let ctx = self.ctx.clone();
         egui::Area::new(egui::Id::unique("status-toast"))
@@ -1401,10 +1409,19 @@ impl TableXApp {
                 .layout(Layout::top_down(egui::Align::Min)),
         );
         let pane_id = self.panes.active_id();
-        ScrollArea::vertical()
+        // Same id `ScrollArea` persists under, so we can see whether sticking
+        // moved the offset after this frame's content was painted.
+        let scroll_id = body_ui.make_persistent_id(("query-log", pane_id, tab_id));
+        let offset_before = egui::scroll_area::State::load(body_ui.ctx(), scroll_id)
+            .map(|state| state.clamped_offset().y)
+            .unwrap_or(0.0);
+        let output = ScrollArea::vertical()
             .id_salt(("query-log", pane_id, tab_id))
             .auto_shrink([false, false])
+            // Stay pinned to the newest statement. Wheel, drag, and the bar
+            // clear the stick until the user scrolls back to the end.
             .stick_to_bottom(true)
+            .animated(false)
             .show(&mut body_ui, |ui| {
                 if blocks.is_empty() {
                     let hint = match self.tabs.get(index).map(|tab| tab.kind) {
@@ -1446,6 +1463,13 @@ impl TableXApp {
                     }
                 }
             });
+        // egui applies `stick_to_bottom` in `ScrollArea::end`, after this
+        // frame already painted the old offset. One more frame shows the
+        // newest statement without waiting for the pointer to move. A log
+        // the user has scrolled up does not move, so this does not re-stick it.
+        if (output.state.clamped_offset().y - offset_before).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
 
         let mut clear = false;
         let mut highlight_sql = self.highlight_sql;
