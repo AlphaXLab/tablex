@@ -39,6 +39,9 @@ const BOOL_CLICK_SLACK: f32 = 40.0;
 const SCROLL_GESTURE_IDLE: f32 = 0.12;
 /// How much larger the dominant axis must be to lock a fresh gesture.
 const SCROLL_AXIS_LOCK_RATIO: f32 = 1.15;
+/// Hit target on each side of a column boundary. The painted rule sits on the
+/// boundary itself; a 4 px handle lost that line to the next header's click.
+const RESIZE_GRAB: f32 = 7.0;
 
 pub struct GridEdit {
     pub tab_id: u64,
@@ -390,7 +393,7 @@ fn paint_header(
             &title,
             theme::semi(12.0),
             pal.text,
-            (width - CELL_PAD_X * 2.0).max(8.0),
+            (width - CELL_PAD_X * 2.0 - RESIZE_GRAB).max(8.0),
             false,
         ));
         text_painter.galley(
@@ -399,33 +402,9 @@ fn paint_header(
             pal.text,
         );
 
-        let handle = Rect::from_min_max(
-            egui::pos2(rect.max.x - 4.0, rect.min.y),
-            egui::pos2(rect.max.x + 3.0, rect.max.y),
-        )
-        .intersect(columns_clip);
-        let response = ui.interact(
-            handle,
-            ui.scope_id().with(("resize", tab_id, index)),
-            Sense::click_and_drag(),
-        );
-        if response.hovered() || response.dragged() {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeColumn);
-        }
-        if response.double_clicked() {
-            if let Some(slot) = widths.get_mut(index) {
-                *slot = fit_width(ui, result, index, column_meta);
-            }
-        } else if response.dragged() {
-            if let Some(slot) = widths.get_mut(index) {
-                *slot = (*slot + response.drag_delta().x).clamp(COL_MIN, COL_DRAG_MAX);
-            }
-        }
-        let click_rect = Rect::from_min_max(
-            rect.min,
-            egui::pos2((rect.right() - 7.0).max(rect.left()), rect.max.y),
-        )
-        .intersect(columns_clip);
+        // Sort clicks first. Resize handles are registered after this loop so
+        // they win the boundary, including the painted separator at `rect.right()`.
+        let click_rect = column_header_click_rect(rect).intersect(columns_clip);
         let response = ui.interact(
             click_rect,
             ui.scope_id().with(("col-head", tab_id, index)),
@@ -436,6 +415,33 @@ fn paint_header(
         }
         if !column.type_name.is_empty() {
             response.on_hover_text(&column.type_name);
+        }
+        x += width;
+    }
+    x = columns_clip.min.x - scroll_x;
+    for index in 0..result.columns.len() {
+        let width = widths.get(index).copied().unwrap_or(120.0);
+        let rect = Rect::from_min_size(
+            egui::pos2(x, header_rect.min.y),
+            egui::vec2(width, theme::HEADER_H),
+        );
+        let handle = column_resize_handle(rect).intersect(columns_clip);
+        let response = ui.interact(
+            handle,
+            ui.scope_id().with(("resize", tab_id, index)),
+            Sense::click_and_drag(),
+        );
+        if response.double_clicked() {
+            if let Some(slot) = widths.get_mut(index) {
+                *slot = fit_width(ui, result, index, column_meta);
+            }
+        } else if response.dragged() {
+            if let Some(slot) = widths.get_mut(index) {
+                *slot = (*slot + response.drag_delta().x).clamp(COL_MIN, COL_DRAG_MAX);
+            }
+        }
+        if response.hovered() || response.dragged() {
+            response.on_hover_and_drag_cursor(CursorIcon::ResizeColumn);
         }
         x += width;
     }
@@ -1296,6 +1302,25 @@ fn truncate_job(
         },
     );
     job
+}
+
+/// Header sort target. Stops short of the boundary so it does not cover the rule.
+fn column_header_click_rect(column: Rect) -> Rect {
+    Rect::from_min_max(
+        column.min,
+        egui::pos2(
+            (column.right() - RESIZE_GRAB).max(column.left()),
+            column.max.y,
+        ),
+    )
+}
+
+/// Grab zone centered on the column's right edge (where the separator is painted).
+fn column_resize_handle(column: Rect) -> Rect {
+    Rect::from_min_max(
+        egui::pos2(column.max.x - RESIZE_GRAB, column.min.y),
+        egui::pos2(column.max.x + RESIZE_GRAB, column.max.y),
+    )
 }
 
 fn temporal_chevron_rect(cell: Rect) -> Rect {
@@ -2809,6 +2834,108 @@ mod tests {
         assert!(
             egui::Popup::is_any_open(&ctx),
             "a double-click 0.40s after the first click did not open the menu"
+        );
+    }
+
+
+    #[test]
+    fn separator_point_is_inside_the_resize_handle() {
+        let column = Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(80.0, 24.0));
+        let next = Rect::from_min_size(egui::pos2(90.0, 0.0), egui::vec2(80.0, 24.0));
+        let on_rule = egui::pos2(column.right(), 12.0);
+        assert!(super::column_resize_handle(column).contains(on_rule));
+        assert!(!super::column_header_click_rect(column).contains(on_rule));
+        // The next header's sort target also covers the rule. Handles are
+        // registered later so they win; this is the overlap that ate drags.
+        assert!(super::column_header_click_rect(next).contains(on_rule));
+    }
+
+    #[test]
+    fn drag_on_the_painted_separator_resizes_the_column() {
+        use std::collections::{HashMap, HashSet};
+
+        use tablex_core::{CellValue, ColumnInfo, ResultSet};
+
+        let ctx = egui::Context::default();
+        let result = ResultSet {
+            columns: vec![
+                ColumnInfo {
+                    name: "name".into(),
+                    type_name: "text".into(),
+                },
+                ColumnInfo {
+                    name: "email".into(),
+                    type_name: "text".into(),
+                },
+            ],
+            rows: vec![vec![
+                CellValue::Text("Ada Lovelace".into()),
+                CellValue::Text("ada@example.com".into()),
+            ]],
+            truncated: false,
+        };
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 220.0));
+        let tab_id = 7_u64;
+        let frame = |events: Vec<egui::Event>| -> egui::Id {
+            let mut input = egui::RawInput {
+                screen_rect: Some(area),
+                ..Default::default()
+            };
+            input.events = events;
+            let mut found = egui::Id::NULL;
+            let mut full = ctx.run_ui(input, |ui| {
+                let mut child = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(area)
+                        .layout(Layout::top_down(egui::Align::Min)),
+                );
+                found = child.scope_id();
+                let _ = super::data_grid(
+                    &mut child,
+                    tab_id,
+                    &result,
+                    &[],
+                    0,
+                    None,
+                    &HashSet::new(),
+                    &HashMap::new(),
+                    None,
+                    true,
+                    &[],
+                    false,
+                    &[],
+                    &HashSet::new(),
+                    None,
+                );
+            });
+            full.textures_delta.clear();
+            found
+        };
+
+        let scope = frame(vec![]);
+        let width_id = scope.with(("grid-widths", tab_id));
+        let before = ctx
+            .data(|data| data.get_temp::<Vec<f32>>(width_id))
+            .expect("column widths");
+        let on_rule = egui::pos2(area.min.x + before[0], theme::HEADER_H * 0.5);
+        let dragged_to = on_rule + egui::vec2(36.0, 0.0);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(on_rule)]);
+        frame(vec![press(on_rule, true)]);
+        frame(vec![egui::Event::PointerMoved(on_rule.lerp(dragged_to, 0.5))]);
+        frame(vec![egui::Event::PointerMoved(dragged_to)]);
+        frame(vec![press(dragged_to, false)]);
+        let after = ctx
+            .data(|data| data.get_temp::<Vec<f32>>(width_id))
+            .expect("column widths after drag");
+        assert!(
+            after[0] > before[0] + 20.0,
+            "dragging the separator should widen the column; before={before:?} after={after:?} rule={on_rule:?}"
         );
     }
 }
