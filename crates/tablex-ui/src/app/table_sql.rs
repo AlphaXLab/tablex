@@ -50,6 +50,11 @@ impl FilterOp {
     }
 }
 
+/// Enter in the filter value field applies the row, the same as the Apply button.
+pub(super) fn filter_value_enter_applies(lost_focus: bool, enter_pressed: bool) -> bool {
+    lost_focus && enter_pressed
+}
+
 #[derive(Clone)]
 pub(super) struct RowFilter {
     pub on: bool,
@@ -800,6 +805,13 @@ fn quote_column_list(engine: EngineKind, columns: &str) -> Result<String, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_in_the_filter_value_applies() {
+        assert!(filter_value_enter_applies(true, true));
+        assert!(!filter_value_enter_applies(true, false));
+        assert!(!filter_value_enter_applies(false, true));
+    }
 
     #[test]
     fn filters_sort_columns_and_page_shape_the_select() {

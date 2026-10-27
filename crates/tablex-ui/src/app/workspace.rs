@@ -3505,11 +3505,19 @@ impl TableXApp {
                                 }
                             });
                             if filter.op.needs_value() {
-                                ui.add(
+                                let value = ui.add(
                                     egui::TextEdit::singleline(&mut filter.value)
                                         .desired_width(160.0)
                                         .hint_text("Value"),
                                 );
+                                // Single-line edits give up focus on Enter. That
+                                // is the Apply click, matching TablePlus.
+                                if table_sql::filter_value_enter_applies(
+                                    value.lost_focus(),
+                                    ui.input(|input| input.key_pressed(egui::Key::Enter)),
+                                ) {
+                                    apply_filters = true;
+                                }
                             }
                             if small_mark(ui, "+").clicked() {
                                 add_filter = Some(row_index);

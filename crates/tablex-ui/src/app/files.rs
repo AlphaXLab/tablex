@@ -325,8 +325,17 @@ mod tests {
     fn relative_suggestion_uses_the_home_directory() {
         let home = user_home();
         assert_eq!(absolute_suggestion(""), home);
-        assert_eq!(absolute_suggestion("dump.sql"), format!("{home}/dump.sql"));
-        assert_eq!(absolute_suggestion("/tmp/dump.sql"), "/tmp/dump.sql");
+        // Path::join uses the platform separator. Windows CI failed when this
+        // expected a forward slash under `C:\Users\...`.
+        let joined = Path::new(&home).join("dump.sql").display().to_string();
+        assert_eq!(absolute_suggestion("dump.sql"), joined);
+        let absolute = Path::new(&home).join("already.sql");
+        let absolute_text = absolute.display().to_string();
+        assert!(
+            Path::new(&absolute_text).is_absolute(),
+            "home join should be absolute, got {absolute_text}"
+        );
+        assert_eq!(absolute_suggestion(&absolute_text), absolute_text);
     }
 
     #[test]
