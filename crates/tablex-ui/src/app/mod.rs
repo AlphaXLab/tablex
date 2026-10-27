@@ -529,6 +529,9 @@ impl Default for TableMeta {
 #[derive(Clone)]
 struct FieldEditor {
     tab_id: u64,
+    /// Grid row the editor was opened on. Apply writes this row even when the
+    /// row is not selected.
+    row: usize,
     column: String,
     text: String,
     /// Title the window as the JSON editor. The body is the same field editor.

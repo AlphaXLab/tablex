@@ -2,7 +2,7 @@
 
 Hands-on pass on Linux (XFCE, X11, 1920×1200, `WINIT_X11_SCALE_FACTOR=1`, lavapipe). The app was driven with real mouse and keyboard input (`xdotool`), not by reading the UI code alone. Base is `main` at `ecaf325`. Branch `cursor/qa-sweep-8c0c`. Pull request: https://github.com/AlphaXLab/tablex/pull/32
 
-PR #33 (the boolean cell menu) was still open, so this branch was not rebased onto it.
+PR #33 (the boolean cell menu) merged during this pass. This branch was rebased onto that main.
 
 The boolean cell chevron, and the TRUE / FALSE / NULL / DEFAULT menu another agent is adding, were **skipped**.
 
@@ -14,15 +14,15 @@ Rows in the results table:
 
 | Result | Rows |
 | --- | ---: |
-| Pass | 69 |
-| Fail, fixed in this branch | 9 |
+| Pass | 72 |
+| Fail, fixed in this branch | 10 |
 | Blocked (no Docker) | 2 |
 | Skipped (owned elsewhere) | 1 |
-| Not tested on this VM | 3 |
+| Not tested on this VM | 1 |
 
-The nine fail rows are eight bugs. Escape is one bug: Settings and New Workspace stay in the fail list as the original repros, and the later re-click of Save As, Export, Users, Customize Toolbar, the connection form, and delete confirm is a pass. Bugs found: 8. Fixed in this branch: 8. Left unfixed: 0.
+The ten fail rows are nine bugs. Escape is one bug: Settings and New Workspace stay in the fail list as the original repros, and the later re-click of Save As, Export, Users, Customize Toolbar, the connection form, and delete confirm is a pass. Bugs found: 9. Fixed in this branch: 9. Left unfixed: 0.
 
-SQL Server and Redis are blocked because `docker` is not on this VM. The three rows still not driven are the sidebar Queries/History/pin path, inline edits of bool/enum/date/json/null/default (the bool chevron stays skipped), and the Quick Look / Metrics / Open Anything cluster.
+SQL Server and Redis are blocked because `docker` is not on this VM. PR #33 merged during this pass, and this branch was rebased onto that main. The one row still not driven is font size, line comment, fullscreen, reload, and disconnect. The bool chevron stays skipped.
 
 ## Environment
 
@@ -65,7 +65,7 @@ Linux uses Ctrl where the menu says ⌘. The window has a system title bar, so c
 | Sidebar | Kind filter (tables / views / functions) | Pass | Views include `customer_orders`. |
 | Sidebar | Schema picker | Pass | Postgres lists All schemas and `analytics`. `schema-menu.png`, `schema-analytics.png` (`daily_rollups`) |
 | Sidebar | Table context menu | Pass | Open, structure, copy name, pin, export, import, clone, truncate, delete, ER diagram. Destructive items were not run. |
-| Sidebar | Queries tab, History tab, pin persisted across restart | Not tested | Context menu shows Pin. It was not clicked, and History was not opened. |
+| Sidebar | Queries tab, History tab, pin for the session | Pass | New query added SQL Query 5 and 6 to the Queries list. Clicking a listed query focused it (`SELECT ssl`). History listed statement times; clicking one opened a tab titled History with `SELECT current_user`. Pin to top moved `products` above `customers`. After a restart `products` was back under `orders`. `sidebar-queries.png`, `sidebar-new-query.png`, `sidebar-history.png`, `sidebar-history-opened.png`, `sidebar-pinned.png`, `pin-after-restart.png` |
 | Grid | Select one row, Shift range, Ctrl toggle | Pass | Footer reports the selection count. |
 | Grid | Scroll the 12,000-row `events` table | Pass | Rows keep loading while scrolled. |
 | Grid | Drag a column separator to resize | Fail, fixed | Separator clicks were stolen by the next header. See Failures. `resize-before.png`, `resize-after.png`, `resize-after-fixed.png` |
@@ -82,7 +82,8 @@ Linux uses Ctrl where the menu says ⌘. The window has a system title bar, so c
 | Grid | Add row (Ctrl+I) stages Commit / Discard | Pass | `add-row.png` |
 | Grid | Discard clears the staged add | Pass | `after-discard.png` |
 | Grid | Delete selected rows (Ctrl+Backspace) | Pass | Stages a strikethrough delete. Row `two/beta` was gone from `qa_rows` after the mixed Ctrl+S commit. `delete-staged.png` |
-| Grid | Inline edit of bool, enum, date, json, null, default | Not tested | Text and notes were edited. Other types were visible in the seed. Bool chevron skipped. A date cell right-click opened a value menu; the edit was not committed. |
+| Grid | Inline edit of enum, date, null, and default | Pass | Bool chevron skipped. Postgres `customers`: tier `active` → `churned` on id 1 (double-click, Ctrl+S). Date picker set id 2 `signup_date` to `2019-03-15`. NULL cleared id 3 notes. DEFAULT set id 3 credit from `4.50` to `0.00`. Seed values were restored after the check. `edit-enum-committed.png`, `edit-date-picker.png`, `edit-date-committed.png`, `edit-null-staged.png`, `edit-default-staged.png`, `edit-null-default-committed.png` |
+| Grid | JSON editor Apply | Fail, fixed | Apply closed without writing when the right-clicked row was not selected. See Failures. After the fix, id 4 `meta` committed `"vip": true`. `edit-json-editor.png`, `edit-json-retest-applied.png`, `edit-json-committed.png` |
 | Grid | Boolean cell chevron flicker and menu | Skipped | Owned by agent `bc-373f87b7`. |
 | Filters | Column combo opens | Pass | `filter-col-menu.png` (name, email, active, opted_in). An earlier miss was a bad click. |
 | Filters | Operator menu | Pass | Contains, IS NULL, IS NOT NULL, Raw SQL. |
@@ -127,7 +128,8 @@ Linux uses Ctrl where the menu says ⌘. The window has a system title bar, so c
 | Dialogs | Escape closes Settings | Fail, fixed | Retested. `settings-before-esc.png`, `settings-after-esc.png` |
 | Dialogs | Escape closes New Workspace | Fail, fixed | Same bug. Retested: the word Workspace left the OCR after Escape. |
 | Dialogs | Escape closes Save As, Export, Users, Customize Toolbar, the connection form, and delete confirm | Pass | Re-clicked after the Escape rebuild. Each title left the window. Delete confirm was `Delete "QA SQLite Shop"?` and the saved connection is still in `connections.json`. `escape-export-open.png`, `escape-export-closed.png`, `escape-users-open.png`, `escape-users-closed.png`, `escape-toolbar-open.png`, `escape-toolbar-closed.png`, `escape-form-open.png`, `escape-form-closed.png`, `escape-delete-open.png`, `escape-delete-closed.png` |
-| Chrome | Quick Look, Metrics, Open Anything, font size, line comment, fullscreen, reload, disconnect | Not tested | Not clicked in this pass. FEATURES.md still marks several of these as stubs; the menu in this build is ahead of that file. |
+| Chrome | Quick Look, Metrics, Open Anything | Pass | Ctrl+Shift+P toasts `Quick Look is on.` and opens the inspector, then `Quick Look is off.` Metrics toasts `Last result: 48 rows in 6 ms. 12 column(s), 48 row(s)`. Ctrl+P focuses the sidebar search; typing `prod` leaves only `products`. `quick-look.png`, `quick-look-off.png`, `metrics-toast.png`, `open-anything.png` |
+| Chrome | Font size, line comment, fullscreen, reload, disconnect | Not tested | Not clicked in this pass. |
 | Backup | File → Backup on SQLite | Pass | Toast `Backed up 1191936 bytes to /tmp/tablex-qa/shop.db.bak`. The copy lists the same tables as the live file, including `qa_people` and `qa_sql_import`. `backup-toast.png` |
 | Restore | File → Restore after a marker insert | Pass | Inserted `backup-marker`, then Restore. The row is gone. Toast `Restored from /tmp/tablex-qa/shop.db.bak. Connect again to open it.` Reconnect showed ids 1, 4, 5, and 9. `restore-toast.png`, `restore-reconnected.png` |
 | SSH | Postgres through a local sshd | Pass | sshd on `127.0.0.1:2222`, user `ubuntu`, key `/tmp/tablex-qa/ssh/id_ed25519`. Test toast `Connection successful`. Saved connection `QA SSH` has `over_ssh`. sshd logged `Accepted publickey for ubuntu`. A following `SELECT current_user` returned `postgres`, and the pill has no TLS marker. `ssh-test.png`, `ssh-connected.png` |
@@ -219,6 +221,16 @@ After the fix the clipboard is `1\tone\talpha` and the toast is `Cut rows. Commi
 
 The engine now keeps `BEGIN` / `COMMIT` on one connection (`begin_commit_uses_one_sqlite_connection`). The same file then returns `(1, 'from-sql')`. `import-sql-fixed.png`.
 
+### 9. JSON editor Apply drops the edit when the row is not selected
+
+Right-click → JSON Editor… opens the cell text, but Apply wrote only `selected_rows`. A right-click does not select the row, so Apply closed the dialog and left `meta` unchanged.
+
+1. Open Postgres `customers` and right-click a `meta` cell without selecting the row first.
+2. Choose JSON Editor…, change `"vip": false` to `true`, and click Apply.
+3. The dialog closes. The cell still shows `"vip": false`, and Commit does not include that column.
+
+After the fix the editor remembers the opened row. The same steps on id 4 staged `"vip": true`, and Commit stored `{"n": 4, "vip": true, "tags": ["qa", "even"]}`. `edit-json-retest-applied.png`, `edit-json-committed.png`. The seed value was restored afterwards.
+
 ## Fixes and retests
 
 | Bug | Change | Retest |
@@ -230,6 +242,7 @@ The engine now keeps `BEGIN` / `COMMIT` on one connection (`begin_commit_uses_on
 | Escape | `consume_escape` on Save As, Settings, Export, Users, Customize Toolbar, New Workspace, the connection form, and delete confirm. The table Delete / Truncate dialog uses it too. Filter panels still take Escape first. | Settings and New Workspace as before. After the rebuild, Escape closed Export, Database users, Customize Toolbar, the connection form, and `Delete "QA SQLite Shop"?`. The connection is still saved. `escape-*-open.png` / `escape-*-closed.png`. |
 | Cut | `cut_from_platform` handles `Event::Cut` when a table row is selected and a text field is not focused. | Ctrl+X copied `1\tone\talpha` and staged the delete. `cut-after-fix.png`. |
 | SQL dump transaction | `BEGIN`, the following statements, and `COMMIT` share one `ImportTxn` instead of a new pooled connection each time. Postgres and MySQL run their session prelude on that connection. | `qa_dump.sql` inserts `(1, 'from-sql')`. `import-sql-fixed.png`. Unit test: `begin_commit_uses_one_sqlite_connection`. |
+| JSON editor Apply | The editor stores the row it was opened on. Apply writes that row, or the whole selection when the opened row is already in it. | Id 4 `meta.vip` became `true` after Apply and Commit. `edit-json-committed.png`. Unit test: `field_editor_writes_the_opened_row_when_nothing_is_selected`. |
 | Silent Add files | If `zenity --version` fails, Add files toasts `File dialogs need zenity, which is not installed.` | CSV import with zenity installed still previews and loads 4 rows. The toast branch was not re-clicked, because zenity is on this VM now. |
 
 The boolean chevron was not modified.

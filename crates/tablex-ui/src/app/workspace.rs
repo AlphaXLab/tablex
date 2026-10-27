@@ -1868,6 +1868,7 @@ impl TableXApp {
             ValueMenuEntry::JsonEditor => {
                 self.field_editor = Some(super::FieldEditor {
                     tab_id,
+                    row: picker_row,
                     column: action.name,
                     text: action.draft,
                     json_editor: true,
@@ -1880,6 +1881,7 @@ impl TableXApp {
             ValueMenuEntry::OpenEditor => {
                 self.field_editor = Some(super::FieldEditor {
                     tab_id,
+                    row: picker_row,
                     column: action.name,
                     text: action.draft,
                     json_editor: false,
@@ -1942,6 +1944,7 @@ impl TableXApp {
                 if !column.is_empty() {
                     self.field_editor = Some(super::FieldEditor {
                         tab_id,
+                        row: action.row,
                         column,
                         text: action.text,
                         json_editor,
@@ -2299,11 +2302,12 @@ impl TableXApp {
             slot.text = text.clone();
         }
         if apply {
-            let rows = self
+            let selected = self
                 .selected_rows
                 .get(&editor.tab_id)
                 .cloned()
                 .unwrap_or_default();
+            let rows = field_editor_rows(editor.row, &selected);
             if let Some(index) = self.tabs.iter().position(|tab| tab.id == editor.tab_id) {
                 self.write_rows(
                     index,
@@ -5810,6 +5814,16 @@ fn cell_overlay(
     (dirty, overlay)
 }
 
+/// Rows a field editor writes. The opened row is always written. A multi-row
+/// selection is used only when it already contains that row, same as the cell menu.
+fn field_editor_rows(opened: usize, selected: &[usize]) -> Vec<usize> {
+    if selected.contains(&opened) {
+        selected.to_vec()
+    } else {
+        vec![opened]
+    }
+}
+
 fn segmented(ui: &mut egui::Ui, current: SidebarTab) -> Option<SidebarTab> {
     let pal = theme::palette(ui.visuals().dark_mode);
     let tabs = [SidebarTab::Items, SidebarTab::Queries, SidebarTab::History];
@@ -6336,6 +6350,13 @@ fn paint_left_label(
 mod tests {
     use super::*;
     use tablex_core::Environment;
+
+    #[test]
+    fn field_editor_writes_the_opened_row_when_nothing_is_selected() {
+        assert_eq!(field_editor_rows(2, &[]), vec![2]);
+        assert_eq!(field_editor_rows(2, &[0, 1]), vec![2]);
+        assert_eq!(field_editor_rows(1, &[0, 1, 4]), vec![0, 1, 4]);
+    }
 
     #[test]
     fn pill_joins_engine_tls_user_database_and_table() {
