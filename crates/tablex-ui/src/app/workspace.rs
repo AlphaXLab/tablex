@@ -5220,7 +5220,9 @@ fn footer_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response
     let color = pal.text;
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
     let width = galley.size().x + 28.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    // Not focusable. A focused Commit button treats Space as a click, which
+    // after a save toasts "Nothing to commit." and never toggles the cell.
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::CLICK);
     let fill = if active {
         pal.elevated
     } else if response.hovered() {

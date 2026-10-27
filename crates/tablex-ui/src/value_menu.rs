@@ -496,6 +496,21 @@ pub fn clear_value_menu_pointer_click(ctx: &egui::Context) {
     ctx.data_mut(|data| data.insert_temp(value_menu_click_id(), false));
 }
 
+fn suppress_menu_pick_id() -> egui::Id {
+    egui::Id::unique("tablex-suppress-value-menu-pick")
+}
+
+/// The click that opened a menu must not also choose the row under the pointer.
+/// egui only reports `button_double_clicked` inside 6px and 0.3s; a slightly
+/// moved second click still opens the menu and would otherwise hit TRUE.
+pub fn suppress_value_menu_pick(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(suppress_menu_pick_id(), true));
+}
+
+pub fn clear_suppressed_value_menu_pick(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(suppress_menu_pick_id(), false));
+}
+
 /// Clicks only. Menu rows must not take keyboard focus, or the first Escape
 /// is spent blurring the row and the menu stays up.
 fn menu_item_sense(enabled: bool) -> Sense {
@@ -512,6 +527,12 @@ fn menu_item_sense(enabled: bool) -> Sense {
 /// opened (egui's first pass is not interactable) misses that test and the
 /// click falls through to the grid. The pointer position is already on the row.
 fn pointer_chose_row(ui: &egui::Ui, rect: egui::Rect) -> bool {
+    if ui
+        .data(|data| data.get_temp::<bool>(suppress_menu_pick_id()))
+        .unwrap_or(false)
+    {
+        return false;
+    }
     ui.input(|input| {
         if input
             .pointer

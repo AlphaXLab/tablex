@@ -42,6 +42,9 @@ mod workspaces;
 pub(crate) use workspace::sidebar_value_menu;
 
 const QUERY_ROW_CAP: u64 = 500;
+/// Status toasts ("Committed.", "Nothing to commit.") leave on their own.
+/// TablePlus keeps them up for about two and a half seconds.
+const TOAST_SECS: f64 = 2.5;
 const DEMO_SQL: &str = "\
 SELECT name, city, order_count, total_spent
 FROM customer_orders
@@ -180,6 +183,9 @@ pub struct TableXApp {
     /// or menu pick in the same frame is already on the undo stack.
     defer_undo: bool,
     defer_redo: bool,
+    /// Space pressed this frame. Applied after the grid so a click in the same
+    /// frame has already moved `encoding_focus` onto the cell under the pointer.
+    defer_space: bool,
     column_cache: HashMap<Uuid, Vec<complete::CachedColumn>>,
     columns_requested: HashSet<Uuid>,
     settings_open: bool,
@@ -786,6 +792,7 @@ impl TableXApp {
             complete_force: false,
             defer_undo: false,
             defer_redo: false,
+            defer_space: false,
             column_cache: HashMap::new(),
             columns_requested: HashSet::new(),
             settings_open: false,
@@ -872,8 +879,9 @@ impl TableXApp {
         let message = message.into();
         self.status = message.clone();
         self.toast = message;
-        self.toast_until = self.ctx.input(|input| input.time) + 4.5;
-        self.ctx.request_repaint_after(Duration::from_millis(4_600));
+        self.toast_until = self.ctx.input(|input| input.time) + TOAST_SECS;
+        self.ctx
+            .request_repaint_after(Duration::from_secs_f64(TOAST_SECS + 0.1));
     }
 
     fn busy(&self) -> bool {
@@ -2598,6 +2606,13 @@ impl TableXApp {
             self.push_toast("Nothing to commit.");
             return;
         };
+        // A second Ctrl+S while the first save is still running must not queue
+        // another batch, and must not toast "Nothing to commit." once the
+        // in-flight save has already cleared the staged edits.
+        let tab_id = self.tabs[index].id;
+        if self.commit_requests.values().any(|id| *id == tab_id) {
+            return;
+        }
         if self.read_only {
             self.push_toast("Read-only is on. This statement was not run.");
             return;
@@ -2687,7 +2702,6 @@ impl TableXApp {
             return;
         }
         self.commit_failed = false;
-        let tab_id = self.tabs[index].id;
         for sql in statements {
             let request = self.alloc_request();
             self.note_table_sql(index, &sql);
@@ -2733,14 +2747,21 @@ impl TableXApp {
     fn apply_deferred_history(&mut self) {
         let redo = self.defer_redo;
         let undo = self.defer_undo;
+        let space = self.defer_space;
         self.defer_redo = false;
         self.defer_undo = false;
+        self.defer_space = false;
         if redo {
             self.redo_pending_edits();
             self.ctx.request_repaint();
         } else if undo {
             self.undo_pending_edits();
             self.ctx.request_repaint();
+        }
+        // The grid click in this frame has already written `encoding_focus`.
+        // A popup opened by that same click keeps the key.
+        if space && !egui::Popup::is_any_open(&self.ctx) && !self.toggle_focused_bool() {
+            self.apply_menu(menu::MenuAction::ToggleRight);
         }
     }
 
@@ -4010,6 +4031,11 @@ mod tests {
         assert!(ticks.contains("`table`"), "{ticks}");
         assert!(ticks.contains("[from]"), "{ticks}");
         assert!(!ticks.contains("` table `"), "{ticks}");
+    }
+
+    #[test]
+    fn toast_stays_up_for_two_and_a_half_seconds() {
+        assert!((super::TOAST_SECS - 2.5).abs() < f64::EPSILON);
     }
 
     #[test]
