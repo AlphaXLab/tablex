@@ -385,6 +385,14 @@ impl TableXApp {
         if self.toast.is_empty() || now >= self.toast_until {
             return;
         }
+        // Every toast goes through `push_toast`, so this covers commit, undo,
+        // copy, and the rest. `request_repaint_after` only applies to the
+        // current frame; a later 50ms tick (reload, query) replaces it. While
+        // the toast is still on screen, schedule the wake that hides it even
+        // if the pointer never moves.
+        let remaining = (self.toast_until - now).max(0.0);
+        self.ctx
+            .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
         let text = self.toast.clone();
         let ctx = self.ctx.clone();
         egui::Area::new(egui::Id::unique("status-toast"))
@@ -1401,10 +1409,19 @@ impl TableXApp {
                 .layout(Layout::top_down(egui::Align::Min)),
         );
         let pane_id = self.panes.active_id();
-        ScrollArea::vertical()
+        // Same id `ScrollArea` persists under, so we can see whether sticking
+        // moved the offset after this frame's content was painted.
+        let scroll_id = body_ui.make_persistent_id(("query-log", pane_id, tab_id));
+        let offset_before = egui::scroll_area::State::load(body_ui.ctx(), scroll_id)
+            .map(|state| state.clamped_offset().y)
+            .unwrap_or(0.0);
+        let output = ScrollArea::vertical()
             .id_salt(("query-log", pane_id, tab_id))
             .auto_shrink([false, false])
+            // Stay pinned to the newest statement. Wheel, drag, and the bar
+            // clear the stick until the user scrolls back to the end.
             .stick_to_bottom(true)
+            .animated(false)
             .show(&mut body_ui, |ui| {
                 if blocks.is_empty() {
                     let hint = match self.tabs.get(index).map(|tab| tab.kind) {
@@ -1446,6 +1463,28 @@ impl TableXApp {
                     }
                 }
             });
+        // egui applies `stick_to_bottom` in `ScrollArea::end`, after this
+        // frame already painted the old offset. When a new statement grows
+        // the log and that moves the stuck offset, one more frame shows the
+        // newest line while the pointer stays still. A log the user has
+        // scrolled up does not move, so it is left where they put it.
+        // Remember the height we already followed. Pixel-sized wrap changes
+        // must not schedule a frame every frame.
+        let after_y = output.state.clamped_offset().y;
+        let content_h = output.content_size.y;
+        let moved = (after_y - offset_before).abs() > 0.5;
+        let mark_id = scroll_id.with("follow-bottom");
+        let seen = ui
+            .ctx()
+            .data(|data| data.get_temp::<f32>(mark_id).unwrap_or(0.0));
+        if seen - content_h > 40.0 {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(mark_id, content_h));
+        } else if moved && content_h > seen + 0.5 {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(mark_id, content_h));
+            ui.ctx().request_repaint();
+        }
 
         let mut clear = false;
         let mut highlight_sql = self.highlight_sql;
@@ -1604,6 +1643,79 @@ impl TableXApp {
                         let width =
                             (ui.available_width() - chevron_w - ui.spacing().item_spacing.x)
                                 .max(40.0);
+                        if field.boolean {
+                            let label = bool_field_label(field);
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(width, 24.0),
+                                Sense::click(),
+                            );
+                            let fill = if response.hovered() { pal.hover } else { pal.input };
+                            ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+                            ui.painter().text(
+                                rect.left_center() + egui::vec2(8.0, 0.0),
+                                Align2::LEFT_CENTER,
+                                &label,
+                                theme::mono(13.0),
+                                if label == "NULL" {
+                                    pal.text_faint
+                                } else {
+                                    pal.text
+                                },
+                            );
+                            if field.dirty {
+                                ui.painter().rect_stroke(
+                                    rect.expand(1.0),
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0, pal.accent),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let menu = widgets::icon_button(
+                                ui,
+                                Icon::ChevronDown,
+                                "Value actions",
+                                false,
+                                22.0,
+                            );
+                            let anchor = rect;
+                            if response.clicked() {
+                                egui::Popup::open_id(
+                                    ui.ctx(),
+                                    egui::Popup::default_response_id(&menu),
+                                );
+                            }
+                            let current = crate::value_menu::bool_token_of_text(&label);
+                            let model = crate::value_menu::bool_menu(
+                                field.nullable,
+                                field.has_default,
+                                editable,
+                                current,
+                            );
+                            egui::Popup::menu(&menu)
+                                .align(egui::RectAlign::BOTTOM_START)
+                                .anchor(anchor)
+                                .gap(4.0)
+                                .width(crate::value_menu::BOOL_MENU_WIDTH)
+                                .frame(crate::value_menu::bool_menu_frame(ui.style()))
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                                .show(|ui| {
+                                    ui.set_min_width(crate::value_menu::BOOL_MENU_WIDTH - 8.0);
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    if let Some(entry) =
+                                        crate::value_menu::show_bool_menu(ui, &model)
+                                    {
+                                        actions.push(FieldMenuAction {
+                                            entry,
+                                            name: field.name.clone(),
+                                            index: field.index,
+                                            draft: field.draft.clone(),
+                                            copy: field.copy.clone(),
+                                            type_name: field.type_name.clone(),
+                                            anchor,
+                                        });
+                                    }
+                                });
+                        } else {
                         // INFINITY fills the allocated region without reporting a
                         // larger desired width back into the panel (growth loop).
                         let field_id = ui.make_persistent_id(("row-field", tab_id, &field.name));
@@ -1684,6 +1796,7 @@ impl TableXApp {
                                     });
                                 }
                             });
+                        }
                     });
                     if field.draft != before {
                         typed.push((
@@ -2113,6 +2226,7 @@ impl TableXApp {
                 .get(&column.name)
                 .copied()
                 .unwrap_or_default();
+            let boolean = meta.boolean || crate::value_menu::is_bool_column(&column.type_name);
             fields.push(FieldRow {
                 name: column.name.clone(),
                 type_name: column.type_name.clone(),
@@ -2125,6 +2239,7 @@ impl TableXApp {
                 nullable: meta.nullable,
                 has_default: meta.has_default,
                 hidden_null: any_null,
+                boolean,
             });
         }
         Some(fields)
@@ -2519,6 +2634,8 @@ impl TableXApp {
                     true,
                     &[],
                     &std::collections::HashSet::new(),
+                    self.encoding_focus
+                        .and_then(|(id, row, col)| (id == tab_id).then_some((row, col))),
                 );
                 value_action = output.value_action;
                 new_sel = output.selected;
@@ -3100,6 +3217,8 @@ impl TableXApp {
                 true,
                 &trailing,
                 &deleted,
+                self.encoding_focus
+                    .and_then(|(id, row, col)| (id == tab_id).then_some((row, col))),
             );
             new_sel = output.selected;
             new_anchor = output.anchor;
@@ -4440,6 +4559,25 @@ fn field_is_dirty(tab: &super::Tab, base: usize, row: usize, column: &str) -> bo
     }
 }
 
+fn bool_field_label(field: &FieldRow) -> String {
+    if field.hint == "(multiple values)" {
+        return "(multiple values)".into();
+    }
+    if let Some(token) = crate::value_menu::bool_token_of_text(&field.draft) {
+        return match token {
+            crate::value_menu::BoolToken::True => "TRUE".into(),
+            crate::value_menu::BoolToken::False => "FALSE".into(),
+            crate::value_menu::BoolToken::Null => "NULL".into(),
+            crate::value_menu::BoolToken::Default => "DEFAULT".into(),
+        };
+    }
+    if field.draft.is_empty() {
+        "NULL".into()
+    } else {
+        field.draft.clone()
+    }
+}
+
 struct FieldRow {
     name: String,
     type_name: String,
@@ -4452,6 +4590,7 @@ struct FieldRow {
     nullable: bool,
     has_default: bool,
     hidden_null: bool,
+    boolean: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5120,7 +5259,9 @@ fn footer_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response
     let color = pal.text;
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
     let width = galley.size().x + 28.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    // Not focusable. A focused Commit button treats Space as a click, which
+    // after a save toasts "Nothing to commit." and never toggles the cell.
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::CLICK);
     let fill = if active {
         pal.elevated
     } else if response.hovered() {

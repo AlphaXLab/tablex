@@ -155,6 +155,41 @@ fn apply_snapshot(
     }
 }
 
+/// Every cell that differs between two pending maps, for an undo record the
+/// per-column snapshot missed.
+pub(super) fn map_diff(
+    before: &HashMap<usize, HashMap<String, PendingValue>>,
+    after: &HashMap<usize, HashMap<String, PendingValue>>,
+) -> (
+    Vec<(usize, String, Option<PendingValue>)>,
+    Vec<(usize, String, Option<PendingValue>)>,
+) {
+    let mut keys = Vec::new();
+    for (row, cells) in before {
+        for column in cells.keys() {
+            keys.push((*row, column.clone()));
+        }
+    }
+    for (row, cells) in after {
+        for column in cells.keys() {
+            let key = (*row, column.clone());
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys.sort();
+    let side = |map: &HashMap<usize, HashMap<String, PendingValue>>| {
+        keys.iter()
+            .map(|(row, column)| {
+                let value = map.get(row).and_then(|cells| cells.get(column)).cloned();
+                (*row, column.clone(), value)
+            })
+            .collect()
+    };
+    (side(before), side(after))
+}
+
 /// Capture current pending values for the listed cells (for the `before` side).
 pub(super) fn snapshot_cells(
     pending: &HashMap<usize, HashMap<String, PendingValue>>,

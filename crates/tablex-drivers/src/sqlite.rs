@@ -316,6 +316,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sqlite_boolean_column_keeps_declared_type_and_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flags.db");
+        let mut config = ConnectionConfig::sqlite("flags", path.display().to_string());
+        config.create_if_missing = true;
+        let session = SqliteSession::connect(&config).await.unwrap();
+        session
+            .execute(
+                "CREATE TABLE flags (
+                    id INTEGER PRIMARY KEY,
+                    is_active BOOLEAN DEFAULT 1,
+                    enabled BOOL,
+                    qty TINYINT
+                 );
+                 INSERT INTO flags (id, is_active, enabled, qty) VALUES
+                    (1, 1, 0, 3),
+                    (2, 0, 1, 4),
+                    (3, NULL, NULL, NULL);",
+                10,
+            )
+            .await
+            .unwrap();
+        let page = session.fetch_table("main", "flags", 10, 0).await.unwrap();
+        let set = page.result.expect("rows");
+        let ty = |name: &str| {
+            set.columns
+                .iter()
+                .find(|column| column.name == name)
+                .map(|column| column.type_name.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            ty("is_active").eq_ignore_ascii_case("boolean"),
+            "is_active type {}",
+            ty("is_active")
+        );
+        // sqlx reports a declared BOOL column as BOOLEAN. Both spellings are
+        // bool affinity; the catalog row below still stores the declared BOOL.
+        assert!(
+            ty("enabled").eq_ignore_ascii_case("boolean")
+                || ty("enabled").eq_ignore_ascii_case("bool"),
+            "enabled type {}",
+            ty("enabled")
+        );
+        assert!(
+            !ty("qty").to_ascii_lowercase().contains("bool"),
+            "qty should stay an integer, got {}",
+            ty("qty")
+        );
+        let info = session
+            .execute(
+                "SELECT name, type FROM pragma_table_info('flags') ORDER BY cid",
+                10,
+            )
+            .await
+            .unwrap();
+        let pragma = info.result.expect("pragma");
+        let declared = |name: &str| {
+            pragma
+                .rows
+                .iter()
+                .find_map(|row| {
+                    let CellValue::Text(column) = &row[0] else {
+                        return None;
+                    };
+                    if column != name {
+                        return None;
+                    }
+                    Some(match &row[1] {
+                        CellValue::Text(text) => text.clone(),
+                        CellValue::Null => String::new(),
+                    })
+                })
+                .unwrap_or_default()
+        };
+        assert!(
+            declared("is_active").eq_ignore_ascii_case("boolean"),
+            "declared is_active {}",
+            declared("is_active")
+        );
+        assert!(
+            declared("enabled").eq_ignore_ascii_case("bool"),
+            "declared enabled {}",
+            declared("enabled")
+        );
+        let active = set
+            .columns
+            .iter()
+            .position(|column| column.name == "is_active")
+            .unwrap();
+        let values: Vec<String> = set
+            .rows
+            .iter()
+            .map(|row| match &row[active] {
+                CellValue::Null => "NULL".into(),
+                CellValue::Text(text) => text.clone(),
+            })
+            .collect();
+        assert_eq!(values, ["1", "0", "NULL"]);
+    }
+
+    #[tokio::test]
     async fn sqlite_cancel_interrupts_a_long_query() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cancel.db");

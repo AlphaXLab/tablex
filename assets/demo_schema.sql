@@ -3,7 +3,9 @@ CREATE TABLE IF NOT EXISTS customers (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     email TEXT NOT NULL,
-    city TEXT NOT NULL
+    city TEXT NOT NULL,
+    is_active BOOLEAN DEFAULT 1,
+    verified BOOLEAN DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS orders (

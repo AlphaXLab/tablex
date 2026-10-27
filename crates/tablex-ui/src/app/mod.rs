@@ -42,6 +42,9 @@ mod workspaces;
 pub(crate) use workspace::sidebar_value_menu;
 
 const QUERY_ROW_CAP: u64 = 500;
+/// Status toasts ("Committed.", "Nothing to commit.") leave on their own.
+/// TablePlus keeps them up for about two and a half seconds.
+const TOAST_SECS: f64 = 2.5;
 const DEMO_SQL: &str = "\
 SELECT name, city, order_count, total_spent
 FROM customer_orders
@@ -176,6 +179,13 @@ pub struct TableXApp {
     /// Ctrl+Space was pressed this frame. The SQL editor consumes it on the
     /// next paint, including when the text widget does not yet report focus.
     complete_force: bool,
+    /// Ctrl+Z / Ctrl+Y pressed this frame. Applied after the grid so a Space
+    /// or menu pick in the same frame is already on the undo stack.
+    defer_undo: bool,
+    defer_redo: bool,
+    /// Space pressed this frame. Applied after the grid so a click in the same
+    /// frame has already moved `encoding_focus` onto the cell under the pointer.
+    defer_space: bool,
     column_cache: HashMap<Uuid, Vec<complete::CachedColumn>>,
     columns_requested: HashSet<Uuid>,
     settings_open: bool,
@@ -780,6 +790,9 @@ impl TableXApp {
             complete_index: 0,
             complete_dismissed: false,
             complete_force: false,
+            defer_undo: false,
+            defer_redo: false,
+            defer_space: false,
             column_cache: HashMap::new(),
             columns_requested: HashSet::new(),
             settings_open: false,
@@ -866,8 +879,9 @@ impl TableXApp {
         let message = message.into();
         self.status = message.clone();
         self.toast = message;
-        self.toast_until = self.ctx.input(|input| input.time) + 4.5;
-        self.ctx.request_repaint_after(Duration::from_millis(4_600));
+        self.toast_until = self.ctx.input(|input| input.time) + TOAST_SECS;
+        self.ctx
+            .request_repaint_after(Duration::from_secs_f64(TOAST_SECS + 0.1));
     }
 
     fn busy(&self) -> bool {
@@ -2592,6 +2606,13 @@ impl TableXApp {
             self.push_toast("Nothing to commit.");
             return;
         };
+        // A second Ctrl+S while the first save is still running must not queue
+        // another batch, and must not toast "Nothing to commit." once the
+        // in-flight save has already cleared the staged edits.
+        let tab_id = self.tabs[index].id;
+        if self.commit_requests.values().any(|id| *id == tab_id) {
+            return;
+        }
         if self.read_only {
             self.push_toast("Read-only is on. This statement was not run.");
             return;
@@ -2681,7 +2702,6 @@ impl TableXApp {
             return;
         }
         self.commit_failed = false;
-        let tab_id = self.tabs[index].id;
         for sql in statements {
             let request = self.alloc_request();
             self.note_table_sql(index, &sql);
@@ -2722,6 +2742,27 @@ impl TableXApp {
         self.active_table_index()
             .map(|index| self.tabs[index].pending_history.can_redo())
             .unwrap_or(false)
+    }
+
+    fn apply_deferred_history(&mut self) {
+        let redo = self.defer_redo;
+        let undo = self.defer_undo;
+        let space = self.defer_space;
+        self.defer_redo = false;
+        self.defer_undo = false;
+        self.defer_space = false;
+        if redo {
+            self.redo_pending_edits();
+            self.ctx.request_repaint();
+        } else if undo {
+            self.undo_pending_edits();
+            self.ctx.request_repaint();
+        }
+        // The grid click in this frame has already written `encoding_focus`.
+        // A popup opened by that same click keeps the key.
+        if space && !egui::Popup::is_any_open(&self.ctx) && !self.toggle_focused_bool() {
+            self.apply_menu(menu::MenuAction::ToggleRight);
+        }
     }
 
     fn undo_pending_edits(&mut self) {
@@ -2812,6 +2853,81 @@ impl TableXApp {
         }
     }
 
+    /// Flip the selected boolean cell between TRUE and FALSE. Returns false when
+    /// the focused cell is not a boolean column, so Space can keep toggling the
+    /// right sidebar.
+    fn toggle_focused_bool(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some((tab_id, row, column)) = self.encoding_focus else {
+            return false;
+        };
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        if self.tabs[index].mode != TableMode::Data {
+            return false;
+        }
+        let Some(result) = self.tabs[index].result.clone() else {
+            return false;
+        };
+        let Some(info) = result.columns.get(column) else {
+            return false;
+        };
+        let meta = self.tabs[index]
+            .column_meta
+            .get(&info.name)
+            .copied()
+            .unwrap_or_default();
+        if !(meta.boolean || crate::value_menu::is_bool_column(&info.type_name)) {
+            return false;
+        }
+        let name = info.name.clone();
+        let base = result.rows.len();
+        let pending_value = if row >= base {
+            self.tabs[index]
+                .pending_inserts
+                .get(row - base)
+                .and_then(|cells| cells.get(&name))
+                .cloned()
+        } else {
+            self.tabs[index]
+                .pending
+                .get(&row)
+                .and_then(|cells| cells.get(&name))
+                .cloned()
+        };
+        let current = if let Some(value) = pending_value {
+            match value {
+                table_sql::PendingValue::Bool(flag) => flag,
+                table_sql::PendingValue::Text(text) => {
+                    crate::value_menu::parse_bool_token(&text).unwrap_or(false)
+                }
+                table_sql::PendingValue::Null
+                | table_sql::PendingValue::Default
+                | table_sql::PendingValue::Now => false,
+            }
+        } else if row >= base {
+            false
+        } else {
+            let cell = result
+                .rows
+                .get(row)
+                .and_then(|cells| cells.get(column))
+                .cloned()
+                .unwrap_or(CellValue::Null);
+            crate::value_menu::cell_matches_bool(&cell, true)
+        };
+        self.write_cell(
+            tab_id,
+            row,
+            column,
+            table_sql::PendingValue::Bool(!current),
+        );
+        true
+    }
+
     fn write_cell(
         &mut self,
         tab_id: u64,
@@ -2860,6 +2976,7 @@ impl TableXApp {
             &self.tabs[index].pending_deletes,
             &self.tabs[index].pending_inserts,
         );
+        let pending_before = self.tabs[index].pending.clone();
         let base_rows: Vec<usize> = rows.iter().copied().filter(|row| *row < base).collect();
         let before = pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
         for &row in rows {
@@ -2877,9 +2994,22 @@ impl TableXApp {
                 .and_then(|cells| cells.get(col))
                 .cloned()
                 .unwrap_or(CellValue::Null);
+            let type_name = result
+                .columns
+                .get(col)
+                .map(|info| info.type_name.as_str())
+                .unwrap_or("");
+            let boolean = self.tabs[index]
+                .column_meta
+                .get(column)
+                .is_some_and(|meta| meta.boolean)
+                || crate::value_menu::is_bool_column(type_name);
             let same = match (&original, &value) {
                 (CellValue::Null, table_sql::PendingValue::Null) => true,
                 (CellValue::Text(text), table_sql::PendingValue::Text(next)) => text == next,
+                (cell, table_sql::PendingValue::Bool(flag)) if boolean => {
+                    crate::value_menu::cell_matches_bool(cell, *flag)
+                }
                 _ => false,
             };
             let pending = &mut self.tabs[index].pending;
@@ -2897,11 +3027,23 @@ impl TableXApp {
                     .insert(column.to_string(), value.clone());
             }
         }
-        let after = pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
+        let mut after = pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
         let rows_after = pending_history::capture_rows(
             &self.tabs[index].pending_deletes,
             &self.tabs[index].pending_inserts,
         );
+        let mut before = before;
+        // A staged edit must be undoable even when the per-column snapshot
+        // compared equal. Record the real pending-map diff in that case.
+        if before == after
+            && rows_before == rows_after
+            && pending_before != self.tabs[index].pending
+        {
+            let (full_before, full_after) =
+                pending_history::map_diff(&pending_before, &self.tabs[index].pending);
+            before = full_before;
+            after = full_after;
+        }
         self.tabs[index]
             .pending_history
             .push(pending_history::PendingEdit {
@@ -3104,6 +3246,7 @@ impl eframe::App for TableXApp {
         }
         self.paint_drop_overlay(ui);
         self.overlays();
+        self.apply_deferred_history();
         self.paint_toast();
         self.paint_frame_time(ui);
         self.position_macos_traffic_lights(frame);
@@ -3888,6 +4031,11 @@ mod tests {
         assert!(ticks.contains("`table`"), "{ticks}");
         assert!(ticks.contains("[from]"), "{ticks}");
         assert!(!ticks.contains("` table `"), "{ticks}");
+    }
+
+    #[test]
+    fn toast_stays_up_for_two_and_a_half_seconds() {
+        assert!((super::TOAST_SECS - 2.5).abs() < f64::EPSILON);
     }
 
     #[test]

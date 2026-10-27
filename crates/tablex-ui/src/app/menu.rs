@@ -312,10 +312,32 @@ impl TableXApp {
     }
 
     pub(super) fn handle_menu_shortcuts(&mut self) {
+        // A click this frame is choosing a new cell. Drop keyboard focus first
+        // so a focused Commit button cannot turn that frame's Space into
+        // another save, and so Space is not swallowed as "the widget wants keys".
+        self.surrender_focus_for_pointer_click();
         let editing = self.ctx.egui_wants_keyboard_input();
+        // Any focused widget sets `editing`, including a selectable log label or
+        // a button. Undo must still run unless a text field has the caret —
+        // that field owns Ctrl+Z for its own buffer.
+        let typing = self.ctx.text_edit_focused();
         let workspace = self.screen == Screen::Workspace;
         let table = self.active_table_index();
         let query = self.active_query_index();
+
+        // Close a cell value menu on the first Escape, before any editor or
+        // panel sees the key. The press must not cancel an in-progress edit,
+        // clear the row selection, or discard staged changes.
+        if egui::Popup::is_any_open(&self.ctx) && self.take(bare(Key::Escape)) {
+            egui::Popup::close_all(&self.ctx);
+            // Blur whatever the double-click focused so this press is not
+            // spent only on clearing focus.
+            self.ctx.memory_mut(|mem| {
+                if let Some(id) = mem.focused() {
+                    mem.surrender_focus(id);
+                }
+            });
+        }
 
         // More specific chords first. consume_shortcut ignores extra Shift and Alt.
         if self.take(cmd_shift(Key::O)) {
@@ -331,18 +353,24 @@ impl TableXApp {
         }
         if self.take(cmd_shift(Key::S)) {
             self.apply_menu(MenuAction::SaveAs);
-        } else if self.take(cmd(Key::S)) {
+        } else if self.take_initial(cmd(Key::S)) {
+            // Key-repeat of S after the save finishes used to call commit
+            // again and toast "Nothing to commit." The repeat is still
+            // consumed so it does not type into a field.
             self.apply_menu(MenuAction::Commit);
         }
         // Shift/Alt chords are consumed even while typing so they do not fall through
         // to the plain command (extra Shift and Alt are ignored by matches_logically).
         // Redo: Shift+Cmd/Ctrl+Z everywhere; also Ctrl/Cmd+Y (common on Windows/Linux).
+        // Record the chord now and apply it after the grid. A Space toggle or
+        // menu pick in this same frame has not been pushed yet; undoing first
+        // reports "Nothing to undo." and leaves the amber edit in place.
         if self.take(cmd_shift(Key::Z)) || self.take(cmd(Key::Y)) {
-            if !editing {
-                self.apply_menu(MenuAction::Redo);
+            if !typing {
+                self.defer_redo = true;
             }
-        } else if !editing && self.take(cmd(Key::Z)) {
-            self.apply_menu(MenuAction::Undo);
+        } else if !typing && self.take(cmd(Key::Z)) {
+            self.defer_undo = true;
         }
         if self.take(cmd_shift(Key::P)) {
             if !editing {
@@ -481,8 +509,18 @@ impl TableXApp {
                 self.apply_menu(MenuAction::SelectTab(index));
             }
         }
-        if !editing && self.take(bare(Key::Space)) && workspace {
-            self.apply_menu(MenuAction::ToggleRight);
+        // Space toggles the right sidebar, unless a boolean cell is selected:
+        // then it flips TRUE/FALSE the same way the cell menu does. An open
+        // popup keeps the key so the menu can handle it. The toggle itself
+        // runs after the grid: a click and Space in one frame (common after a
+        // commit reload stalls input) must hit the cell that was just clicked,
+        // not the cell that was active before the click.
+        if !editing
+            && workspace
+            && !egui::Popup::is_any_open(&self.ctx)
+            && self.take(bare(Key::Space))
+        {
+            self.defer_space = true;
         }
         if self.take(bare_ctrl(Key::Backtick)) {
             self.apply_menu(MenuAction::ToggleResults);
@@ -538,6 +576,37 @@ impl TableXApp {
     fn take(&mut self, shortcut: KeyboardShortcut) -> bool {
         self.ctx
             .input_mut(|input| input.consume_shortcut(&shortcut))
+    }
+
+    /// Like [`Self::take`], but a key-repeat does not count. Repeats are still
+    /// consumed so a held key cannot fire the command again on a later frame.
+    fn take_initial(&mut self, shortcut: KeyboardShortcut) -> bool {
+        consume_initial_press(&self.ctx, shortcut)
+    }
+
+    /// A primary click outside the focused widget gives the grid the keyboard.
+    /// Clicking inside a text field keeps that field's caret.
+    fn surrender_focus_for_pointer_click(&mut self) {
+        let pos = self.ctx.input(|input| {
+            if !input.pointer.primary_clicked() {
+                return None;
+            }
+            input.pointer.interact_pos()
+        });
+        let Some(pos) = pos else {
+            return;
+        };
+        let Some(id) = self.ctx.memory(|mem| mem.focused()) else {
+            return;
+        };
+        if self
+            .ctx
+            .read_response(id)
+            .is_some_and(|response| response.rect.contains(pos))
+        {
+            return;
+        }
+        self.ctx.memory_mut(|mem| mem.surrender_focus(id));
     }
 
     /// Alt+Delete / ⌥⌫. Extra modifiers are not ignored, unlike [`Self::take`].
@@ -1312,6 +1381,29 @@ fn render_nodes(
     }
 }
 
+/// Consume every matching key-down. Returns true only when one of them was
+/// the original press, not a key-repeat.
+pub(super) fn consume_initial_press(ctx: &egui::Context, shortcut: KeyboardShortcut) -> bool {
+    let mut fresh = false;
+    ctx.input_mut(|input| {
+        input.events.retain(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if *key == shortcut.logical_key && modifiers.matches_logically(shortcut.modifiers) =>
+            {
+                fresh |= !*repeat;
+                false
+            }
+            _ => true,
+        });
+    });
+    fresh
+}
+
 pub(super) fn cmd(key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::COMMAND, key)
 }
@@ -1347,5 +1439,44 @@ pub(super) fn fullscreen_shortcut() -> KeyboardShortcut {
         KeyboardShortcut::new(Modifiers::CTRL | Modifiers::COMMAND, Key::F)
     } else {
         KeyboardShortcut::new(Modifiers::NONE, Key::F11)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::consume_initial_press;
+    use eframe::egui::{Context, Event, Key, KeyboardShortcut, Modifiers};
+
+    fn press(repeat: bool) -> Event {
+        Event::Key {
+            key: Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::COMMAND,
+        }
+    }
+
+    #[test]
+    fn ctrl_s_repeat_does_not_count_as_another_commit() {
+        let ctx = Context::default();
+        let shortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+        ctx.input_mut(|input| input.events.push(press(true)));
+        assert!(
+            !consume_initial_press(&ctx, shortcut),
+            "a repeated Ctrl+S counted as a new commit"
+        );
+        ctx.input_mut(|input| {
+            input.events.push(press(true));
+            input.events.push(press(false));
+        });
+        assert!(
+            consume_initial_press(&ctx, shortcut),
+            "the original Ctrl+S press was ignored"
+        );
+        assert!(
+            !consume_initial_press(&ctx, shortcut),
+            "Ctrl+S was still pending after it was handled"
+        );
     }
 }
