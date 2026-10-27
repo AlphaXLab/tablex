@@ -3505,17 +3505,13 @@ impl TableXApp {
                                 }
                             });
                             if filter.op.needs_value() {
-                                let value = ui.add(
-                                    egui::TextEdit::singleline(&mut filter.value)
-                                        .desired_width(160.0)
-                                        .hint_text("Value"),
-                                );
-                                // Single-line edits give up focus on Enter. That
-                                // is the Apply click, matching TablePlus.
-                                if table_sql::filter_value_enter_applies(
-                                    value.lost_focus(),
-                                    ui.input(|input| input.key_pressed(egui::Key::Enter)),
-                                ) {
+                                let value_id = ui.make_persistent_id((
+                                    "filter-value",
+                                    self.panes.active_id(),
+                                    tab_id,
+                                    row_index,
+                                ));
+                                if filter_value_editor(ui, value_id, &mut filter.value) {
                                     apply_filters = true;
                                 }
                             }
@@ -5467,6 +5463,27 @@ fn paint_footer_glyph(painter: &egui::Painter, rect: Rect, glyph: FooterGlyph, c
     }
 }
 
+/// Filter value field. Enter applies the row and leaves the caret here.
+fn filter_value_editor(ui: &mut egui::Ui, id: egui::Id, value: &mut String) -> bool {
+    let response = ui.add(
+        egui::TextEdit::singleline(value)
+            .id(id)
+            .desired_width(160.0)
+            .hint_text("Value")
+            // Default single-line behavior surrenders focus on Enter. TablePlus
+            // keeps the caret in the value so the next key does not hit the grid.
+            .return_key(None),
+    );
+    let apply = table_sql::filter_value_enter_applies(
+        response.has_focus(),
+        ui.input(|input| input.key_pressed(egui::Key::Enter)),
+    );
+    if apply {
+        response.request_focus();
+    }
+    apply
+}
+
 fn footer_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let pal = theme::palette(ui.visuals().dark_mode);
     let font = theme::ui(12.5);
@@ -6539,6 +6556,63 @@ fn paint_left_label(
 mod tests {
     use super::*;
     use tablex_core::Environment;
+
+    #[test]
+    fn enter_in_the_filter_value_keeps_focus() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("filter-value-focus");
+        let mut value = "london".to_string();
+        let screen = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 80.0),
+            )),
+            focused: true,
+            ..Default::default()
+        };
+
+        ctx.memory_mut(|mem| mem.request_focus(id));
+        let mut settle = |ui: &mut egui::Ui| {
+            assert!(!filter_value_editor(ui, id, &mut value));
+        };
+        let mut full = ctx.run_ui(screen.clone(), &mut settle);
+        full.textures_delta.clear();
+        assert_eq!(ctx.memory(|mem| mem.focused()), Some(id));
+
+        let mut enter = screen.clone();
+        enter.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut applied = false;
+        let mut on_enter = |ui: &mut egui::Ui| {
+            applied = filter_value_editor(ui, id, &mut value);
+        };
+        let mut full = ctx.run_ui(enter, &mut on_enter);
+        full.textures_delta.clear();
+        assert!(applied, "Enter should apply the filter");
+        assert_eq!(value, "london");
+        assert_eq!(
+            ctx.memory(|mem| mem.focused()),
+            Some(id),
+            "the filter value field should keep focus after Enter"
+        );
+        assert!(ctx.egui_wants_keyboard_input());
+
+        // The next keystroke still belongs to the field, not the grid.
+        let mut typed = screen.clone();
+        typed.events.push(egui::Event::Text("x".into()));
+        let mut follow = |ui: &mut egui::Ui| {
+            assert!(!filter_value_editor(ui, id, &mut value));
+        };
+        let mut full = ctx.run_ui(typed, &mut follow);
+        full.textures_delta.clear();
+        assert_eq!(value, "londonx");
+        assert_eq!(ctx.memory(|mem| mem.focused()), Some(id));
+    }
 
     #[test]
     fn field_editor_writes_the_opened_row_when_nothing_is_selected() {

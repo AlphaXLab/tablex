@@ -50,9 +50,13 @@ impl FilterOp {
     }
 }
 
-/// Enter in the filter value field applies the row, the same as the Apply button.
-pub(super) fn filter_value_enter_applies(lost_focus: bool, enter_pressed: bool) -> bool {
-    lost_focus && enter_pressed
+/// Enter in the focused filter value field applies the row, the same as Apply.
+///
+/// `active` means this field has the caret. The caller keeps that focus:
+/// a single-line edit would otherwise blur on Enter and the next key
+/// (typing, Ctrl/Cmd+A) would hit the grid.
+pub(super) fn filter_value_enter_applies(active: bool, enter_pressed: bool) -> bool {
+    active && enter_pressed
 }
 
 #[derive(Clone)]
@@ -811,6 +815,7 @@ mod tests {
         assert!(filter_value_enter_applies(true, true));
         assert!(!filter_value_enter_applies(true, false));
         assert!(!filter_value_enter_applies(false, true));
+        assert!(!filter_value_enter_applies(false, false));
     }
 
     #[test]
