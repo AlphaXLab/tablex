@@ -1145,9 +1145,51 @@ fn body_rows(
     pick
 }
 
+/// Which unmodified arrow the grid should apply when it owns the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GridArrow {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Next selected cell for an unmodified arrow.
+///
+/// A focused text field (the filter value, a cell editor, the SQL editor)
+/// keeps the key, so the selection stays put. With the keyboard free, Down/Up
+/// change the row and Left/Right change the column. The first arrow with no
+/// current cell lands on row 0, column 0.
+pub(crate) fn grid_arrow_target(
+    text_focused: bool,
+    current: Option<(usize, usize)>,
+    n_rows: usize,
+    n_cols: usize,
+    arrow: GridArrow,
+) -> Option<(usize, usize)> {
+    if text_focused {
+        return current;
+    }
+    if n_rows == 0 || n_cols == 0 {
+        return None;
+    }
+    let Some((row, col)) = current else {
+        return Some((0, 0));
+    };
+    let row = row.min(n_rows - 1);
+    let col = col.min(n_cols - 1);
+    let (row, col) = match arrow {
+        GridArrow::Up => (row.saturating_sub(1), col),
+        GridArrow::Down => ((row + 1).min(n_rows - 1), col),
+        GridArrow::Left => (row, col.saturating_sub(1)),
+        GridArrow::Right => (row, (col + 1).min(n_cols - 1)),
+    };
+    Some((row, col))
+}
+
 /// Drop keyboard focus so the next Space / Ctrl+Z reaches the grid instead of
 /// a text field or selectable label the pointer was in before the click.
-fn surrender_keyboard(ctx: &egui::Context) {
+pub(crate) fn surrender_keyboard(ctx: &egui::Context) {
     ctx.memory_mut(|mem| {
         if let Some(id) = mem.focused() {
             mem.surrender_focus(id);
@@ -1612,6 +1654,39 @@ fn paint_galley_in_row(
 mod tests {
     use super::*;
     use tablex_core::{CellValue, ColumnInfo, ResultSet};
+
+    #[test]
+    fn arrow_down_moves_the_selection_only_when_the_grid_has_the_keyboard() {
+        assert_eq!(
+            grid_arrow_target(true, Some((0, 0)), 4, 2, GridArrow::Down),
+            Some((0, 0)),
+            "a focused filter keeps the arrow"
+        );
+        assert_eq!(
+            grid_arrow_target(false, Some((0, 0)), 4, 2, GridArrow::Down),
+            Some((1, 0))
+        );
+        assert_eq!(
+            grid_arrow_target(false, Some((1, 0)), 4, 2, GridArrow::Up),
+            Some((0, 0))
+        );
+        assert_eq!(
+            grid_arrow_target(false, Some((1, 0)), 4, 2, GridArrow::Right),
+            Some((1, 1))
+        );
+        assert_eq!(
+            grid_arrow_target(false, Some((1, 1)), 4, 2, GridArrow::Left),
+            Some((1, 0))
+        );
+        assert_eq!(
+            grid_arrow_target(false, Some((3, 0)), 4, 2, GridArrow::Down),
+            Some((3, 0))
+        );
+        assert_eq!(
+            grid_arrow_target(false, None, 4, 2, GridArrow::Down),
+            Some((0, 0))
+        );
+    }
 
     fn sample_result(rows: usize, cols: usize) -> ResultSet {
         let columns = (0..cols)

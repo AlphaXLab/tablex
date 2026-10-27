@@ -5463,7 +5463,8 @@ fn paint_footer_glyph(painter: &egui::Painter, rect: Rect, glyph: FooterGlyph, c
     }
 }
 
-/// Filter value field. Enter applies the row and leaves the caret here.
+/// Filter value field. Enter applies the row and leaves the caret here
+/// until the user clicks somewhere else.
 fn filter_value_editor(ui: &mut egui::Ui, id: egui::Id, value: &mut String) -> bool {
     let response = ui.add(
         egui::TextEdit::singleline(value)
@@ -5472,16 +5473,32 @@ fn filter_value_editor(ui: &mut egui::Ui, id: egui::Id, value: &mut String) -> b
             .hint_text("Value")
             // Default single-line behavior surrenders focus on Enter. TablePlus
             // keeps the caret in the value so the next key does not hit the grid.
+            // Do not call `request_focus` here: that replaces the field's arrow
+            // and Escape filter with an empty one, so the next arrow moves focus
+            // onto chrome (and Space then toggles that control).
             .return_key(None),
     );
-    let apply = table_sql::filter_value_enter_applies(
+    // A click on the grid (or any other control) gives the grid the keyboard.
+    // This runs after the grid paints, so it still wins if an earlier widget
+    // left the caret here.
+    if pointer_click_outside(ui, response.rect) {
+        response.surrender_focus();
+        return false;
+    }
+    table_sql::filter_value_enter_applies(
         response.has_focus(),
         ui.input(|input| input.key_pressed(egui::Key::Enter)),
-    );
-    if apply {
-        response.request_focus();
-    }
-    apply
+    )
+}
+
+fn pointer_click_outside(ui: &egui::Ui, rect: egui::Rect) -> bool {
+    ui.input(|input| {
+        input.pointer.primary_clicked()
+            && input
+                .pointer
+                .interact_pos()
+                .is_some_and(|pos| !rect.contains(pos))
+    })
 }
 
 fn footer_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
@@ -6612,6 +6629,119 @@ mod tests {
         full.textures_delta.clear();
         assert_eq!(value, "londonx");
         assert_eq!(ctx.memory(|mem| mem.focused()), Some(id));
+    }
+
+    #[test]
+    fn filter_enter_then_grid_click_then_arrow_down_moves_selection() {
+        use crate::grid::{grid_arrow_target, surrender_keyboard, GridArrow};
+
+        fn key_down(key: egui::Key) -> egui::Event {
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }
+        }
+        fn pointer(pos: egui::Pos2, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("filter-then-grid");
+        let mut value = "london".to_string();
+        let screen = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 220.0),
+            )),
+            focused: true,
+            ..Default::default()
+        };
+
+        fn show(
+            ctx: &egui::Context,
+            input: egui::RawInput,
+            id: egui::Id,
+            value: &mut String,
+        ) -> egui::Rect {
+            let mut cell = egui::Rect::NOTHING;
+            let mut paint = |ui: &mut egui::Ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(220.0, 24.0), egui::Sense::CLICK);
+                cell = rect;
+                if response.clicked() {
+                    surrender_keyboard(ui.ctx());
+                }
+                let _ = filter_value_editor(ui, id, value);
+                // A leaked ArrowDown would land on this button instead of the grid.
+                let _ = ui.button("chrome");
+            };
+            let mut full = ctx.run_ui(input, &mut paint);
+            full.textures_delta.clear();
+            cell
+        }
+
+        ctx.memory_mut(|mem| mem.request_focus(id));
+        let cell = show(&ctx, screen.clone(), id, &mut value);
+        assert_eq!(ctx.memory(|mem| mem.focused()), Some(id));
+        assert!(cell.width() > 1.0);
+
+        let mut enter = screen.clone();
+        enter.events.push(key_down(egui::Key::Enter));
+        let _ = show(&ctx, enter, id, &mut value);
+        assert_eq!(value, "london");
+        assert_eq!(
+            ctx.memory(|mem| mem.focused()),
+            Some(id),
+            "Enter keeps the caret in the filter"
+        );
+        assert_eq!(
+            grid_arrow_target(true, Some((0, 0)), 4, 2, GridArrow::Down),
+            Some((0, 0))
+        );
+
+        let mut arrow = screen.clone();
+        arrow.events.push(key_down(egui::Key::ArrowDown));
+        let _ = show(&ctx, arrow, id, &mut value);
+        assert_eq!(
+            ctx.memory(|mem| mem.focused()),
+            Some(id),
+            "ArrowDown must stay in the filter until the user clicks the grid"
+        );
+
+        let at = cell.center();
+        let mut press = screen.clone();
+        press.events.push(egui::Event::PointerMoved(at));
+        press.events.push(pointer(at, true));
+        let _ = show(&ctx, press, id, &mut value);
+        let mut release = screen.clone();
+        release.events.push(egui::Event::PointerMoved(at));
+        release.events.push(pointer(at, false));
+        let _ = show(&ctx, release, id, &mut value);
+        assert_ne!(
+            ctx.memory(|mem| mem.focused()),
+            Some(id),
+            "a grid click releases the filter field"
+        );
+        assert!(!ctx.text_edit_focused());
+        assert_eq!(
+            grid_arrow_target(
+                ctx.text_edit_focused(),
+                Some((0, 0)),
+                4,
+                2,
+                GridArrow::Down
+            ),
+            Some((1, 0)),
+            "ArrowDown moves the selection after the grid click"
+        );
     }
 
     #[test]

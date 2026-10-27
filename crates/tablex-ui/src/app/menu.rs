@@ -574,6 +574,88 @@ impl TableXApp {
                 }
             }
         }
+        // After a grid click the filter field has released the keyboard.
+        // Unmodified arrows move the cell. They must not also walk focus onto
+        // a toolbar or footer button: Space would then hide that panel instead
+        // of toggling a boolean or Quick Look.
+        self.apply_grid_arrows();
+    }
+
+    fn apply_grid_arrows(&mut self) {
+        if self.ctx.text_edit_focused()
+            || egui::Popup::is_any_open(&self.ctx)
+            || self.grid_edit.is_some()
+            || self.field_editor.is_some()
+        {
+            return;
+        }
+        if self.open_anything.is_some()
+            || self.path_prompt.is_some()
+            || self.save_as_open
+            || self.export_dialog.is_some()
+            || self.settings_open
+            || self.destructive.is_some()
+            || self.clone_dialog.is_some()
+            || self.dump_import.is_some()
+        {
+            return;
+        }
+        if self.screen != Screen::Workspace {
+            return;
+        }
+        let Some(index) = self.active_table_index() else {
+            return;
+        };
+        let Some((n_rows, n_cols)) = table_grid_shape(&self.tabs[index]) else {
+            return;
+        };
+        let arrow = if self.take_plain(Key::ArrowDown) {
+            Some(crate::grid::GridArrow::Down)
+        } else if self.take_plain(Key::ArrowUp) {
+            Some(crate::grid::GridArrow::Up)
+        } else if self.take_plain(Key::ArrowRight) {
+            Some(crate::grid::GridArrow::Right)
+        } else if self.take_plain(Key::ArrowLeft) {
+            Some(crate::grid::GridArrow::Left)
+        } else {
+            None
+        };
+        let Some(arrow) = arrow else {
+            return;
+        };
+        // begin_pass already recorded this arrow as "move focus to the next
+        // widget". Cancel that so the key only changes the selection.
+        self.ctx
+            .memory_mut(|mem| mem.move_focus(egui::FocusDirection::None));
+        let tab_id = self.tabs[index].id;
+        let current = self
+            .encoding_focus
+            .and_then(|(id, row, col)| (id == tab_id).then_some((row, col)))
+            .or_else(|| {
+                self.selected_rows
+                    .get(&tab_id)
+                    .and_then(|rows| rows.first().copied())
+                    .map(|row| (row, 0))
+            });
+        let Some((row, col)) =
+            crate::grid::grid_arrow_target(false, current, n_rows, n_cols, arrow)
+        else {
+            return;
+        };
+        self.encoding_focus = Some((tab_id, row, col));
+        self.selected_rows.insert(tab_id, vec![row]);
+        self.selection_anchor.insert(tab_id, row);
+    }
+
+    /// Unmodified key press. Extra Shift or Alt must not count: those belong
+    /// to text selection and to the more specific shortcuts checked above.
+    fn take_plain(&mut self, key: Key) -> bool {
+        let hit = self.ctx.input(|input| !input.modifiers.any() && input.key_pressed(key));
+        if hit {
+            self.ctx
+                .input_mut(|input| input.consume_key(Modifiers::NONE, key));
+        }
+        hit
     }
 
     fn take(&mut self, shortcut: KeyboardShortcut) -> bool {
@@ -1441,6 +1523,19 @@ impl TableXApp {
         let index = self.active_index()?;
         (self.tabs[index].kind == TabKind::Query).then_some(index)
     }
+}
+
+fn table_grid_shape(tab: &super::Tab) -> Option<(usize, usize)> {
+    let result = tab.result.as_ref()?;
+    let n_cols = result.columns.len();
+    if n_cols == 0 {
+        return None;
+    }
+    let mut n_rows = result.rows.len();
+    if tab.mode == super::TableMode::Data {
+        n_rows += tab.pending_inserts.len();
+    }
+    (n_rows > 0).then_some((n_rows, n_cols))
 }
 
 fn char_byte(text: &str, chars: usize) -> usize {
