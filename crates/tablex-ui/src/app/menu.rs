@@ -678,7 +678,7 @@ impl TableXApp {
             MenuAction::Close => self.close_file(),
             MenuAction::Undo => self.undo_pending_edits(),
             MenuAction::Redo => self.redo_pending_edits(),
-            MenuAction::Commit => self.commit_table_edits(),
+            MenuAction::Commit => self.commit_or_save_query(),
             MenuAction::Discard => self.discard_table_edits(),
             MenuAction::Preview => self.toggle_quick_look(),
             MenuAction::AddRow => self.stage_insert_row(),
@@ -824,6 +824,97 @@ impl TableXApp {
         }
     }
 
+    fn commit_or_save_query(&mut self) {
+        if let Some(index) = self.active_query_index() {
+            let path = self.tabs[index].file_path.clone();
+            if ctrl_s_writes_file(true, path.as_deref()) {
+                self.write_query_file(index, path.as_deref().unwrap_or(""));
+                return;
+            }
+        }
+        self.commit_table_edits();
+    }
+
+    fn write_query_file(&mut self, index: usize, path: &str) {
+        let sql = self.tabs.get(index).map(|tab| tab.sql.clone()).unwrap_or_default();
+        match std::fs::write(path, sql) {
+            Ok(()) => self.push_toast(format!("Saved {path}")),
+            Err(err) => self.push_toast(format!("Save failed: {err}")),
+        }
+    }
+
+    pub(super) fn take_modal_keys(&mut self) -> ModalConfirm {
+        let keys = ModalKeys {
+            path_prompt: self.path_prompt.is_some(),
+            save_as: self.save_as_open,
+            export: self.export_dialog.is_some(),
+            export_busy: self.export_dialog.as_ref().is_some_and(|dialog| dialog.busy),
+            escape: self.ctx.input(|input| input.key_pressed(Key::Escape)),
+            enter: self.ctx.input(|input| input.key_pressed(Key::Enter)),
+        };
+        let action = modal_key_action(keys);
+        if action.close_path_prompt {
+            consume_escape(&self.ctx);
+            self.path_prompt = None;
+        }
+        if action.close_save_as {
+            consume_escape(&self.ctx);
+            self.save_as_open = false;
+        }
+        if action.close_export {
+            consume_escape(&self.ctx);
+            self.export_dialog = None;
+        }
+        if action.confirm != ModalConfirm::None {
+            self.ctx
+                .input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+        }
+        action.confirm
+    }
+
+    pub(super) fn apply_modal_enter(&mut self, confirm: ModalConfirm) {
+        match confirm {
+            ModalConfirm::None => {}
+            ModalConfirm::SaveAs => {
+                if self.save_as_open {
+                    self.write_save_as();
+                }
+            }
+            ModalConfirm::Export => {
+                if self
+                    .export_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| !dialog.busy)
+                {
+                    self.begin_export();
+                }
+            }
+        }
+    }
+
+    pub(super) fn request_menu_dismiss(&mut self) {
+        self.dismiss_context_menus = true;
+    }
+
+    pub(super) fn dismiss_blocked_context_menus(&mut self) {
+        let close = context_menu_should_close(MenuDismiss {
+            path_prompt: self.path_prompt.is_some(),
+            save_as: self.save_as_open,
+            export: self.export_dialog.is_some(),
+            sql_dump: self.dump_import.is_some(),
+            settings: self.settings_open,
+            destructive: self.destructive.is_some(),
+            clone_dialog: self.clone_dialog.is_some(),
+            open_anything: self.open_anything.is_some(),
+            import_error: self.import_error_is_open(),
+            dismiss_requested: self.dismiss_context_menus,
+        });
+        if close {
+            egui::Popup::close_all(&self.ctx);
+            self.dismiss_context_menus = false;
+        }
+    }
+
     pub(super) fn open_save_as(&mut self) {
         let Some(index) = self.active_query_index() else {
             self.push_toast("Save As writes the SQL in the active query tab.");
@@ -894,6 +985,14 @@ impl TableXApp {
             self.push_toast("Choose a file path.");
             return;
         }
+        if let Some(name) = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+        {
+            self.tabs[index].title = name.to_string();
+        }
+        self.tabs[index].file_path = Some(path.clone());
         match std::fs::write(&path, sql) {
             Ok(()) => {
                 self.save_as_open = false;
@@ -1454,6 +1553,109 @@ pub(super) fn consume_escape(ctx: &egui::Context) -> bool {
     ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
 }
 
+/// What Enter should do after the dialog's text fields have accepted this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ModalConfirm {
+    None,
+    SaveAs,
+    Export,
+}
+
+/// Which dialog layer is up. The path prompt sits on top of Export and Save As.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ModalKeys {
+    pub path_prompt: bool,
+    pub save_as: bool,
+    pub export: bool,
+    pub export_busy: bool,
+    pub escape: bool,
+    pub enter: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct ModalKeyAction {
+    pub close_path_prompt: bool,
+    pub close_save_as: bool,
+    pub close_export: bool,
+    pub confirm: ModalConfirm,
+}
+
+/// Enter confirms the top dialog. Escape closes it and does not also confirm.
+/// A path prompt on top of Export or Save As keeps Enter for itself.
+pub(super) fn modal_key_action(keys: ModalKeys) -> ModalKeyAction {
+    if keys.path_prompt {
+        return ModalKeyAction {
+            close_path_prompt: keys.escape,
+            close_save_as: false,
+            close_export: false,
+            confirm: ModalConfirm::None,
+        };
+    }
+    if keys.save_as {
+        return ModalKeyAction {
+            close_path_prompt: false,
+            close_save_as: keys.escape,
+            close_export: false,
+            confirm: if !keys.escape && keys.enter {
+                ModalConfirm::SaveAs
+            } else {
+                ModalConfirm::None
+            },
+        };
+    }
+    if keys.export {
+        return ModalKeyAction {
+            close_path_prompt: false,
+            close_save_as: false,
+            close_export: keys.escape,
+            confirm: if !keys.escape && !keys.export_busy && keys.enter {
+                ModalConfirm::Export
+            } else {
+                ModalConfirm::None
+            },
+        };
+    }
+    ModalKeyAction {
+        close_path_prompt: false,
+        close_save_as: false,
+        close_export: false,
+        confirm: ModalConfirm::None,
+    }
+}
+
+/// A context menu should not stay painted across a modal or a finished import.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MenuDismiss {
+    pub path_prompt: bool,
+    pub save_as: bool,
+    pub export: bool,
+    pub sql_dump: bool,
+    pub settings: bool,
+    pub destructive: bool,
+    pub clone_dialog: bool,
+    pub open_anything: bool,
+    pub import_error: bool,
+    pub dismiss_requested: bool,
+}
+
+pub(super) fn context_menu_should_close(layer: MenuDismiss) -> bool {
+    layer.path_prompt
+        || layer.save_as
+        || layer.export
+        || layer.sql_dump
+        || layer.settings
+        || layer.destructive
+        || layer.clone_dialog
+        || layer.open_anything
+        || layer.import_error
+        || layer.dismiss_requested
+}
+
+/// Ctrl/Cmd+S writes a script that has a path. Anything else stays a table commit.
+pub(super) fn ctrl_s_writes_file(query_tab: bool, file_path: Option<&str>) -> bool {
+    query_tab && file_path.is_some_and(|path| !path.trim().is_empty())
+}
+
 pub(super) fn fullscreen_shortcut() -> KeyboardShortcut {
     if cfg!(target_os = "macos") {
         KeyboardShortcut::new(Modifiers::CTRL | Modifiers::COMMAND, Key::F)
@@ -1464,7 +1666,10 @@ pub(super) fn fullscreen_shortcut() -> KeyboardShortcut {
 
 #[cfg(test)]
 mod tests {
-    use super::consume_initial_press;
+    use super::{
+        consume_initial_press, context_menu_should_close, ctrl_s_writes_file, modal_key_action,
+        MenuDismiss, ModalConfirm, ModalKeys,
+    };
     use eframe::egui::{Context, Event, Key, KeyboardShortcut, Modifiers};
 
     fn press(repeat: bool) -> Event {
@@ -1498,5 +1703,118 @@ mod tests {
             !consume_initial_press(&ctx, shortcut),
             "Ctrl+S was still pending after it was handled"
         );
+    }
+
+    #[test]
+    fn enter_confirms_export_and_save_as_and_escape_closes_them() {
+        let save = modal_key_action(ModalKeys {
+            path_prompt: false,
+            save_as: true,
+            export: false,
+            export_busy: false,
+            escape: false,
+            enter: true,
+        });
+        assert_eq!(save.confirm, ModalConfirm::SaveAs);
+        assert!(!save.close_save_as);
+        let save_escape = modal_key_action(ModalKeys {
+            path_prompt: false,
+            save_as: true,
+            export: true,
+            export_busy: false,
+            escape: true,
+            enter: true,
+        });
+        assert!(save_escape.close_save_as);
+        assert_eq!(save_escape.confirm, ModalConfirm::None);
+        assert!(!save_escape.close_export);
+        let export = modal_key_action(ModalKeys {
+            path_prompt: false,
+            save_as: false,
+            export: true,
+            export_busy: false,
+            escape: false,
+            enter: true,
+        });
+        assert_eq!(export.confirm, ModalConfirm::Export);
+        let busy = modal_key_action(ModalKeys {
+            path_prompt: false,
+            save_as: false,
+            export: true,
+            export_busy: true,
+            escape: false,
+            enter: true,
+        });
+        assert_eq!(busy.confirm, ModalConfirm::None);
+        let export_escape = modal_key_action(ModalKeys {
+            path_prompt: false,
+            save_as: false,
+            export: true,
+            export_busy: true,
+            escape: true,
+            enter: false,
+        });
+        assert!(export_escape.close_export);
+        let prompt = modal_key_action(ModalKeys {
+            path_prompt: true,
+            save_as: true,
+            export: true,
+            export_busy: false,
+            escape: false,
+            enter: true,
+        });
+        assert_eq!(prompt.confirm, ModalConfirm::None);
+        assert!(!prompt.close_save_as);
+        let prompt_escape = modal_key_action(ModalKeys {
+            path_prompt: true,
+            save_as: true,
+            export: false,
+            export_busy: false,
+            escape: true,
+            enter: false,
+        });
+        assert!(prompt_escape.close_path_prompt);
+        assert!(!prompt_escape.close_save_as);
+    }
+
+    #[test]
+    fn a_modal_or_finished_import_closes_context_menus() {
+        let clear = MenuDismiss {
+            path_prompt: false,
+            save_as: false,
+            export: false,
+            sql_dump: false,
+            settings: false,
+            destructive: false,
+            clone_dialog: false,
+            open_anything: false,
+            import_error: false,
+            dismiss_requested: false,
+        };
+        assert!(!context_menu_should_close(clear));
+        assert!(context_menu_should_close(MenuDismiss {
+            sql_dump: true,
+            ..clear
+        }));
+        assert!(context_menu_should_close(MenuDismiss {
+            dismiss_requested: true,
+            ..clear
+        }));
+        assert!(context_menu_should_close(MenuDismiss {
+            export: true,
+            ..clear
+        }));
+        assert!(context_menu_should_close(MenuDismiss {
+            save_as: true,
+            ..clear
+        }));
+    }
+
+    #[test]
+    fn ctrl_s_writes_a_bound_sql_script() {
+        assert!(ctrl_s_writes_file(true, Some("/tmp/o.sql")));
+        assert!(!ctrl_s_writes_file(true, None));
+        assert!(!ctrl_s_writes_file(true, Some("  ")));
+        assert!(!ctrl_s_writes_file(false, Some("/tmp/o.sql")));
     }
 }

@@ -73,7 +73,7 @@ impl PathPurpose {
             Self::SslCert => "Client certificate",
             Self::SslKey => "Client key",
             Self::SshKey => "SSH private key",
-            Self::OpenSqlite => "Open SQLite database",
+            Self::OpenSqlite => "Open",
             Self::Backup { .. } => "Backup SQLite database",
             Self::Restore { .. } => "Restore SQLite database",
         }
@@ -349,10 +349,67 @@ impl TableXApp {
             PathPurpose::SslCert => self.form.ssl_cert = path.display().to_string(),
             PathPurpose::SslKey => self.form.ssl_key = path.display().to_string(),
             PathPurpose::SshKey => self.form.ssh_private_key = path.display().to_string(),
-            PathPurpose::OpenSqlite => self.open_sqlite_file(path),
+            PathPurpose::OpenSqlite => self.open_picked_file(path),
             PathPurpose::Backup { id } => self.copy_sqlite_backup(id, &path, true),
             PathPurpose::Restore { id } => self.copy_sqlite_backup(id, &path, false),
         }
+    }
+
+    fn open_picked_file(&mut self, path: PathBuf) {
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase());
+        let header = if matches!(
+            extension.as_deref(),
+            Some("sql" | "txt" | "db" | "sqlite" | "sqlite3")
+        ) {
+            Vec::new()
+        } else {
+            read_prefix(&path, 16)
+        };
+        match classify_open_file(extension.as_deref(), &header) {
+            OpenedFile::SqlScript => self.open_sql_script(path),
+            OpenedFile::SqliteDatabase => self.open_sqlite_file(path),
+            OpenedFile::Unsupported => self.push_toast(
+                "Open a SQLite database (.db, .sqlite, .sqlite3) or a SQL script (.sql, .txt).",
+            ),
+        }
+    }
+
+    fn open_sql_script(&mut self, path: PathBuf) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.push_toast(format!("Could not read the file: {err}"));
+                return;
+            }
+        };
+        let path_text = path.display().to_string();
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.file_path.as_deref() == Some(path_text.as_str()))
+        {
+            self.active_tab = index;
+            self.screen = super::Screen::Workspace;
+            self.request_menu_dismiss();
+            return;
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("SQL");
+        self.new_query();
+        if let Some(tab) = self.tabs.last_mut() {
+            tab.title = name.to_string();
+            tab.sql = text;
+            tab.file_path = Some(path_text.clone());
+            tab.cursor = 0;
+        }
+        self.screen = super::Screen::Workspace;
+        self.request_menu_dismiss();
+        self.push_toast(format!("Opened {path_text}"));
     }
 
     fn open_sqlite_file(&mut self, path: PathBuf) {
@@ -422,6 +479,42 @@ impl TableXApp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum OpenedFile {
+    SqliteDatabase,
+    SqlScript,
+    Unsupported,
+}
+
+/// `.sql` and `.txt` open in the SQL editor. `.db` / `.sqlite` / `.sqlite3`,
+/// or any other file that starts with the SQLite header, opens as a connection.
+pub(super) fn classify_open_file(extension: Option<&str>, header: &[u8]) -> OpenedFile {
+    let ext = extension.unwrap_or("");
+    if ext == "sql" || ext == "txt" {
+        return OpenedFile::SqlScript;
+    }
+    if matches!(ext, "db" | "sqlite" | "sqlite3") || has_sqlite_header(header) {
+        return OpenedFile::SqliteDatabase;
+    }
+    OpenedFile::Unsupported
+}
+
+pub(super) fn has_sqlite_header(header: &[u8]) -> bool {
+    const MAGIC: &[u8] = b"SQLite format 3";
+    header.len() >= MAGIC.len() && &header[..MAGIC.len()] == MAGIC
+}
+
+fn read_prefix(path: &Path, len: usize) -> Vec<u8> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return Vec::new(),
+    };
+    let mut buf = vec![0u8; len];
+    let read = std::io::Read::read(&mut file, &mut buf).unwrap_or(0);
+    buf.truncate(read);
+    buf
+}
+
 fn check_path(purpose: &PathPurpose, path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() || path.display().to_string().trim().is_empty() {
         return Err("Choose a file path.".into());
@@ -472,6 +565,40 @@ fn export_ext(format: super::ExportFileKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_and_text_files_are_scripts_and_sqlite_files_are_databases() {
+        assert_eq!(
+            classify_open_file(Some("sql"), b"select 1"),
+            OpenedFile::SqlScript
+        );
+        assert_eq!(
+            classify_open_file(Some("txt"), b"SQLite format 3\0"),
+            OpenedFile::SqlScript
+        );
+        assert_eq!(
+            classify_open_file(Some("db"), b""),
+            OpenedFile::SqliteDatabase
+        );
+        assert_eq!(
+            classify_open_file(Some("sqlite"), b"not a database"),
+            OpenedFile::SqliteDatabase
+        );
+        assert_eq!(
+            classify_open_file(Some("sqlite3"), b""),
+            OpenedFile::SqliteDatabase
+        );
+        assert_eq!(
+            classify_open_file(None, b"SQLite format 3\0"),
+            OpenedFile::SqliteDatabase
+        );
+        assert_eq!(
+            classify_open_file(Some("csv"), b"a,b\n"),
+            OpenedFile::Unsupported
+        );
+        assert!(has_sqlite_header(b"SQLite format 3\0"));
+        assert!(!has_sqlite_header(b"SQLite format"));
+    }
 
     #[test]
     fn tilde_and_relative_paths_become_absolute() {

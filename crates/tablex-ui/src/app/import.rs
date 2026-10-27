@@ -1744,6 +1744,10 @@ impl TableXApp {
         }
     }
 
+    pub(super) fn import_error_is_open(&self) -> bool {
+        self.import.error_dialog.is_some()
+    }
+
     fn dismiss_import_error(&mut self) {
         self.import.error_dialog = None;
         self.import.error_dialog_block = true;

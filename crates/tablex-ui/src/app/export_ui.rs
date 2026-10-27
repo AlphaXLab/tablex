@@ -641,6 +641,7 @@ impl TableXApp {
         );
         let wrapped = !dump_manages_transaction(&pieces);
         let first = pieces[0].sql.clone();
+        self.request_menu_dismiss();
         self.dump_import = Some(DumpImport {
             connection_id,
             path: name,
@@ -753,6 +754,7 @@ impl TableXApp {
     }
 
     fn dismiss_dump_dialog(&mut self) {
+        self.request_menu_dismiss();
         let clear = {
             let Some(dump) = &mut self.dump_import else {
                 return;
@@ -824,6 +826,7 @@ impl TableXApp {
                 if !already {
                     self.push_toast("Import stopped.");
                 }
+                self.request_menu_dismiss();
                 return;
             }
             if let Some(dump) = &mut self.dump_import {
@@ -832,6 +835,7 @@ impl TableXApp {
             }
             self.dump_send("ROLLBACK");
             self.push_toast("Import stopped.");
+            self.request_menu_dismiss();
             return;
         }
         match phase {
@@ -915,8 +919,11 @@ impl TableXApp {
                     .is_some_and(|dump| dump.cancel && dump.error.is_none());
                 if cancelled {
                     self.finish_dump_cancelled(connection_id);
-                } else if let Some(dump) = &mut self.dump_import {
-                    dump.phase = DumpPhase::Failed;
+                } else if self.dump_import.is_some() {
+                    if let Some(dump) = &mut self.dump_import {
+                        dump.phase = DumpPhase::Failed;
+                    }
+                    self.request_menu_dismiss();
                 }
             }
             DumpPhase::Failed | DumpPhase::Done => {}
@@ -934,6 +941,7 @@ impl TableXApp {
             &format!("-- imported {count} statements from {name}"),
         );
         self.refresh_connection_schemas(connection_id);
+        self.request_menu_dismiss();
         if self.e2e_mode.is_some() {
             if let Some(dump) = self.dump_import.as_mut() {
                 dump.phase = DumpPhase::Done;
@@ -948,6 +956,7 @@ impl TableXApp {
 
     fn finish_dump_cancelled(&mut self, connection_id: uuid::Uuid) {
         self.log_on_connection(connection_id, "-- import cancelled");
+        self.request_menu_dismiss();
         self.dump_import = None;
         self.push_toast("Import cancelled.");
     }

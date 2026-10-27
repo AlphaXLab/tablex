@@ -207,6 +207,9 @@ pub struct TableXApp {
     settings_open: bool,
     save_as_open: bool,
     save_as_path: String,
+    /// Close leftover context menus on the next frame. Set when an import starts
+    /// or finishes in the same pass that clears the modal.
+    dismiss_context_menus: bool,
     nav_back: Vec<NavPlace>,
     nav_forward: Vec<NavPlace>,
     nav_suppress: bool,
@@ -458,6 +461,8 @@ struct Tab {
     elapsed_ms: Option<u128>,
     /// Character offset of the caret in a SQL editor tab.
     cursor: usize,
+    /// Path of a script opened from disk, or saved with Save As. Ctrl/Cmd+S writes here.
+    file_path: Option<String>,
     /// `None` means the query runs without a row cap ("No limit").
     row_limit: Option<u64>,
     /// Statements for this tab. Query tabs log what they run. Table tabs log the SQL that loaded the grid.
@@ -824,6 +829,7 @@ impl TableXApp {
             settings_open: false,
             save_as_open: false,
             save_as_path: String::new(),
+            dismiss_context_menus: false,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             nav_suppress: false,
@@ -1886,6 +1892,7 @@ impl TableXApp {
             message: String::new(),
             elapsed_ms: None,
             cursor: 0,
+            file_path: None,
             row_limit: None,
             log: Vec::new(),
             count_request: 0,
@@ -1943,6 +1950,7 @@ impl TableXApp {
             message: String::new(),
             elapsed_ms: None,
             cursor: 0,
+            file_path: None,
             row_limit: None,
             log: Vec::new(),
             count_request: 0,
@@ -2012,6 +2020,7 @@ impl TableXApp {
             message: String::new(),
             elapsed_ms: None,
             cursor: 0,
+            file_path: None,
             row_limit: None,
             log: Vec::new(),
             count_request: 0,
@@ -3232,9 +3241,6 @@ impl TableXApp {
 impl eframe::App for TableXApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.ctx = ui.ctx().clone();
-        if self.path_prompt.is_some() && menu::consume_escape(&self.ctx) {
-            self.path_prompt = None;
-        }
         self.sample_frame_time();
         self.poll();
         self.finish_pending_restore();
@@ -3245,6 +3251,10 @@ impl eframe::App for TableXApp {
         }
         self.ctx.set_zoom_factor(self.ui_zoom);
         self.pasted_this_frame = false;
+        // A modal owns Escape and Enter before the sidebar, a leftover context
+        // menu, or a text field can spend the key.
+        self.dismiss_blocked_context_menus();
+        let modal_enter = self.take_modal_keys();
         self.handle_menu_shortcuts();
         self.cut_from_platform();
         self.copy_from_platform();
@@ -3259,6 +3269,8 @@ impl eframe::App for TableXApp {
         }
         self.paint_drop_overlay(ui);
         self.overlays();
+        self.apply_modal_enter(modal_enter);
+        self.dismiss_blocked_context_menus();
         self.apply_deferred_history();
         self.paint_toast();
         self.paint_frame_time(ui);
