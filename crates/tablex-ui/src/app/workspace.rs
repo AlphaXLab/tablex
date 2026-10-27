@@ -1464,10 +1464,25 @@ impl TableXApp {
                 }
             });
         // egui applies `stick_to_bottom` in `ScrollArea::end`, after this
-        // frame already painted the old offset. One more frame shows the
-        // newest statement without waiting for the pointer to move. A log
-        // the user has scrolled up does not move, so this does not re-stick it.
-        if (output.state.clamped_offset().y - offset_before).abs() > 0.5 {
+        // frame already painted the old offset. When a new statement grows
+        // the log and that moves the stuck offset, one more frame shows the
+        // newest line while the pointer stays still. A log the user has
+        // scrolled up does not move, so it is left where they put it.
+        // Remember the height we already followed. Pixel-sized wrap changes
+        // must not schedule a frame every frame.
+        let after_y = output.state.clamped_offset().y;
+        let content_h = output.content_size.y;
+        let moved = (after_y - offset_before).abs() > 0.5;
+        let mark_id = scroll_id.with("follow-bottom");
+        let seen = ui
+            .ctx()
+            .data(|data| data.get_temp::<f32>(mark_id).unwrap_or(0.0));
+        if seen - content_h > 40.0 {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(mark_id, content_h));
+        } else if moved && content_h > seen + 0.5 {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(mark_id, content_h));
             ui.ctx().request_repaint();
         }
 
