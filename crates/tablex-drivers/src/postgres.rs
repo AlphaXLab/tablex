@@ -243,6 +243,17 @@ impl DatabaseSession for PostgresSession {
         Ok(outcome)
     }
 
+    fn connection_prelude(&self) -> Option<String> {
+        let schema = self
+            .search_path
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()?;
+        tablex_core::session_schema_sql(EngineKind::Postgres, &schema)
+            .ok()
+            .flatten()
+    }
+
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
         let schema = self
             .search_path

@@ -78,6 +78,15 @@ pub trait DatabaseSession: Send + Sync {
     /// Start a transaction on a single connection.
     async fn begin(&self) -> Result<Box<dyn ImportTxn>>;
 
+    /// SQL that has to run on the same connection as later statements.
+    ///
+    /// Postgres `SET search_path` and MySQL `USE` stick to one pooled
+    /// connection. A transaction opened with [`begin`](Self::begin) runs them
+    /// once so the statements inside it see the sidebar schema.
+    fn connection_prelude(&self) -> Option<String> {
+        None
+    }
+
     /// Stream `sql` in batches. Callers must not assume a row cap.
     async fn query_batches(&self, sql: &str, batch_rows: u64) -> Result<Box<dyn BatchCursor>>;
 }

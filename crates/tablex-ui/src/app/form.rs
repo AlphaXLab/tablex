@@ -32,6 +32,10 @@ impl TableXApp {
         self.show_settings_dialog();
         self.show_save_as_dialog();
         if self.show_form {
+            if super::menu::consume_escape(&self.ctx) {
+                self.show_form = false;
+                return;
+            }
             let mut open = true;
             let ctx = self.ctx.clone();
             let title = format!("{} Connection", self.form.engine.label());
@@ -62,6 +66,10 @@ impl TableXApp {
             }
         }
         if let Some(id) = self.confirm_delete {
+            if super::menu::consume_escape(&self.ctx) {
+                self.confirm_delete = None;
+                return;
+            }
             let name = self
                 .store
                 .get(id)

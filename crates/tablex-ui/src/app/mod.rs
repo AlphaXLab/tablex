@@ -529,6 +529,9 @@ impl Default for TableMeta {
 #[derive(Clone)]
 struct FieldEditor {
     tab_id: u64,
+    /// Grid row the editor was opened on. Apply writes this row even when the
+    /// row is not selected.
+    row: usize,
     column: String,
     text: String,
     /// Title the window as the JSON editor. The body is the same field editor.
@@ -2598,6 +2601,10 @@ impl TableXApp {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
+        // An emptied pane must yield to its sibling before later shortcut code
+        // (or this same frame's paint) indexes `self.tabs`.
+        self.panes
+            .collapse_empty(&mut self.tabs, &mut self.active_tab);
     }
 
     fn commit_table_edits(&mut self) {
@@ -3234,6 +3241,7 @@ impl eframe::App for TableXApp {
         self.ctx.set_zoom_factor(self.ui_zoom);
         self.pasted_this_frame = false;
         self.handle_menu_shortcuts();
+        self.cut_from_platform();
         self.copy_from_platform();
         self.paste_from_platform();
         self.sync_selection();

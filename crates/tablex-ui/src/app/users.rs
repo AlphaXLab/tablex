@@ -437,6 +437,10 @@ impl TableXApp {
         if self.users.is_none() {
             return;
         }
+        if super::menu::consume_escape(&self.ctx) {
+            self.users = None;
+            return;
+        }
         let mut open = true;
         let mut refresh = false;
         let mut create = false;

@@ -265,6 +265,23 @@ impl TableXApp {
         );
     }
 
+    /// Ctrl/Cmd+X is delivered as `Event::Cut` and never reaches the shortcut map.
+    /// Text fields keep the cut. A table row selection is copied and staged for delete.
+    pub(super) fn cut_from_platform(&mut self) {
+        if self.ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let cut = self.ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Cut))
+        });
+        if cut {
+            self.cut_selection();
+        }
+    }
+
     /// Ctrl/Cmd+C is delivered as `Event::Copy` and never reaches the shortcut map.
     pub(super) fn copy_from_platform(&mut self) {
         if self.ctx.egui_wants_keyboard_input() {

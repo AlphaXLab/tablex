@@ -237,6 +237,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closing_the_live_pane_restores_the_sibling() {
+        let mut panes = PaneMemory::new();
+        let mut live = vec!["customers"];
+        let mut active = 0;
+        let index = panes.insert_after_active();
+        panes.focus(index, &mut live, &mut active);
+        live = vec!["orders"];
+        active = 0;
+        // Close the only tab in the active pane, the same state Ctrl+W leaves.
+        live.clear();
+        panes.collapse_empty(&mut live, &mut active);
+        assert_eq!(panes.len(), 1);
+        assert_eq!(live, vec!["customers"]);
+    }
+
+    #[test]
     fn split_focus_and_collapse_keep_each_panes_tabs() {
         let mut panes = PaneMemory::new();
         let mut live = vec!["customers", "orders"];

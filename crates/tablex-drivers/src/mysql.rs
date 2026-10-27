@@ -230,6 +230,17 @@ impl DatabaseSession for MysqlSession {
         Ok(outcome)
     }
 
+    fn connection_prelude(&self) -> Option<String> {
+        let database = self
+            .current_database
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()?;
+        tablex_core::session_schema_sql(EngineKind::Mysql, &database)
+            .ok()
+            .flatten()
+    }
+
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
         let database = self
             .current_database

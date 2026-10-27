@@ -15,3 +15,6 @@ connections.json
 *.db-wal
 *.db-shm
 dist/
+
+# QA screenshots and export samples. Kept with the agent, not in the repo.
+artifacts/

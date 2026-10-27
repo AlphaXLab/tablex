@@ -17,6 +17,25 @@ pub(super) enum PickKind {
     OpenAny,
 }
 
+/// `rfd` on Linux shells out to zenity and returns `None` both when the person
+/// cancels and when zenity is missing. Callers can toast this before opening.
+pub(super) fn picker_unavailable_message() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        let ready = Command::new("zenity")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !ready {
+            return Some("File dialogs need zenity, which is not installed.");
+        }
+    }
+    None
+}
+
 /// Multi-select files for the current source kind.
 ///
 /// `rfd` opens the native dialog on Windows as well as macOS and Linux, so

@@ -192,6 +192,10 @@ impl TableXApp {
         if self.export_dialog.is_none() {
             return;
         }
+        if super::menu::consume_escape(ctx) {
+            self.export_dialog = None;
+            return;
+        }
         let mut open = true;
         let mut close = false;
         let mut browse = false;

@@ -1408,6 +1408,9 @@ impl TableXApp {
                 .max_rect(body.shrink2(egui::vec2(10.0, 6.0)))
                 .layout(Layout::top_down(egui::Align::Min)),
         );
+        // Same as the grid: a wheel flick must not park the log in the empty
+        // rubber-band region, which hides every statement until you scroll back.
+        body_ui.spacing_mut().scroll.kinetic.rubber_band = false;
         let pane_id = self.panes.active_id();
         // Same id `ScrollArea` persists under, so we can see whether sticking
         // moved the offset after this frame's content was painted.
@@ -1865,6 +1868,7 @@ impl TableXApp {
             ValueMenuEntry::JsonEditor => {
                 self.field_editor = Some(super::FieldEditor {
                     tab_id,
+                    row: picker_row,
                     column: action.name,
                     text: action.draft,
                     json_editor: true,
@@ -1877,6 +1881,7 @@ impl TableXApp {
             ValueMenuEntry::OpenEditor => {
                 self.field_editor = Some(super::FieldEditor {
                     tab_id,
+                    row: picker_row,
                     column: action.name,
                     text: action.draft,
                     json_editor: false,
@@ -1939,6 +1944,7 @@ impl TableXApp {
                 if !column.is_empty() {
                     self.field_editor = Some(super::FieldEditor {
                         tab_id,
+                        row: action.row,
                         column,
                         text: action.text,
                         json_editor,
@@ -2296,11 +2302,12 @@ impl TableXApp {
             slot.text = text.clone();
         }
         if apply {
-            let rows = self
+            let selected = self
                 .selected_rows
                 .get(&editor.tab_id)
                 .cloned()
                 .unwrap_or_default();
+            let rows = field_editor_rows(editor.row, &selected);
             if let Some(index) = self.tabs.iter().position(|tab| tab.id == editor.tab_id) {
                 self.write_rows(
                     index,
@@ -3369,10 +3376,23 @@ impl TableXApp {
             });
         }
 
-        let can_prev = offset > 0;
-        let can_next = match row_total {
-            Some(total) => offset + (row_count as u64) < total,
-            None => row_count as u64 >= limit,
+        // Structure and Index grids are the definition rows, not the data page.
+        // Reusing the data-table total made "1-12 of 48 rows" on a 12-column table.
+        let data_page = mode == TableMode::Data;
+        let page_offset = if data_page { offset } else { 0 };
+        let page_total = if data_page {
+            row_total
+        } else {
+            Some(row_count as u64)
+        };
+        let can_prev = data_page && offset > 0;
+        let can_next = if data_page {
+            match row_total {
+                Some(total) => offset + (row_count as u64) < total,
+                None => row_count as u64 >= limit,
+            }
+        } else {
+            false
         };
         let mut go = false;
         let mut page_delta = 0i64;
@@ -3383,7 +3403,12 @@ impl TableXApp {
         let mut add_clicked = false;
         let mut commit_clicked = false;
         let mut discard_clicked = false;
-        let count = footer_status(new_sel.len(), offset, row_count, row_total);
+        let count = footer_status(
+            if data_page { new_sel.len() } else { 0 },
+            page_offset,
+            row_count,
+            page_total,
+        );
         {
             ui.painter()
                 .rect_filled(footer, CornerRadius::ZERO, pal.chrome);
@@ -4313,6 +4338,13 @@ impl TableXApp {
     }
 
     fn show_destructive_dialog(&mut self, ctx: &egui::Context) {
+        if self.destructive.is_none() {
+            return;
+        }
+        if super::menu::consume_escape(ctx) {
+            self.destructive = None;
+            return;
+        }
         let Some(action) = self.destructive.as_ref().map(|dialog| dialog.action) else {
             return;
         };
@@ -5782,6 +5814,16 @@ fn cell_overlay(
     (dirty, overlay)
 }
 
+/// Rows a field editor writes. The opened row is always written. A multi-row
+/// selection is used only when it already contains that row, same as the cell menu.
+fn field_editor_rows(opened: usize, selected: &[usize]) -> Vec<usize> {
+    if selected.contains(&opened) {
+        selected.to_vec()
+    } else {
+        vec![opened]
+    }
+}
+
 fn segmented(ui: &mut egui::Ui, current: SidebarTab) -> Option<SidebarTab> {
     let pal = theme::palette(ui.visuals().dark_mode);
     let tabs = [SidebarTab::Items, SidebarTab::Queries, SidebarTab::History];
@@ -6308,6 +6350,13 @@ fn paint_left_label(
 mod tests {
     use super::*;
     use tablex_core::Environment;
+
+    #[test]
+    fn field_editor_writes_the_opened_row_when_nothing_is_selected() {
+        assert_eq!(field_editor_rows(2, &[]), vec![2]);
+        assert_eq!(field_editor_rows(2, &[0, 1]), vec![2]);
+        assert_eq!(field_editor_rows(1, &[0, 1, 4]), vec![0, 1, 4]);
+    }
 
     #[test]
     fn pill_joins_engine_tls_user_database_and_table() {
