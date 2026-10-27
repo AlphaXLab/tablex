@@ -199,6 +199,10 @@ pub fn show_value_menu(ui: &mut egui::Ui, items: &[ValueMenuItem]) -> Option<Val
             picked = Some(ValueMenuEntry::Copy);
         }
     }
+    if picked.is_some() {
+        ui.close();
+    }
+    note_menu_pointer_click(ui);
     picked
 }
 
@@ -475,10 +479,68 @@ pub fn bool_menu_frame(style: &egui::Style) -> egui::Frame {
         .shadow(style.visuals.window_shadow)
 }
 
+/// Id set for one frame when a primary click lands inside an open value menu.
+/// The grid uses it so that click cannot also select the row underneath.
+pub fn value_menu_click_id() -> egui::Id {
+    egui::Id::unique("tablex-value-menu-pointer-click")
+}
+
+pub fn value_menu_pointer_click(ctx: &egui::Context) -> bool {
+    ctx.data(|data| {
+        data.get_temp(value_menu_click_id())
+            .unwrap_or(false)
+    })
+}
+
+pub fn clear_value_menu_pointer_click(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(value_menu_click_id(), false));
+}
+
+/// Clicks only. Menu rows must not take keyboard focus, or the first Escape
+/// is spent blurring the row and the menu stays up.
+fn menu_item_sense(enabled: bool) -> Sense {
+    if enabled {
+        Sense::CLICK
+    } else {
+        Sense::hover()
+    }
+}
+
+/// True when this frame's primary click is inside `rect`.
+///
+/// Widget `clicked()` uses the previous frame's hit test. A menu that just
+/// opened (egui's first pass is not interactable) misses that test and the
+/// click falls through to the grid. The pointer position is already on the row.
+fn pointer_chose_row(ui: &egui::Ui, rect: egui::Rect) -> bool {
+    ui.input(|input| {
+        if input
+            .pointer
+            .button_double_clicked(egui::PointerButton::Primary)
+        {
+            return false;
+        }
+        if !input.pointer.button_clicked(egui::PointerButton::Primary) {
+            return false;
+        }
+        input
+            .pointer
+            .interact_pos()
+            .is_some_and(|pos| rect.contains(pos))
+    })
+}
+
+fn note_menu_pointer_click(ui: &egui::Ui) {
+    let rect = ui.min_rect();
+    if pointer_chose_row(ui, rect) {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(value_menu_click_id(), true));
+    }
+}
+
 /// Paint the boolean dropdown. The current value is filled; hover moves the fill.
 pub fn show_bool_menu(ui: &mut egui::Ui, items: &[BoolMenuItem]) -> Option<ValueMenuEntry> {
-    // The menu rows are focusable. Consume Escape here and ask the popup to
-    // close so this press does not fall through to "clear focus" only.
+    // Consume Escape here and ask the popup to close so this press does not
+    // fall through to "clear focus" only.
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.close();
     }
@@ -499,12 +561,8 @@ pub fn show_bool_menu(ui: &mut egui::Ui, items: &[BoolMenuItem]) -> Option<Value
             continue;
         }
         let width = ui.available_width().max(BOOL_MENU_WIDTH - 16.0);
-        let sense = if item.enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), sense);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, 30.0), menu_item_sense(item.enabled));
         rows.push((rect, response, item));
     }
     // Resting state (pointer still on the cell chevron) highlights the current
@@ -533,10 +591,14 @@ pub fn show_bool_menu(ui: &mut egui::Ui, items: &[BoolMenuItem]) -> Option<Value
             theme::ui(13.0),
             color,
         );
-        if item.enabled && response.clicked() {
+        if item.enabled && (response.clicked() || pointer_chose_row(ui, rect)) {
             picked = Some(item.entry);
         }
     }
+    if picked.is_some() {
+        ui.close();
+    }
+    note_menu_pointer_click(ui);
     picked
 }
 
@@ -636,12 +698,8 @@ fn is_numeric(head: &str) -> bool {
 fn menu_row(ui: &mut egui::Ui, item: &ValueMenuItem) -> bool {
     let pal = theme::palette(ui.visuals().dark_mode);
     let width = ui.available_width().max(MENU_MIN_WIDTH - 24.0);
-    let sense = if item.enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), sense);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 26.0), menu_item_sense(item.enabled));
     let hot = item.enabled && response.hovered();
     if hot {
         ui.painter()
@@ -671,7 +729,7 @@ fn menu_row(ui: &mut egui::Ui, item: &ValueMenuItem) -> bool {
             hint,
         );
     }
-    item.enabled && response.clicked()
+    item.enabled && (response.clicked() || pointer_chose_row(ui, rect))
 }
 
 fn separator_row(ui: &mut egui::Ui) {

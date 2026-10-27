@@ -313,6 +313,11 @@ impl TableXApp {
 
     pub(super) fn handle_menu_shortcuts(&mut self) {
         let editing = self.ctx.egui_wants_keyboard_input();
+        // Any focused widget sets `editing`, including a selectable log label or
+        // a button. Undo must still run unless a text field has the caret —
+        // that field owns Ctrl+Z for its own buffer. Space still requires no
+        // focused widget, so a focused button keeps the key.
+        let typing = self.ctx.text_edit_focused();
         let workspace = self.screen == Screen::Workspace;
         let table = self.active_table_index();
         let query = self.active_query_index();
@@ -322,6 +327,13 @@ impl TableXApp {
         // clear the row selection, or discard staged changes.
         if egui::Popup::is_any_open(&self.ctx) && self.take(bare(Key::Escape)) {
             egui::Popup::close_all(&self.ctx);
+            // Blur whatever the double-click focused so this press is not
+            // spent only on clearing focus.
+            self.ctx.memory_mut(|mem| {
+                if let Some(id) = mem.focused() {
+                    mem.surrender_focus(id);
+                }
+            });
         }
 
         // More specific chords first. consume_shortcut ignores extra Shift and Alt.
@@ -344,12 +356,15 @@ impl TableXApp {
         // Shift/Alt chords are consumed even while typing so they do not fall through
         // to the plain command (extra Shift and Alt are ignored by matches_logically).
         // Redo: Shift+Cmd/Ctrl+Z everywhere; also Ctrl/Cmd+Y (common on Windows/Linux).
+        // Record the chord now and apply it after the grid. A Space toggle or
+        // menu pick in this same frame has not been pushed yet; undoing first
+        // reports "Nothing to undo." and leaves the amber edit in place.
         if self.take(cmd_shift(Key::Z)) || self.take(cmd(Key::Y)) {
-            if !editing {
-                self.apply_menu(MenuAction::Redo);
+            if !typing {
+                self.defer_redo = true;
             }
-        } else if !editing && self.take(cmd(Key::Z)) {
-            self.apply_menu(MenuAction::Undo);
+        } else if !typing && self.take(cmd(Key::Z)) {
+            self.defer_undo = true;
         }
         if self.take(cmd_shift(Key::P)) {
             if !editing {

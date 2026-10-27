@@ -176,6 +176,10 @@ pub struct TableXApp {
     /// Ctrl+Space was pressed this frame. The SQL editor consumes it on the
     /// next paint, including when the text widget does not yet report focus.
     complete_force: bool,
+    /// Ctrl+Z / Ctrl+Y pressed this frame. Applied after the grid so a Space
+    /// or menu pick in the same frame is already on the undo stack.
+    defer_undo: bool,
+    defer_redo: bool,
     column_cache: HashMap<Uuid, Vec<complete::CachedColumn>>,
     columns_requested: HashSet<Uuid>,
     settings_open: bool,
@@ -780,6 +784,8 @@ impl TableXApp {
             complete_index: 0,
             complete_dismissed: false,
             complete_force: false,
+            defer_undo: false,
+            defer_redo: false,
             column_cache: HashMap::new(),
             columns_requested: HashSet::new(),
             settings_open: false,
@@ -2724,6 +2730,20 @@ impl TableXApp {
             .unwrap_or(false)
     }
 
+    fn apply_deferred_history(&mut self) {
+        let redo = self.defer_redo;
+        let undo = self.defer_undo;
+        self.defer_redo = false;
+        self.defer_undo = false;
+        if redo {
+            self.redo_pending_edits();
+            self.ctx.request_repaint();
+        } else if undo {
+            self.undo_pending_edits();
+            self.ctx.request_repaint();
+        }
+    }
+
     fn undo_pending_edits(&mut self) {
         // Drop an in-progress cell editor without staging it; TextEdit undo
         // already owns Cmd/Ctrl+Z while a field has focus.
@@ -2935,6 +2955,7 @@ impl TableXApp {
             &self.tabs[index].pending_deletes,
             &self.tabs[index].pending_inserts,
         );
+        let pending_before = self.tabs[index].pending.clone();
         let base_rows: Vec<usize> = rows.iter().copied().filter(|row| *row < base).collect();
         let before = pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
         for &row in rows {
@@ -2985,11 +3006,23 @@ impl TableXApp {
                     .insert(column.to_string(), value.clone());
             }
         }
-        let after = pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
+        let mut after = pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
         let rows_after = pending_history::capture_rows(
             &self.tabs[index].pending_deletes,
             &self.tabs[index].pending_inserts,
         );
+        let mut before = before;
+        // A staged edit must be undoable even when the per-column snapshot
+        // compared equal. Record the real pending-map diff in that case.
+        if before == after
+            && rows_before == rows_after
+            && pending_before != self.tabs[index].pending
+        {
+            let (full_before, full_after) =
+                pending_history::map_diff(&pending_before, &self.tabs[index].pending);
+            before = full_before;
+            after = full_after;
+        }
         self.tabs[index]
             .pending_history
             .push(pending_history::PendingEdit {
@@ -3192,6 +3225,7 @@ impl eframe::App for TableXApp {
         }
         self.paint_drop_overlay(ui);
         self.overlays();
+        self.apply_deferred_history();
         self.paint_toast();
         self.paint_frame_time(ui);
         self.position_macos_traffic_lights(frame);
