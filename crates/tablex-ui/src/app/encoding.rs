@@ -289,7 +289,12 @@ impl TableXApp {
                     .width(220.0)
                     .show_ui(ui, |ui| {
                         for encoding in ViewEncoding::all() {
-                            ui.selectable_value(&mut chosen, encoding, encoding.label());
+                            crate::widgets::combo_select(
+                                ui,
+                                &mut chosen,
+                                encoding,
+                                encoding.label(),
+                            );
                         }
                     });
                 ui.add_space(8.0);
@@ -402,7 +407,10 @@ mod tests {
 
     #[test]
     fn utf16_and_bytea_hex() {
-        let le: Vec<u8> = "Ab".encode_utf16().flat_map(|unit| unit.to_le_bytes()).collect();
+        let le: Vec<u8> = "Ab"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
         assert_eq!(decode(ViewEncoding::Utf16Le, &le), "Ab");
         let raw = source_bytes("\\x6869");
         assert_eq!(raw, b"hi");

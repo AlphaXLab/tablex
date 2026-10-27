@@ -27,7 +27,9 @@ mod import_logic;
 mod menu;
 mod menu_model;
 mod native_menu;
+mod open_anything;
 mod panes;
+mod path_prompt;
 mod pending_history;
 mod query_pages;
 mod scripts;
@@ -109,6 +111,20 @@ pub struct TableXApp {
     ui_zoom: f32,
     /// Focus the Items search on the next frame.
     focus_item_search: bool,
+    /// Items search had keyboard focus last frame (Open Anything).
+    item_search_focused: bool,
+    /// Highlighted row in the filtered Items list while search is focused.
+    item_nav: usize,
+    /// Filtered row count from the previous frame, so Down stops on the last row.
+    item_nav_len: usize,
+    /// Filter text that `item_nav` belongs to. A new query jumps back to the first hit.
+    item_nav_query: String,
+    /// Scroll the highlighted Items row into view after an arrow key.
+    item_nav_follow: bool,
+    /// In-app path field used when the machine has no native file dialog.
+    path_prompt: Option<path_prompt::PathPrompt>,
+    /// Centered Ctrl/Cmd+P palette. Distinct from the sidebar item filter.
+    open_anything: Option<open_anything::OpenAnythingState>,
     fullscreen: bool,
     /// Short confirmation for toolbar actions. Empty when nothing should show.
     toast: String,
@@ -191,6 +207,9 @@ pub struct TableXApp {
     settings_open: bool,
     save_as_open: bool,
     save_as_path: String,
+    /// Close leftover context menus on the next frame. Set when an import starts
+    /// or finishes in the same pass that clears the modal.
+    dismiss_context_menus: bool,
     nav_back: Vec<NavPlace>,
     nav_forward: Vec<NavPlace>,
     nav_suppress: bool,
@@ -442,6 +461,8 @@ struct Tab {
     elapsed_ms: Option<u128>,
     /// Character offset of the caret in a SQL editor tab.
     cursor: usize,
+    /// Path of a script opened from disk, or saved with Save As. Ctrl/Cmd+S writes here.
+    file_path: Option<String>,
     /// `None` means the query runs without a row cap ("No limit").
     row_limit: Option<u64>,
     /// Statements for this tab. Query tabs log what they run. Table tabs log the SQL that loaded the grid.
@@ -738,6 +759,13 @@ impl TableXApp {
             show_results: true,
             ui_zoom: 1.0,
             focus_item_search: false,
+            item_search_focused: false,
+            item_nav: 0,
+            item_nav_len: 0,
+            item_nav_query: String::new(),
+            item_nav_follow: false,
+            path_prompt: None,
+            open_anything: None,
             fullscreen: false,
             toast: String::new(),
             toast_until: 0.0,
@@ -801,6 +829,7 @@ impl TableXApp {
             settings_open: false,
             save_as_open: false,
             save_as_path: String::new(),
+            dismiss_context_menus: false,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             nav_suppress: false,
@@ -1780,53 +1809,36 @@ impl TableXApp {
 
     fn backup_selected(&mut self) {
         let Some(id) = self.focus_id() else {
-            self.status = "Select a connection to back up".into();
+            self.push_toast("Select a connection to back up.");
             return;
         };
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
         if config.engine != EngineKind::Sqlite {
-            self.status = "Server dumps aren't in this version yet.".into();
+            self.push_toast("Server dumps aren't in this version yet.");
             return;
         }
-        let src = Path::new(&config.file_path);
-        if !src.is_file() {
-            self.status = "SQLite file was not found".into();
+        if !Path::new(&config.file_path).is_file() {
+            self.push_toast("SQLite file was not found.");
             return;
         }
-        let dest = format!("{}.bak", config.file_path);
-        match std::fs::copy(src, &dest) {
-            Ok(bytes) => self.status = format!("Backed up {bytes} bytes to {dest}"),
-            Err(err) => self.status = format!("Backup failed: {err}"),
-        }
+        self.prompt_for(path_prompt::PathPurpose::Backup { id });
     }
 
     fn restore_selected(&mut self) {
         let Some(id) = self.focus_id() else {
-            self.status = "Select a connection to restore".into();
+            self.push_toast("Select a connection to restore.");
             return;
         };
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
         if config.engine != EngineKind::Sqlite {
-            self.status = "Server dumps aren't in this version yet.".into();
+            self.push_toast("Server dumps aren't in this version yet.");
             return;
         }
-        let bak = format!("{}.bak", config.file_path);
-        if !Path::new(&bak).is_file() {
-            self.status = format!("No backup file at {bak}");
-            return;
-        }
-        self.disconnect_id(id);
-        self.live.remove(&id);
-        match std::fs::copy(&bak, &config.file_path) {
-            Ok(_) => {
-                self.status = format!("Restored from {bak}. Connect again to open it.");
-            }
-            Err(err) => self.status = format!("Restore failed: {err}"),
-        }
+        self.prompt_for(path_prompt::PathPurpose::Restore { id });
     }
 
     fn open_table(&mut self, connection_id: Uuid, schema: &str, table: &str) {
@@ -1880,6 +1892,7 @@ impl TableXApp {
             message: String::new(),
             elapsed_ms: None,
             cursor: 0,
+            file_path: None,
             row_limit: None,
             log: Vec::new(),
             count_request: 0,
@@ -1937,6 +1950,7 @@ impl TableXApp {
             message: String::new(),
             elapsed_ms: None,
             cursor: 0,
+            file_path: None,
             row_limit: None,
             log: Vec::new(),
             count_request: 0,
@@ -2006,6 +2020,7 @@ impl TableXApp {
             message: String::new(),
             elapsed_ms: None,
             cursor: 0,
+            file_path: None,
             row_limit: None,
             log: Vec::new(),
             count_request: 0,
@@ -2926,12 +2941,7 @@ impl TableXApp {
                 .unwrap_or(CellValue::Null);
             crate::value_menu::cell_matches_bool(&cell, true)
         };
-        self.write_cell(
-            tab_id,
-            row,
-            column,
-            table_sql::PendingValue::Bool(!current),
-        );
+        self.write_cell(tab_id, row, column, table_sql::PendingValue::Bool(!current));
         true
     }
 
@@ -3034,7 +3044,8 @@ impl TableXApp {
                     .insert(column.to_string(), value.clone());
             }
         }
-        let mut after = pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
+        let mut after =
+            pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
         let rows_after = pending_history::capture_rows(
             &self.tabs[index].pending_deletes,
             &self.tabs[index].pending_inserts,
@@ -3240,6 +3251,10 @@ impl eframe::App for TableXApp {
         }
         self.ctx.set_zoom_factor(self.ui_zoom);
         self.pasted_this_frame = false;
+        // A modal owns Escape and Enter before the sidebar, a leftover context
+        // menu, or a text field can spend the key.
+        self.dismiss_blocked_context_menus();
+        let modal_enter = self.take_modal_keys();
         self.handle_menu_shortcuts();
         self.cut_from_platform();
         self.copy_from_platform();
@@ -3254,6 +3269,8 @@ impl eframe::App for TableXApp {
         }
         self.paint_drop_overlay(ui);
         self.overlays();
+        self.apply_modal_enter(modal_enter);
+        self.dismiss_blocked_context_menus();
         self.apply_deferred_history();
         self.paint_toast();
         self.paint_frame_time(ui);

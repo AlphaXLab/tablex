@@ -22,7 +22,6 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
-use super::files::{pick_folder, pick_import_files, pick_import_job};
 use super::import_logic::{
     action_for_target_name, apply_source_select, column_map_entries, default_column_map,
     file_stem_label, included_column_count, kind_for_path, partition_dropped, validate_column_map,
@@ -180,6 +179,9 @@ pub(super) struct ImportState {
     show_log: bool,
     error: Option<String>,
     error_dialog: Option<String>,
+    /// Swallow the click that closed the dialog so the status button under it
+    /// cannot open the same dialog again on the next frame.
+    error_dialog_block: bool,
     column_map: Option<ColumnMapDraft>,
     describe_request: u64,
     status: String,
@@ -231,6 +233,7 @@ impl Default for ImportState {
             show_log: true,
             error: None,
             error_dialog: None,
+            error_dialog_block: false,
             column_map: None,
             describe_request: 0,
             status: "Choose a source, then preview it.".into(),
@@ -306,10 +309,7 @@ impl ImportState {
 
 impl TableXApp {
     pub(super) fn import_preview_ready(&self) -> bool {
-        self.import
-            .mappings
-            .iter()
-            .any(|row| !row.rows.is_empty())
+        self.import.mappings.iter().any(|row| !row.rows.is_empty())
     }
 
     pub(super) fn open_import_tsv(&mut self) {
@@ -988,7 +988,7 @@ impl TableXApp {
                         } else {
                             format!("{}  ·  coming soon", option.label())
                         };
-                        ui.selectable_value(&mut kind, option, label);
+                        crate::widgets::combo_select(ui, &mut kind, option, label);
                     }
                 });
             if kind != self.import.source_kind {
@@ -1063,14 +1063,7 @@ impl TableXApp {
         }
         ui.add_space(6.0);
         if quiet_button(ui, Icon::Plus, "Add files…").clicked() {
-            if let Some(message) = super::files::picker_unavailable_message() {
-                self.push_toast(message);
-            } else {
-                match pick_import_files(self.import.source_kind) {
-                    Some(paths) if !paths.is_empty() => self.add_import_paths(paths),
-                    _ => {}
-                }
-            }
+            self.prompt_for(super::path_prompt::PathPurpose::ImportAdd);
         }
         ui.add_space(8.0);
         match self.import.source_kind {
@@ -1114,7 +1107,7 @@ impl TableXApp {
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for option in DelimiterChoice::all() {
-                        ui.selectable_value(&mut delimiter, option, option.label());
+                        crate::widgets::combo_select(ui, &mut delimiter, option, option.label());
                     }
                 });
             self.import.delimiter = delimiter;
@@ -1176,9 +1169,9 @@ impl TableXApp {
             })
             .width(ui.available_width())
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut database, String::new(), "All databases");
+                crate::widgets::combo_select(ui, &mut database, String::new(), "All databases");
                 for name in &schemas {
-                    ui.selectable_value(&mut database, name.clone(), name);
+                    crate::widgets::combo_select(ui, &mut database, name.clone(), name);
                 }
             });
         self.import.source_database = database;
@@ -1292,9 +1285,15 @@ impl TableXApp {
                 .selected_text(target_kind_label(destination))
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut destination, TargetKind::Database, "Database");
+                    crate::widgets::combo_select(
+                        ui,
+                        &mut destination,
+                        TargetKind::Database,
+                        "Database",
+                    );
                     for format in OutputFormat::all() {
-                        ui.selectable_value(
+                        crate::widgets::combo_select(
+                            ui,
                             &mut destination,
                             TargetKind::Files(format),
                             format.label(),
@@ -1318,9 +1317,7 @@ impl TableXApp {
                 self.import.output_dir = folder;
                 ui.add_space(6.0);
                 if quiet_button(ui, Icon::Import, "Browse…").clicked() {
-                    if let Some(path) = pick_folder("Output folder") {
-                        self.import.output_dir = path.display().to_string();
-                    }
+                    self.prompt_for(super::path_prompt::PathPurpose::ImportOutput);
                 }
                 return;
             }
@@ -1375,7 +1372,7 @@ impl TableXApp {
                     .width(ui.available_width())
                     .show_ui(ui, |ui| {
                         for name in &schemas {
-                            ui.selectable_value(&mut schema, name.clone(), name);
+                            crate::widgets::combo_select(ui, &mut schema, name.clone(), name);
                         }
                     });
                 if schema != self.import.target_schema {
@@ -1423,7 +1420,7 @@ impl TableXApp {
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for (id, name) in options {
-                    ui.selectable_value(&mut picked, id, name);
+                    crate::widgets::combo_select(ui, &mut picked, id, name);
                 }
             });
         if source {
@@ -1519,7 +1516,12 @@ impl TableXApp {
                                 .width(148.0)
                                 .show_ui(ui, |ui| {
                                     for option in ImportAction::all() {
-                                        ui.selectable_value(&mut action, option, option.label());
+                                        crate::widgets::combo_select(
+                                            ui,
+                                            &mut action,
+                                            option,
+                                            option.label(),
+                                        );
                                     }
                                 });
                         }
@@ -1565,7 +1567,13 @@ impl TableXApp {
                             status_response
                                 .clone()
                                 .on_hover_text("Click to read the full error");
-                            if status_response.clicked() {
+                            let pointer_down = ui.input(|input| input.pointer.primary_down());
+                            if accept_import_error_click(
+                                self.import.error_dialog.is_some(),
+                                &mut self.import.error_dialog_block,
+                                pointer_down,
+                                status_response.clicked(),
+                            ) {
                                 show_error = Some(if message.is_empty() {
                                     "The import failed.".to_string()
                                 } else {
@@ -1709,12 +1717,18 @@ impl TableXApp {
         let Some(message) = self.import.error_dialog.clone() else {
             return;
         };
+        if super::menu::consume_escape(ctx) {
+            self.dismiss_import_error();
+            return;
+        }
         let mut open = true;
         let mut close = false;
-        egui::Window::new("Import error")
+        egui::Window::new("Import failed")
+            .id(egui::Id::unique("import-failed"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            .fade_out(false)
             .title_frame(theme::sheet_title_frame(ctx))
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(460.0)
@@ -1726,8 +1740,17 @@ impl TableXApp {
                 }
             });
         if !open || close {
-            self.import.error_dialog = None;
+            self.dismiss_import_error();
         }
+    }
+
+    pub(super) fn import_error_is_open(&self) -> bool {
+        self.import.error_dialog.is_some()
+    }
+
+    fn dismiss_import_error(&mut self) {
+        self.import.error_dialog = None;
+        self.import.error_dialog_block = true;
     }
 
     fn show_column_map(&mut self, ctx: &egui::Context) {
@@ -1801,7 +1824,7 @@ impl TableXApp {
                                 .width(150.0)
                                 .show_ui(ui, |ui| {
                                     for name in &source_columns {
-                                        ui.selectable_value(&mut source, name.clone(), name);
+                                        crate::widgets::combo_select(ui, &mut source, name.clone(), name);
                                     }
                                 });
                             if source != draft.rows[index].source {
@@ -1820,7 +1843,7 @@ impl TableXApp {
                                 .width(36.0)
                                 .show_ui(ui, |ui| {
                                     for name in &choices {
-                                        ui.selectable_value(&mut target, name.clone(), name);
+                                        crate::widgets::combo_select(ui, &mut target, name.clone(), name);
                                     }
                                 });
                             if target != draft.rows[index].target {
@@ -2114,6 +2137,8 @@ impl TableXApp {
         self.import.busy = true;
         self.import.importing = true;
         self.import.error = None;
+        self.import.error_dialog = None;
+        self.import.error_dialog_block = false;
         self.import.status = format!("Importing {} source(s)…", sources.len());
         let into = match self.import.target_kind {
             TargetKind::Database => self.import.target_schema.clone(),
@@ -2182,10 +2207,10 @@ impl TableXApp {
     pub(super) fn save_current_import_job(&mut self) {
         let dir = import_jobs_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let suggested = dir.join("import.tablex-import");
-        let Some(path) = pick_import_job(true, &suggested) else {
-            return;
-        };
+        self.prompt_for(super::path_prompt::PathPurpose::ImportJobSave);
+    }
+
+    pub(super) fn write_import_job_at(&mut self, path: PathBuf) {
         let document = self.import_document();
         match save_import_job(&path, &document) {
             Ok(()) => {
@@ -2200,14 +2225,32 @@ impl TableXApp {
     }
 
     pub(super) fn open_saved_import_job(&mut self) {
-        let dir = import_jobs_dir();
-        let Some(path) = pick_import_job(false, dir.as_path()) else {
-            return;
-        };
+        self.prompt_for(super::path_prompt::PathPurpose::ImportJobOpen);
+    }
+
+    pub(super) fn read_import_job_at(&mut self, path: PathBuf) {
         match load_import_job(&path) {
             Ok(document) => self.apply_import_document(document),
             Err(err) => self.push_toast(err.to_string()),
         }
+    }
+
+    pub(super) fn prompt_import_file(&mut self) {
+        if self.screen == super::Screen::Import {
+            self.prompt_for(super::path_prompt::PathPurpose::ImportAdd);
+        }
+    }
+
+    pub(super) fn import_output_dir(&self) -> String {
+        self.import.output_dir.clone()
+    }
+
+    pub(super) fn set_import_output_dir(&mut self, dir: String) {
+        self.import.output_dir = dir;
+    }
+
+    pub(super) fn native_import_files(&self) -> Option<Vec<PathBuf>> {
+        super::files::pick_import_files(self.import.source_kind)
     }
 
     pub(super) fn open_connection_import(&mut self, id: uuid::Uuid) {
@@ -3174,6 +3217,21 @@ fn target_choices(suggestions: &[String], current: &str) -> Vec<String> {
     choices
 }
 
+/// The status row sits under the dialog. A click that closes the dialog must
+/// not open it again, including the release on the following frame.
+pub(super) fn accept_import_error_click(
+    dialog_open: bool,
+    block: &mut bool,
+    pointer_down: bool,
+    clicked: bool,
+) -> bool {
+    if dialog_open || *block {
+        *block = pointer_down;
+        return false;
+    }
+    clicked
+}
+
 fn status_text(mapping: &UiMapping) -> String {
     match mapping.run_status {
         None => "—".into(),
@@ -3369,4 +3427,25 @@ fn quiet_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
         pal.text,
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accept_import_error_click;
+
+    #[test]
+    fn closing_the_failure_dialog_does_not_reopen_it() {
+        let mut block = false;
+        assert!(accept_import_error_click(false, &mut block, false, true));
+        assert!(!block);
+
+        assert!(!accept_import_error_click(true, &mut block, true, true));
+        assert!(block);
+
+        block = true;
+        assert!(!accept_import_error_click(false, &mut block, false, true));
+        assert!(!block);
+
+        assert!(accept_import_error_click(false, &mut block, false, true));
+    }
 }

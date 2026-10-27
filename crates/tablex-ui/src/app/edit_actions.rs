@@ -642,7 +642,7 @@ impl TableXApp {
                     .width(220.0)
                     .show_ui(ui, |ui| {
                         for kind in SchemaKind::ALL {
-                            ui.selectable_value(&mut edit.kind, kind, kind.label());
+                            crate::widgets::combo_select(ui, &mut edit.kind, kind, kind.label());
                         }
                     });
                 ui.add_space(6.0);

@@ -462,6 +462,21 @@ impl TableXApp {
         let mut kind_tables = self.kind_tables;
         let mut kind_views = self.kind_views;
         let mut kind_functions = self.kind_functions;
+        let mut nav_up = false;
+        let mut nav_down = false;
+        let mut nav_enter = false;
+        let mut nav_escape = false;
+        if self.item_search_focused {
+            ui.input_mut(|input| {
+                nav_up = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+                nav_down = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+                nav_enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                nav_escape = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            });
+        }
+        let grab_search = self.focus_item_search;
+        self.focus_item_search = false;
+        let mut search_response = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             // Keep search + filter button within available_width — overflowing
@@ -473,9 +488,12 @@ impl TableXApp {
                 egui::vec2(search_w, 28.0),
                 Layout::top_down(egui::Align::Min),
                 |ui| {
-                    let grab = self.focus_item_search;
-                    self.focus_item_search = false;
-                    widgets::search_field(ui, &mut self.item_filter, "Search for item...", grab);
+                    search_response = Some(widgets::search_field(
+                        ui,
+                        &mut self.item_filter,
+                        "Search for item...",
+                        grab_search,
+                    ));
                 },
             );
             let filter_button =
@@ -492,6 +510,36 @@ impl TableXApp {
         self.kind_tables = kind_tables;
         self.kind_views = kind_views;
         self.kind_functions = kind_functions;
+        let mut searching = search_response
+            .as_ref()
+            .is_some_and(|response| grab_search || response.has_focus());
+        if nav_escape {
+            self.item_filter.clear();
+            self.item_nav = 0;
+            self.item_nav_query.clear();
+            if let Some(response) = &search_response {
+                response.surrender_focus();
+            }
+            searching = false;
+        }
+        self.item_search_focused = searching;
+        if searching && self.item_filter != self.item_nav_query {
+            self.item_nav = 0;
+            self.item_nav_query = self.item_filter.clone();
+            self.item_nav_follow = true;
+        }
+        if searching && nav_up {
+            self.item_nav = self.item_nav.saturating_sub(1);
+            self.item_nav_follow = true;
+        }
+        if searching && nav_down {
+            let last = self.item_nav_len.saturating_sub(1);
+            if self.item_nav < last {
+                self.item_nav += 1;
+            }
+            self.item_nav_follow = true;
+        }
+        let mut opened_from_search = false;
         ui.add_space(6.0);
 
         let naming = self.naming_group;
@@ -649,6 +697,35 @@ impl TableXApp {
                             kind: RelationKind::View,
                         });
                     }
+                    // The highlighted row follows the active table tab. A multi-select
+                    // (shift / command click) is left alone so bulk actions still see it.
+                    if !searching {
+                        if let Some((schema, name)) = &active {
+                            if selection.len() <= 1
+                                && !selection
+                                    .first()
+                                    .is_some_and(|item| item.same(schema, name))
+                            {
+                                let kind = if views.iter().any(|(s, n, _)| s == schema && n == name)
+                                {
+                                    RelationKind::View
+                                } else {
+                                    RelationKind::Table
+                                };
+                                selection = vec![super::SidebarItem {
+                                    schema: schema.clone(),
+                                    name: name.clone(),
+                                    kind,
+                                }];
+                                anchor = Some((schema.clone(), name.clone()));
+                            }
+                        }
+                    }
+                    if searching {
+                        tables_open = true;
+                        views_open = true;
+                    }
+                    let mut nav_rows: Vec<(String, String)> = Vec::new();
                     let groups = self
                         .item_groups
                         .get(connection_id)
@@ -702,6 +779,8 @@ impl TableXApp {
                                         tree_child_faint(ui, "No tables", pal, 1);
                                     }
                                     for (schema, name, label) in &tables {
+                                        let keyboard_on =
+                                            searching && nav_rows.len() == self.item_nav;
                                         paint_relation(
                                             ui,
                                             schema,
@@ -719,7 +798,11 @@ impl TableXApp {
                                             &mut open_relation,
                                             &mut menu_action,
                                             1,
+                                            searching,
+                                            keyboard_on,
+                                            keyboard_on && self.item_nav_follow,
                                         );
+                                        nav_rows.push((schema.clone(), name.clone()));
                                     }
                                     if !load.is_empty() {
                                         ui.horizontal(|ui| {
@@ -743,6 +826,8 @@ impl TableXApp {
                                         tree_child_faint(ui, "No views", pal, 1);
                                     }
                                     for (schema, name, label) in &views {
+                                        let keyboard_on =
+                                            searching && nav_rows.len() == self.item_nav;
                                         paint_relation(
                                             ui,
                                             schema,
@@ -760,7 +845,11 @@ impl TableXApp {
                                             &mut open_relation,
                                             &mut menu_action,
                                             1,
+                                            searching,
+                                            keyboard_on,
+                                            keyboard_on && self.item_nav_follow,
                                         );
+                                        nav_rows.push((schema.clone(), name.clone()));
                                     }
                                 }
                             }
@@ -778,9 +867,42 @@ impl TableXApp {
                                 }
                             }
                         });
+                    if nav_rows.is_empty() {
+                        self.item_nav = 0;
+                    } else if self.item_nav >= nav_rows.len() {
+                        self.item_nav = nav_rows.len() - 1;
+                    }
+                    self.item_nav_len = nav_rows.len();
+                    if nav_enter && searching {
+                        if let Some((schema, name)) = nav_rows.get(self.item_nav).cloned() {
+                            let kind = order
+                                .iter()
+                                .find(|item| item.same(&schema, &name))
+                                .map(|item| item.kind)
+                                .unwrap_or(RelationKind::Table);
+                            selection = vec![super::SidebarItem {
+                                schema: schema.clone(),
+                                name: name.clone(),
+                                kind,
+                            }];
+                            anchor = Some((schema.clone(), name.clone()));
+                            open_relation = Some((schema, name));
+                            self.item_filter.clear();
+                            self.item_nav = 0;
+                            self.item_nav_query.clear();
+                            self.item_search_focused = false;
+                            opened_from_search = true;
+                        }
+                    }
                 }
             }
         }
+        if opened_from_search {
+            if let Some(response) = &search_response {
+                response.surrender_focus();
+            }
+        }
+        self.item_nav_follow = false;
 
         let mut commit_group = false;
         let mut cancel_group = false;
@@ -1648,11 +1770,13 @@ impl TableXApp {
                                 .max(40.0);
                         if field.boolean {
                             let label = bool_field_label(field);
-                            let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(width, 24.0),
-                                Sense::click(),
-                            );
-                            let fill = if response.hovered() { pal.hover } else { pal.input };
+                            let (rect, response) =
+                                ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::click());
+                            let fill = if response.hovered() {
+                                pal.hover
+                            } else {
+                                pal.input
+                            };
                             ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
                             ui.painter().text(
                                 rect.left_center() + egui::vec2(8.0, 0.0),
@@ -1719,86 +1843,95 @@ impl TableXApp {
                                     }
                                 });
                         } else {
-                        // INFINITY fills the allocated region without reporting a
-                        // larger desired width back into the panel (growth loop).
-                        let field_id = ui.make_persistent_id(("row-field", tab_id, &field.name));
-                        let punched = crate::edit_keys::punch(ui.ctx(), field_id, &mut field.draft);
-                        let response = ui
-                            .allocate_ui_with_layout(
-                                egui::vec2(width, if field.multiline { 54.0 } else { 24.0 }),
-                                Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    let widget = if field.multiline {
-                                        egui::TextEdit::multiline(&mut field.draft).desired_rows(3)
-                                    } else {
-                                        egui::TextEdit::singleline(&mut field.draft)
-                                    };
-                                    ui.add(
-                                        widget
-                                            .font(theme::mono(13.0))
-                                            .desired_width(f32::INFINITY)
-                                            .hint_text(
-                                                egui::RichText::new(&field.hint)
-                                                    .color(pal.text_faint)
-                                                    .size(13.0),
-                                            )
-                                            .interactive(editable)
-                                            .id(field_id),
-                                    )
-                                },
-                            )
-                            .inner;
-                        if focus_field
-                            .as_ref()
-                            .is_some_and(|(id, name)| *id == tab_id && name == &field.name)
-                        {
-                            response.request_focus();
-                            clear_focus = true;
-                        }
-                        crate::edit_keys::finish(ui.ctx(), field_id, response.has_focus(), punched);
-                        if field.dirty {
-                            ui.painter().rect_stroke(
-                                response.rect.expand(1.0),
-                                CornerRadius::same(4),
-                                Stroke::new(1.0, pal.accent),
-                                StrokeKind::Inside,
+                            // INFINITY fills the allocated region without reporting a
+                            // larger desired width back into the panel (growth loop).
+                            let field_id =
+                                ui.make_persistent_id(("row-field", tab_id, &field.name));
+                            let punched =
+                                crate::edit_keys::punch(ui.ctx(), field_id, &mut field.draft);
+                            let response = ui
+                                .allocate_ui_with_layout(
+                                    egui::vec2(width, if field.multiline { 54.0 } else { 24.0 }),
+                                    Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        let widget = if field.multiline {
+                                            egui::TextEdit::multiline(&mut field.draft)
+                                                .desired_rows(3)
+                                        } else {
+                                            egui::TextEdit::singleline(&mut field.draft)
+                                        };
+                                        ui.add(
+                                            widget
+                                                .font(theme::mono(13.0))
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text(
+                                                    egui::RichText::new(&field.hint)
+                                                        .color(pal.text_faint)
+                                                        .size(13.0),
+                                                )
+                                                .interactive(editable)
+                                                .id(field_id),
+                                        )
+                                    },
+                                )
+                                .inner;
+                            if focus_field
+                                .as_ref()
+                                .is_some_and(|(id, name)| *id == tab_id && name == &field.name)
+                            {
+                                response.request_focus();
+                                clear_focus = true;
+                            }
+                            crate::edit_keys::finish(
+                                ui.ctx(),
+                                field_id,
+                                response.has_focus(),
+                                punched,
                             );
-                        }
-                        let menu = widgets::icon_button(
-                            ui,
-                            Icon::ChevronDown,
-                            "Value actions",
-                            false,
-                            22.0,
-                        );
-                        let anchor = response.rect;
-                        let model = sidebar_value_menu(&crate::value_menu::ValueMenuSpec {
-                            type_name: &field.type_name,
-                            nullable: field.nullable,
-                            has_default: field.has_default,
-                            editable,
-                        });
-                        egui::Popup::menu(&menu)
-                            .align(egui::RectAlign::BOTTOM_END)
-                            .gap(2.0)
-                            .width(crate::value_menu::MENU_WIDTH)
-                            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-                            .show(|ui| {
-                                ui.set_min_width(crate::value_menu::MENU_MIN_WIDTH);
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                if let Some(entry) = crate::value_menu::show_value_menu(ui, &model)
-                                {
-                                    actions.push(FieldMenuAction {
-                                        entry,
-                                        name: field.name.clone(),
-                                        index: field.index,
-                                        draft: field.draft.clone(),
-                                        copy: field.copy.clone(),
-                                        type_name: field.type_name.clone(),
-                                        anchor,
-                                    });
-                                }
+                            if field.dirty {
+                                ui.painter().rect_stroke(
+                                    response.rect.expand(1.0),
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0, pal.accent),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let menu = widgets::icon_button(
+                                ui,
+                                Icon::ChevronDown,
+                                "Value actions",
+                                false,
+                                22.0,
+                            );
+                            let anchor = response.rect;
+                            let model = sidebar_value_menu(&crate::value_menu::ValueMenuSpec {
+                                type_name: &field.type_name,
+                                nullable: field.nullable,
+                                has_default: field.has_default,
+                                editable,
                             });
+                            egui::Popup::menu(&menu)
+                                .align(egui::RectAlign::BOTTOM_END)
+                                .gap(2.0)
+                                .width(crate::value_menu::MENU_WIDTH)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                                .show(|ui| {
+                                    ui.set_min_width(crate::value_menu::MENU_MIN_WIDTH);
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    if let Some(entry) =
+                                        crate::value_menu::show_value_menu(ui, &model)
+                                    {
+                                        actions.push(FieldMenuAction {
+                                            entry,
+                                            name: field.name.clone(),
+                                            index: field.index,
+                                            draft: field.draft.clone(),
+                                            copy: field.copy.clone(),
+                                            type_name: field.type_name.clone(),
+                                            anchor,
+                                        });
+                                    }
+                                });
                         }
                     });
                     if field.draft != before {
@@ -2272,6 +2405,7 @@ impl TableXApp {
             .default_width(440.0)
             .min_width(360.0)
             .max_width(720.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
             .title_frame(theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let id = ui.make_persistent_id(("field-editor-body", editor_key.0, &editor_key.1));
@@ -2327,7 +2461,11 @@ impl TableXApp {
             .collapse_empty(&mut self.tabs, &mut self.active_tab);
         if self.panes.len() <= 1 {
             let pane_id = self.panes.active_id();
-            let tab_id = self.tabs.get(self.active_tab).map(|tab| tab.id).unwrap_or(0);
+            let tab_id = self
+                .tabs
+                .get(self.active_tab)
+                .map(|tab| tab.id)
+                .unwrap_or(0);
             ui.push_id(("pane", pane_id, tab_id), |ui| self.paint_pane_body(ui));
             return;
         }
@@ -2341,7 +2479,11 @@ impl TableXApp {
             self.panes
                 .focus(index, &mut self.tabs, &mut self.active_tab);
             let pane_id = self.panes.active_id();
-            let tab_id = self.tabs.get(self.active_tab).map(|tab| tab.id).unwrap_or(0);
+            let tab_id = self
+                .tabs
+                .get(self.active_tab)
+                .map(|tab| tab.id)
+                .unwrap_or(0);
             // Pane id and tab id salt every widget painted in this child, including
             // Areas, ScrollAreas, and grids that only add their own relative salt.
             let mut child = ui.new_child(
@@ -2478,7 +2620,8 @@ impl TableXApp {
                     );
                     let close_hit = ui.interact(
                         close_rect,
-                        ui.scope_id().with(("tab-close", self.panes.active_id(), index)),
+                        ui.scope_id()
+                            .with(("tab-close", self.panes.active_id(), index)),
                         Sense::click(),
                     );
                     icons::paint(ui.painter(), close_rect, Icon::Close, pal.text_muted);
@@ -2755,17 +2898,18 @@ impl TableXApp {
                     None => "No limit".to_string(),
                     Some(rows) => format!("{rows} rows"),
                 };
-                egui::ComboBox::from_id_salt((
-                    "query-limit",
-                    self.panes.active_id(),
-                    tab_id,
-                ))
+                egui::ComboBox::from_id_salt(("query-limit", self.panes.active_id(), tab_id))
                     .selected_text(label)
                     .width(108.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut limit, None, "No limit");
+                        crate::widgets::combo_select(ui, &mut limit, None, "No limit");
                         for rows in [100u64, 500, 1_000, 5_000] {
-                            ui.selectable_value(&mut limit, Some(rows), format!("{rows} rows"));
+                            crate::widgets::combo_select(
+                                ui,
+                                &mut limit,
+                                Some(rows),
+                                format!("{rows} rows"),
+                            );
                         }
                     });
             });
@@ -2862,11 +3006,11 @@ impl TableXApp {
             .data(|data| data.get_temp::<f32>(scroll_id))
             .unwrap_or(0.0);
 
-        let mut gutter_ui = ui.new_child(
-            UiBuilder::new()
-                .max_rect(gutter_rect)
-                .id_salt(("sql-gutter", pane_id, tab_id)),
-        );
+        let mut gutter_ui = ui.new_child(UiBuilder::new().max_rect(gutter_rect).id_salt((
+            "sql-gutter",
+            pane_id,
+            tab_id,
+        )));
         ScrollArea::vertical()
             .id_salt(("gutter", pane_id, tab_id))
             .scroll_source(ScrollSource::NONE)
@@ -2889,11 +3033,11 @@ impl TableXApp {
 
         let color = pal.text;
         let dark = ui.visuals().dark_mode;
-        let mut edit_ui = ui.new_child(
-            UiBuilder::new()
-                .max_rect(edit_rect)
-                .id_salt(("sql-editor", pane_id, tab_id)),
-        );
+        let mut edit_ui = ui.new_child(UiBuilder::new().max_rect(edit_rect).id_salt((
+            "sql-editor",
+            pane_id,
+            tab_id,
+        )));
         let output = ScrollArea::both()
             .id_salt(("sql-scroll", pane_id, tab_id))
             .auto_shrink([false, false])
@@ -3328,34 +3472,52 @@ impl TableXApp {
                                 tab_id,
                                 row_index,
                             ))
-                                .selected_text(column_label)
-                                .width(140.0)
-                                .show_ui(ui, |ui| {
-                                    for name in &names {
-                                        ui.selectable_value(&mut filter.column, name.clone(), name);
-                                    }
-                                });
+                            .selected_text(column_label)
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                for name in &names {
+                                    crate::widgets::combo_select(
+                                        ui,
+                                        &mut filter.column,
+                                        name.clone(),
+                                        name,
+                                    );
+                                }
+                            });
                             egui::ComboBox::from_id_salt((
                                 "filter-op",
                                 self.panes.active_id(),
                                 tab_id,
                                 row_index,
                             ))
-                                .selected_text(filter.op.label())
-                                .width(110.0)
-                                // Default combo height clips the last operator (Raw SQL).
-                                .height(280.0)
-                                .show_ui(ui, |ui| {
-                                    for op in FilterOp::ALL {
-                                        ui.selectable_value(&mut filter.op, op, op.label());
-                                    }
-                                });
+                            .selected_text(filter.op.label())
+                            .width(110.0)
+                            // Default combo height clips the last operator (Raw SQL).
+                            .height(280.0)
+                            .show_ui(ui, |ui| {
+                                for op in FilterOp::ALL {
+                                    crate::widgets::combo_select(
+                                        ui,
+                                        &mut filter.op,
+                                        op,
+                                        op.label(),
+                                    );
+                                }
+                            });
                             if filter.op.needs_value() {
-                                ui.add(
+                                let value = ui.add(
                                     egui::TextEdit::singleline(&mut filter.value)
                                         .desired_width(160.0)
                                         .hint_text("Value"),
                                 );
+                                // Single-line edits give up focus on Enter. That
+                                // is the Apply click, matching TablePlus.
+                                if table_sql::filter_value_enter_applies(
+                                    value.lost_focus(),
+                                    ui.input(|input| input.key_pressed(egui::Key::Enter)),
+                                ) {
+                                    apply_filters = true;
+                                }
                             }
                             if small_mark(ui, "+").clicked() {
                                 add_filter = Some(row_index);
@@ -3454,8 +3616,7 @@ impl TableXApp {
                         mode
                     };
                     mode_pick = mode_control(ui, shown, allow_structure, pane_id, tab_id);
-                    if allow_structure && matches!(mode, TableMode::Structure | TableMode::Index)
-                    {
+                    if allow_structure && matches!(mode, TableMode::Structure | TableMode::Index) {
                         structure_pick = structure_page_control(ui, mode, pane_id, tab_id);
                     }
                     if allow_structure && plus_button(ui, add_label).clicked() {
@@ -3471,14 +3632,8 @@ impl TableXApp {
                     }
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let hits = pager_control(
-                            ui,
-                            can_prev,
-                            can_next,
-                            limit_open,
-                            pane_id,
-                            tab_id,
-                        );
+                        let hits =
+                            pager_control(ui, can_prev, can_next, limit_open, pane_id, tab_id);
                         if hits.prev.clicked() && can_prev {
                             page_delta = -1;
                         }
@@ -3846,6 +4001,7 @@ impl TableXApp {
                 self.import
                     .prepare_csv_target(Some(connection_id), &schema, &name);
                 self.open_import();
+                self.prompt_import_file();
             }
             ItemAction::ExportAdvanced(schema, name) => {
                 self.open_table_export(connection_id, &schema, &name);
@@ -4221,6 +4377,7 @@ impl TableXApp {
             .default_width(480.0)
             .min_width(400.0)
             .max_width(720.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
             .title_frame(theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(overview) = self.overview.as_ref() else {
@@ -4303,6 +4460,7 @@ impl TableXApp {
             .default_width(360.0)
             .min_width(360.0)
             .max_width(360.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
             .title_frame(theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(dialog) = self.clone_dialog.as_mut() else {
@@ -4363,6 +4521,7 @@ impl TableXApp {
             .default_width(520.0)
             .min_width(420.0)
             .max_width(640.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
             .title_frame(theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(dialog) = self.destructive.as_mut() else {
@@ -5066,12 +5225,7 @@ fn footer_lane(
     } else {
         Layout::left_to_right(egui::Align::Center)
     };
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .max_rect(rect)
-            .layout(layout)
-            .id_salt(salt),
-    );
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout).id_salt(salt));
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
     child.spacing_mut().item_spacing.x = FOOTER_GAP;
     child
@@ -5107,15 +5261,27 @@ fn paint_compact_table_footer(
     let (left_end, right_start) = footer_lanes(origin.width(), budget.left, right_nat, FOOTER_GAP);
     let left_rect = Rect::from_min_size(origin.min, egui::vec2(left_end, origin.height()));
     if left_rect.width() >= 1.0 {
-        let mut left = footer_lane(ui, left_rect, ("footer-left", input.pane_id, input.tab_id), false);
+        let mut left = footer_lane(
+            ui,
+            left_rect,
+            ("footer-left", input.pane_id, input.tab_id),
+            false,
+        );
         let shown = if mode == TableMode::Index {
             TableMode::Structure
         } else {
             mode
         };
-        hits.mode_pick = mode_control(&mut left, shown, allow_structure, input.pane_id, input.tab_id);
+        hits.mode_pick = mode_control(
+            &mut left,
+            shown,
+            allow_structure,
+            input.pane_id,
+            input.tab_id,
+        );
         if allow_structure && matches!(mode, TableMode::Structure | TableMode::Index) {
-            hits.structure_pick = structure_page_control(&mut left, mode, input.pane_id, input.tab_id);
+            hits.structure_pick =
+                structure_page_control(&mut left, mode, input.pane_id, input.tab_id);
         }
         if allow_structure && plus_button(&mut left, add_label).clicked() {
             hits.add_clicked = true;
@@ -5134,7 +5300,12 @@ fn paint_compact_table_footer(
         origin.max,
     );
     if right_rect.width() >= 1.0 {
-        let mut right = footer_lane(ui, right_rect, ("footer-right", input.pane_id, input.tab_id), true);
+        let mut right = footer_lane(
+            ui,
+            right_rect,
+            ("footer-right", input.pane_id, input.tab_id),
+            true,
+        );
         let pager = pager_control(
             &mut right,
             input.can_prev,
@@ -5204,13 +5375,23 @@ fn paint_compact_table_footer(
                 });
         }
         if icons {
-            if footer_icon_button(&mut right, FooterGlyph::Columns, "Columns", input.columns_open)
-                .clicked()
+            if footer_icon_button(
+                &mut right,
+                FooterGlyph::Columns,
+                "Columns",
+                input.columns_open,
+            )
+            .clicked()
             {
                 hits.columns_clicked = true;
             }
-            if footer_icon_button(&mut right, FooterGlyph::Filter, "Filters", input.filters_open)
-                .clicked()
+            if footer_icon_button(
+                &mut right,
+                FooterGlyph::Filter,
+                "Filters",
+                input.filters_open,
+            )
+            .clicked()
             {
                 hits.filters_clicked = true;
             }
@@ -5242,8 +5423,7 @@ fn footer_icon_button(
     } else {
         pal.button
     };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(8),
@@ -5258,9 +5438,8 @@ fn footer_icon_button(
 fn paint_footer_glyph(painter: &egui::Painter, rect: Rect, glyph: FooterGlyph, color: Color32) {
     let stroke_w = (rect.width() * (2.0 / 24.0)).max(1.15);
     let stroke = Stroke::new(stroke_w, color);
-    let map = |x: f32, y: f32| {
-        rect.min + egui::vec2(x / 24.0 * rect.width(), y / 24.0 * rect.height())
-    };
+    let map =
+        |x: f32, y: f32| rect.min + egui::vec2(x / 24.0 * rect.width(), y / 24.0 * rect.height());
     match glyph {
         FooterGlyph::Filter => {
             let points = [
@@ -5273,7 +5452,10 @@ fn paint_footer_glyph(painter: &egui::Painter, rect: Rect, glyph: FooterGlyph, c
                 (22.0, 3.0),
             ];
             for pair in points.windows(2) {
-                painter.line_segment([map(pair[0].0, pair[0].1), map(pair[1].0, pair[1].1)], stroke);
+                painter.line_segment(
+                    [map(pair[0].0, pair[0].1), map(pair[1].0, pair[1].1)],
+                    stroke,
+                );
             }
         }
         FooterGlyph::Columns => {
@@ -5357,8 +5539,7 @@ fn pager_control(
         }
         let response = ui.interact(
             piece,
-            ui.scope_id()
-                .with(("pager", pane_id, tab_id, index)),
+            ui.scope_id().with(("pager", pane_id, tab_id, index)),
             Sense::click(),
         );
         let enabled = match index {
@@ -5477,8 +5658,7 @@ fn mode_control(
         .shrink(2.0);
         let response = ui.interact(
             piece,
-            ui.scope_id()
-                .with(("table-mode", pane_id, tab_id, index)),
+            ui.scope_id().with(("table-mode", pane_id, tab_id, index)),
             Sense::click(),
         );
         if *mode == current {
@@ -5916,16 +6096,25 @@ fn paint_relation(
     open_relation: &mut Option<(String, String)>,
     menu_action: &mut ItemAction,
     depth: u8,
+    searching: bool,
+    keyboard_on: bool,
+    scroll: bool,
 ) {
     let selected = selection.iter().any(|item| item.same(schema, name));
-    let on = if selection.is_empty() {
-        active.as_ref().is_some_and(|(active_schema, active_name)| {
-            active_schema == schema && active_name == name
-        })
+    let active_here = active
+        .as_ref()
+        .is_some_and(|(active_schema, active_name)| active_schema == schema && active_name == name);
+    // While Open Anything is filtering, the arrow-key row is the only highlight.
+    // Otherwise the active tab's table stays selected (see the sync above).
+    let on = if searching {
+        keyboard_on
     } else {
-        selected
+        selected || active_here
     };
     let response = relation_row(ui, icon, label, on, depth);
+    if scroll {
+        response.scroll_to_me(Some(egui::Align::Center));
+    }
     let item = SidebarItem {
         schema: schema.to_string(),
         name: name.to_string(),
@@ -6562,7 +6751,10 @@ mod tests {
             right_icons: 160.0,
             count: 80.0,
         };
-        assert_eq!(footer_fit(200.0 + 8.0 + 80.0 + 8.0 + 250.0, &budget), FooterFit::Full);
+        assert_eq!(
+            footer_fit(200.0 + 8.0 + 80.0 + 8.0 + 250.0, &budget),
+            FooterFit::Full
+        );
         assert_eq!(footer_fit(200.0 + 8.0 + 250.0, &budget), FooterFit::NoCount);
         assert_eq!(footer_fit(200.0 + 8.0 + 160.0, &budget), FooterFit::Icons);
         assert_eq!(footer_fit(200.0 + 8.0 + 159.0, &budget), FooterFit::Clip);
@@ -6599,7 +6791,10 @@ mod tests {
         theme::install_fonts(&ctx);
         let mut full = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 40.0))),
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 40.0),
+                )),
                 ..Default::default()
             },
             |ui| {
@@ -7030,7 +7225,7 @@ pub(super) fn is_system_schema(engine: EngineKind, name: &str) -> bool {
     }
 }
 
-fn schema_row_visible(
+pub(super) fn schema_row_visible(
     engine: Option<EngineKind>,
     name: &str,
     show_system: bool,

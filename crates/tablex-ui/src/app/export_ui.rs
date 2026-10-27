@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use eframe::egui;
 use tablex_core::{qualified_name, quote_ident, EngineKind, RelationKind, ResultSet, SqlPiece};
 
-use super::files::{self, PickKind};
 use super::scripts::{self, ColumnDef, CsvOptions};
 use super::{ExportFileKind, SideKind, TableXApp};
 
@@ -80,6 +79,8 @@ pub(super) struct DumpImport {
     pub cancel: bool,
     pub error: Option<String>,
     pub in_flight: u64,
+    /// The person closed the window. Late rollback must not paint it again.
+    pub dismissed: bool,
 }
 
 impl TableXApp {
@@ -209,6 +210,7 @@ impl TableXApp {
             .default_width(480.0)
             .min_width(440.0)
             .max_width(640.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
             .title_frame(crate::theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(dialog) = self.export_dialog.as_mut() else {
@@ -360,21 +362,11 @@ impl TableXApp {
         let Some(dialog) = self.export_dialog.as_ref() else {
             return;
         };
-        let many = dialog.tables.iter().filter(|table| table.selected).count() > 1;
-        let current = dialog.output.clone();
-        let picked = if many {
-            files::pick_path(PickKind::Folder, "Export tables", &current)
-        } else {
-            files::pick_path(PickKind::SaveFile, "Export", &current)
-        };
-        if let Some(path) = picked {
-            if let Some(dialog) = &mut self.export_dialog {
-                dialog.output = path.display().to_string();
-            }
-        }
+        let folder = dialog.tables.iter().filter(|table| table.selected).count() > 1;
+        self.prompt_for(super::path_prompt::PathPurpose::ExportBrowse { folder });
     }
 
-    fn begin_export(&mut self) {
+    pub(super) fn begin_export(&mut self) {
         let Some(dialog) = self.export_dialog.as_ref().map(ExportDialog::snapshot) else {
             return;
         };
@@ -412,22 +404,10 @@ impl TableXApp {
             None
         };
         let many = selected.len() > 1;
-        let mut output = dialog.output.trim().to_string();
+        let output = dialog.output.trim().to_string();
         if output.is_empty() {
-            let suggested = if many {
-                default_dir()
-            } else {
-                default_output(&selected[0].name, ext_of(dialog.format))
-            };
-            let picked = if many {
-                files::pick_path(PickKind::Folder, "Export tables", &suggested)
-            } else {
-                files::pick_path(PickKind::SaveFile, "Export", &suggested)
-            };
-            let Some(path) = picked else {
-                return;
-            };
-            output = path.display().to_string();
+            self.prompt_for(super::path_prompt::PathPurpose::ExportThenGo { folder: many });
+            return;
         }
         let base = PathBuf::from(&output);
         let ext = ext_of(dialog.format);
@@ -588,11 +568,7 @@ impl TableXApp {
             return;
         };
         if let Some(message) = run.failed {
-            self.push_toast(message);
-            if let Some(dialog) = &mut self.export_dialog {
-                dialog.busy = false;
-                dialog.status.clear();
-            }
+            self.stop_export_with_error(message);
             return;
         }
         let mut written = Vec::new();
@@ -602,22 +578,18 @@ impl TableXApp {
             let body = match render_export(&run, target) {
                 Ok(body) => body,
                 Err(message) => {
-                    self.push_toast(message);
-                    if let Some(dialog) = &mut self.export_dialog {
-                        dialog.busy = false;
-                        dialog.status.clear();
-                    }
+                    self.stop_export_with_error(message);
                     return;
                 }
             };
             if let Some(parent) = target.path.parent() {
                 if let Err(err) = std::fs::create_dir_all(parent) {
-                    self.push_toast(format!("Export failed: {err}"));
+                    self.stop_export_with_error(format!("Export failed: {err}"));
                     return;
                 }
             }
             if let Err(err) = std::fs::write(&target.path, body) {
-                self.push_toast(format!("Export failed: {err}"));
+                self.stop_export_with_error(format!("Export failed: {err}"));
                 return;
             }
             written.push(target.path.display().to_string());
@@ -632,18 +604,16 @@ impl TableXApp {
         self.push_toast(format!("Exported to {where_to}{truncated}"));
     }
 
+    fn stop_export_with_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        if let Some(dialog) = &mut self.export_dialog {
+            release_export_dialog(dialog, &message);
+        }
+        self.push_toast(message);
+    }
+
     pub(super) fn open_sql_dump(&mut self) {
-        let Some(path) = files::pick_path(PickKind::OpenFile, "Import SQL dump", "") else {
-            return;
-        };
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) => {
-                self.push_toast(format!("Could not read the dump: {err}"));
-                return;
-            }
-        };
-        self.start_sql_dump(path, text);
+        self.prompt_for(super::path_prompt::PathPurpose::SqlDump);
     }
 
     pub(super) fn start_sql_dump(&mut self, path: std::path::PathBuf, text: String) {
@@ -671,6 +641,7 @@ impl TableXApp {
         );
         let wrapped = !dump_manages_transaction(&pieces);
         let first = pieces[0].sql.clone();
+        self.request_menu_dismiss();
         self.dump_import = Some(DumpImport {
             connection_id,
             path: name,
@@ -685,6 +656,7 @@ impl TableXApp {
             cancel: false,
             error: None,
             in_flight: 0,
+            dismissed: false,
         });
         if wrapped {
             self.dump_send("BEGIN");
@@ -694,18 +666,28 @@ impl TableXApp {
     }
 
     pub(super) fn show_dump_import(&mut self, ctx: &egui::Context) {
-        if self.dump_import.is_none() {
+        self.bury_dismissed_dump();
+        if self.dump_import.as_ref().is_none_or(|dump| dump.dismissed) {
+            return;
+        }
+        if super::menu::consume_escape(ctx) {
+            self.dismiss_dump_dialog();
             return;
         }
         let mut open = true;
         let mut close = false;
         let mut cancel = false;
-        let title = self
+        let (title, file_name) = self
             .dump_import
             .as_ref()
-            .map(|dump| dump.path.clone())
-            .unwrap_or_else(|| "SQL dump".into());
-        egui::Window::new("Import SQL dump")
+            .map(|dump| {
+                (
+                    dump_dialog_title(dump.phase, dump.error.is_some(), dump.cancel).to_string(),
+                    dump.path.clone(),
+                )
+            })
+            .unwrap_or_else(|| ("Import SQL dump".into(), "SQL dump".into()));
+        egui::Window::new(title)
             .id(egui::Id::unique("sql-dump"))
             .open(&mut open)
             .collapsible(false)
@@ -713,13 +695,15 @@ impl TableXApp {
             .default_width(460.0)
             .min_width(420.0)
             .max_width(640.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
+            .fade_out(false)
             .title_frame(crate::theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(dump) = self.dump_import.as_ref() else {
                     return;
                 };
                 ui.set_max_width(620.0);
-                ui.add(egui::Label::new(title.as_str()).wrap());
+                ui.add(egui::Label::new(file_name.as_str()).wrap());
                 let total = dump.pieces.len().max(1) as f32;
                 let done = match dump.phase {
                     DumpPhase::Commit | DumpPhase::Failed | DumpPhase::Done => dump.pieces.len(),
@@ -759,20 +743,40 @@ impl TableXApp {
         if close {
             open = false;
         }
-        if cancel || !open {
+        if cancel {
             if let Some(dump) = &mut self.dump_import {
-                if !matches!(dump.phase, DumpPhase::Failed | DumpPhase::Done)
-                    && dump.error.is_none()
-                {
-                    dump.cancel = true;
-                }
+                dump.cancel = true;
             }
         }
-        if !open
-            && self.dump_import.as_ref().is_some_and(|dump| {
-                matches!(dump.phase, DumpPhase::Failed | DumpPhase::Done) || dump.error.is_some()
-            })
-        {
+        if !open {
+            self.dismiss_dump_dialog();
+        }
+    }
+
+    fn dismiss_dump_dialog(&mut self) {
+        self.request_menu_dismiss();
+        let clear = {
+            let Some(dump) = &mut self.dump_import else {
+                return;
+            };
+            dump.dismissed = true;
+            let terminal = matches!(dump.phase, DumpPhase::Failed | DumpPhase::Done);
+            if dump.error.is_none() && !terminal {
+                dump.cancel = true;
+            }
+            terminal
+        };
+        if clear {
+            self.dump_import = None;
+        }
+    }
+
+    /// A dismissed import that has finished its rollback must not come back.
+    fn bury_dismissed_dump(&mut self) {
+        let bury = self.dump_import.as_ref().is_some_and(|dump| {
+            dump.dismissed && matches!(dump.phase, DumpPhase::Failed | DumpPhase::Done)
+        });
+        if bury {
             self.dump_import = None;
         }
     }
@@ -822,6 +826,7 @@ impl TableXApp {
                 if !already {
                     self.push_toast("Import stopped.");
                 }
+                self.request_menu_dismiss();
                 return;
             }
             if let Some(dump) = &mut self.dump_import {
@@ -830,6 +835,7 @@ impl TableXApp {
             }
             self.dump_send("ROLLBACK");
             self.push_toast("Import stopped.");
+            self.request_menu_dismiss();
             return;
         }
         match phase {
@@ -913,8 +919,11 @@ impl TableXApp {
                     .is_some_and(|dump| dump.cancel && dump.error.is_none());
                 if cancelled {
                     self.finish_dump_cancelled(connection_id);
-                } else if let Some(dump) = &mut self.dump_import {
-                    dump.phase = DumpPhase::Failed;
+                } else if self.dump_import.is_some() {
+                    if let Some(dump) = &mut self.dump_import {
+                        dump.phase = DumpPhase::Failed;
+                    }
+                    self.request_menu_dismiss();
                 }
             }
             DumpPhase::Failed | DumpPhase::Done => {}
@@ -932,6 +941,7 @@ impl TableXApp {
             &format!("-- imported {count} statements from {name}"),
         );
         self.refresh_connection_schemas(connection_id);
+        self.request_menu_dismiss();
         if self.e2e_mode.is_some() {
             if let Some(dump) = self.dump_import.as_mut() {
                 dump.phase = DumpPhase::Done;
@@ -946,6 +956,7 @@ impl TableXApp {
 
     fn finish_dump_cancelled(&mut self, connection_id: uuid::Uuid) {
         self.log_on_connection(connection_id, "-- import cancelled");
+        self.request_menu_dismiss();
         self.dump_import = None;
         self.push_toast("Import cancelled.");
     }
@@ -1148,6 +1159,28 @@ fn dump_manages_transaction(pieces: &[SqlPiece]) -> bool {
     })
 }
 
+fn release_export_dialog(dialog: &mut ExportDialog, message: &str) {
+    dialog.busy = false;
+    dialog.status = message.to_string();
+}
+
+pub(super) fn dump_dialog_title(phase: DumpPhase, error: bool, cancel: bool) -> &'static str {
+    if error || phase == DumpPhase::Failed {
+        "Import failed"
+    } else if cancel {
+        "Import stopped"
+    } else {
+        "Import SQL dump"
+    }
+}
+
+/// Closing a finished import drops it. Closing a running one hides the window
+/// and asks the driver to roll back, without letting a later failure paint it.
+#[cfg(test)]
+pub(super) fn dismiss_keeps_hidden(dismissed: bool, phase: DumpPhase) -> bool {
+    dismissed && !matches!(phase, DumpPhase::Failed | DumpPhase::Done)
+}
+
 fn clip(sql: &str) -> String {
     let mut text = sql.trim().to_string();
     if text.chars().count() > 800 {
@@ -1155,4 +1188,57 @@ fn clip(sql: &str) -> String {
         text.push_str("\n…");
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_export_returns_to_an_editable_dialog() {
+        let mut dialog = ExportDialog {
+            connection_id: uuid::Uuid::nil(),
+            engine: EngineKind::Sqlite,
+            tables: Vec::new(),
+            column_mode: false,
+            columns: Vec::new(),
+            columns_ready: true,
+            format: super::super::ExportFileKind::Csv,
+            header: true,
+            delimiter: ",".into(),
+            null_as: "NULL".into(),
+            include_structure: true,
+            include_data: true,
+            output: "/missing/export.csv".into(),
+            busy: true,
+            status: "Exporting…".into(),
+        };
+        release_export_dialog(&mut dialog, "Export failed: No such file or directory");
+        assert!(!dialog.busy);
+        assert_eq!(dialog.status, "Export failed: No such file or directory");
+        assert_eq!(dialog.output, "/missing/export.csv");
+    }
+
+    #[test]
+    fn dump_result_titles_and_a_dismiss_stays_hidden() {
+        assert_eq!(
+            dump_dialog_title(DumpPhase::Body, false, false),
+            "Import SQL dump"
+        );
+        assert_eq!(
+            dump_dialog_title(DumpPhase::Rollback, false, true),
+            "Import stopped"
+        );
+        assert_eq!(
+            dump_dialog_title(DumpPhase::Rollback, true, false),
+            "Import failed"
+        );
+        assert_eq!(
+            dump_dialog_title(DumpPhase::Failed, false, false),
+            "Import failed"
+        );
+        assert!(dismiss_keeps_hidden(true, DumpPhase::Rollback));
+        assert!(!dismiss_keeps_hidden(true, DumpPhase::Failed));
+        assert!(!dismiss_keeps_hidden(false, DumpPhase::Body));
+    }
 }

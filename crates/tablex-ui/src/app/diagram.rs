@@ -6,7 +6,6 @@ use uuid::Uuid;
 
 use crate::theme;
 
-use super::files::{self, PickKind};
 use super::TableXApp;
 
 const MAX_TABLES: usize = 40;
@@ -283,7 +282,10 @@ pub(super) fn apply_fks(model: &mut Model, result: Option<&ResultSet>) {
         let Some(to_column) = text(row, foreign_column_at) else {
             continue;
         };
-        let Some(from_index) = model.tables.iter().position(|table| table.name == from_table)
+        let Some(from_index) = model
+            .tables
+            .iter()
+            .position(|table| table.name == from_table)
         else {
             continue;
         };
@@ -429,16 +431,7 @@ pub(super) fn render_png(model: &Model) -> Vec<u8> {
             (HEADER_H * scale as f32) as i32,
             [0x25, 0x28, 0x30],
         );
-        stroke_rect(
-            &mut pixels,
-            width,
-            height,
-            x,
-            y,
-            w,
-            h,
-            [0x4c, 0x8d, 0xff],
-        );
+        stroke_rect(&mut pixels, width, height, x, y, w, h, [0x4c, 0x8d, 0xff]);
         draw_text(
             &mut pixels,
             width,
@@ -450,9 +443,8 @@ pub(super) fn render_png(model: &Model) -> Vec<u8> {
             scale,
         );
         for (index, column) in table.columns.iter().enumerate() {
-            let cy = y
-                + (HEADER_H as i32) * scale as i32
-                + index as i32 * (ROW_H as i32) * scale as i32;
+            let cy =
+                y + (HEADER_H as i32) * scale as i32 + index as i32 * (ROW_H as i32) * scale as i32;
             let color = if column.pk {
                 [0xf0, 0xc1, 0x4d]
             } else {
@@ -553,7 +545,16 @@ fn put(pixels: &mut [u8], width: u32, height: u32, x: i32, y: i32, color: [u8; 3
     pixels[index..index + 3].copy_from_slice(&color);
 }
 
-fn rect(pixels: &mut [u8], width: u32, height: u32, x: i32, y: i32, w: i32, h: i32, color: [u8; 3]) {
+fn rect(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: [u8; 3],
+) {
     for yy in y..(y + h).max(y) {
         for xx in x..(x + w).max(x) {
             put(pixels, width, height, xx, yy, color);
@@ -652,47 +653,121 @@ fn draw_text(
 
 fn glyph(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
-        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b10000, 0b11110, 0b00001, 0b00001, 0b11110],
-        '6' => [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b00001, 0b00001, 0b11110,
+        ],
+        '6' => [
+            0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+        ],
         ' ' => [0, 0, 0, 0, 0, 0, 0],
         '_' => [0, 0, 0, 0, 0, 0, 0b11111],
         '-' => [0, 0, 0, 0b11111, 0, 0, 0],
         '.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
-        _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
+        _ => [
+            0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111,
+        ],
     }
 }
 
@@ -879,6 +954,7 @@ impl TableXApp {
             .default_size(egui::vec2(920.0, 640.0))
             .min_width(640.0)
             .min_height(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
             .show(&ctx, |ui| {
                 let Some(session) = self.diagram.as_mut() else {
                     return;
@@ -901,7 +977,11 @@ impl TableXApp {
                         ui.spinner();
                         ui.label("Reading columns and foreign keys…");
                     } else if let Some(model) = &session.model {
-                        let extra = if model.truncated { " (first 40 tables)" } else { "" };
+                        let extra = if model.truncated {
+                            " (first 40 tables)"
+                        } else {
+                            ""
+                        };
                         ui.label(format!(
                             "{} tables · {} relationships{extra}",
                             model.tables.len(),
@@ -913,7 +993,10 @@ impl TableXApp {
                     ui.label(rich_text_error(ui, error));
                 }
                 ui.add_space(6.0);
-                let size = egui::vec2(ui.available_width().max(600.0), ui.available_height().max(360.0));
+                let size = egui::vec2(
+                    ui.available_width().max(600.0),
+                    ui.available_height().max(360.0),
+                );
                 let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
                 if response.dragged() {
                     drag = response.drag_delta();
@@ -990,9 +1073,7 @@ impl TableXApp {
                             model.tables.get(edge.to_table),
                         ) {
                             let lines = relation_lines(from, edge.from_col, to, edge.to_col);
-                            let pt = |p: (f32, f32)| {
-                                origin + Vec2::new(p.0 * zoom, p.1 * zoom)
-                            };
+                            let pt = |p: (f32, f32)| origin + Vec2::new(p.0 * zoom, p.1 * zoom);
                             painter.line_segment([pt(lines.shaft[0]), pt(lines.shaft[1])], stroke);
                             for toe in lines.toes {
                                 painter.line_segment([pt(toe[0]), pt(toe[1])], stroke);
@@ -1021,7 +1102,11 @@ impl TableXApp {
     }
 
     pub(super) fn export_diagram_png(&mut self) {
-        let Some(model) = self.diagram.as_ref().and_then(|session| session.model.clone()) else {
+        let Some(model) = self
+            .diagram
+            .as_ref()
+            .and_then(|session| session.model.clone())
+        else {
             self.push_toast("The diagram is still loading.");
             return;
         };
@@ -1029,29 +1114,34 @@ impl TableXApp {
             self.push_toast("There is nothing to export.");
             return;
         }
-        let bytes = render_png(&model);
         if let Some(path) = std::env::var_os("TABLEX_E2E_PNG") {
-            match std::fs::write(&path, &bytes) {
-                Ok(()) => self.push_toast(format!(
-                    "Exported {} tables to {}",
-                    model.tables.len(),
-                    path.to_string_lossy()
-                )),
-                Err(err) => self.push_toast(format!("Export failed: {err}")),
-            }
+            self.write_diagram_png(std::path::PathBuf::from(path));
             return;
         }
-        let Some(path) = files::pick_path(PickKind::SaveFile, "Export ER diagram", "diagram.png")
+        self.prompt_for(super::path_prompt::PathPurpose::Diagram);
+    }
+
+    pub(super) fn write_diagram_png(&mut self, path: std::path::PathBuf) {
+        let Some(model) = self
+            .diagram
+            .as_ref()
+            .and_then(|session| session.model.clone())
         else {
+            self.push_toast("The diagram is still loading.");
             return;
         };
+        let bytes = render_png(&model);
         let path = if path.extension().is_some() {
             path
         } else {
             path.with_extension("png")
         };
         match std::fs::write(&path, bytes) {
-            Ok(()) => self.push_toast(format!("Exported the diagram to {}", path.display())),
+            Ok(()) => self.push_toast(format!(
+                "Exported {} tables to {}",
+                model.tables.len(),
+                path.display()
+            )),
             Err(err) => self.push_toast(format!("Export failed: {err}")),
         }
     }
@@ -1078,7 +1168,11 @@ mod tests {
                 .collect(),
             rows: rows
                 .into_iter()
-                .map(|row| row.into_iter().map(|cell| CellValue::Text(cell.into())).collect())
+                .map(|row| {
+                    row.into_iter()
+                        .map(|cell| CellValue::Text(cell.into()))
+                        .collect()
+                })
                 .collect(),
             truncated: false,
         }
@@ -1098,7 +1192,12 @@ mod tests {
         let mut model = tables_from_result(Some(&columns));
         assert_eq!(model.tables.len(), 2);
         let fks = set(
-            &["table_name", "column_name", "foreign_table", "foreign_column"],
+            &[
+                "table_name",
+                "column_name",
+                "foreign_table",
+                "foreign_column",
+            ],
             vec![vec!["orders", "customer_id", "customers", "id"]],
         );
         apply_fks(&mut model, Some(&fks));

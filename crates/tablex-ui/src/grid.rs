@@ -146,11 +146,21 @@ pub fn data_grid(
         .rect_filled(body_rect, CornerRadius::ZERO, pal.canvas);
 
     // Session-scoped widths per result tab — survive navigations within the run.
+    // The name list is part of the key so Structure (name, type, nullable, …)
+    // does not reuse Data widths when both results have the same column count.
     let width_id = ui.scope_id().with(("grid-widths", tab_id));
+    let names_id = ui.scope_id().with(("grid-width-names", tab_id));
     let mut widths = ui
         .data(|data| data.get_temp::<Vec<f32>>(width_id))
         .unwrap_or_default();
-    if widths.len() != result.columns.len() {
+    let stored_names = ui.data(|data| data.get_temp::<Vec<String>>(names_id));
+    let names: Vec<String> = result
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let names_changed = stored_names.as_ref().is_some_and(|prev| prev != &names);
+    if widths.len() != result.columns.len() || names_changed {
         widths = default_widths(ui, result, column_meta);
     }
 
@@ -265,7 +275,10 @@ pub fn data_grid(
         column_meta,
     );
 
-    ui.data_mut(|data| data.insert_temp(width_id, widths));
+    ui.data_mut(|data| {
+        data.insert_temp(width_id, widths);
+        data.insert_temp(names_id, names);
+    });
     GridOutput {
         selected: selection,
         anchor: next_anchor,
@@ -614,6 +627,15 @@ fn measure_column(
     } else {
         sample
     };
+    // Header text is clipped short of the resize grab, and a sort mark (" ↓")
+    // is drawn on the same line once the column is sorted. Reserve both up
+    // front so a short name like `is_active` is not ellipsized to `is_acti…`.
+    let sort_room = ui
+        .painter()
+        .layout_no_wrap(" ↓".into(), theme::semi(12.0), Color32::WHITE)
+        .size()
+        .x;
+    let header = header + sort_room + RESIZE_GRAB;
     (header.max(sample) + CELL_PAD_X * 2.0).clamp(COL_MIN, max)
 }
 
@@ -903,13 +925,10 @@ fn body_rows(
                 // through the button; a double-click must not.
                 let pointer_clicked_chevron = value_menus
                     && pointer_on_chevron
-                    && ui.input(|input| {
-                        input.pointer.button_clicked(egui::PointerButton::Primary)
-                    });
-                let force_open = (secondary
-                    || open_bool_menu
-                    || (pointer_clicked_chevron && !menu_open))
-                    && !escape_pressed;
+                    && ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Primary));
+                let force_open =
+                    (secondary || open_bool_menu || (pointer_clicked_chevron && !menu_open))
+                        && !escape_pressed;
                 if force_open {
                     egui::Popup::open_id(ui.ctx(), menu_id);
                 }
@@ -1017,8 +1036,7 @@ fn body_rows(
                                 }
                             }
                         });
-                        if (menu_open || force_open)
-                            && !egui::Popup::is_id_open(ui.ctx(), menu_id)
+                        if (menu_open || force_open) && !egui::Popup::is_id_open(ui.ctx(), menu_id)
                         {
                             // The glyph was painted before the popup closed.
                             // Repaint now so it does not stick until the pointer moves.
@@ -1220,11 +1238,7 @@ fn paint_cell(
     pal: Palette,
     reserve_chevron: bool,
 ) {
-    let chevron_reserve = if reserve_chevron {
-        CHEVRON_HIT_W
-    } else {
-        0.0
-    };
+    let chevron_reserve = if reserve_chevron { CHEVRON_HIT_W } else { 0.0 };
     let text_rect = Rect::from_min_max(
         egui::pos2(rect.min.x + CELL_PAD_X, rect.min.y),
         egui::pos2(
@@ -1324,10 +1338,7 @@ fn column_resize_handle(column: Rect) -> Rect {
 }
 
 fn temporal_chevron_rect(cell: Rect) -> Rect {
-    Rect::from_min_max(
-        egui::pos2(cell.max.x - CHEVRON_HIT_W, cell.min.y),
-        cell.max,
-    )
+    Rect::from_min_max(egui::pos2(cell.max.x - CHEVRON_HIT_W, cell.min.y), cell.max)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1354,13 +1365,7 @@ fn bool_last_click_id() -> egui::Id {
 /// cell, and a click in the old gap beside the chevron is a different widget,
 /// so `button_double_clicked` was false about one time in six. Pair clicks on
 /// the same cell ourselves.
-fn boolean_second_click(
-    ui: &egui::Ui,
-    tab: u64,
-    row: usize,
-    col: usize,
-    cell: Rect,
-) -> bool {
+fn boolean_second_click(ui: &egui::Ui, tab: u64, row: usize, col: usize, cell: Rect) -> bool {
     let (pressed, released, egui_double, time, pos) = ui.input(|input| {
         let pointer = &input.pointer;
         (
@@ -2179,6 +2184,154 @@ mod tests {
         );
     }
 
+    /// `is_active` must fit the header, the sort mark, and the resize grab.
+    #[test]
+    fn default_width_fits_short_header_and_sort_mark() {
+        let ctx = egui::Context::default();
+        let result = ResultSet {
+            columns: vec![ColumnInfo {
+                name: "is_active".into(),
+                type_name: "boolean".into(),
+            }],
+            rows: vec![vec![CellValue::Text("1".into())]],
+            truncated: false,
+        };
+        let mut width = 0.0;
+        let mut need = 0.0;
+        let mut full = ctx.run_ui(screen_input(), |ui| {
+            let header = ui
+                .painter()
+                .layout_no_wrap("is_active".into(), theme::semi(12.0), Color32::WHITE)
+                .size()
+                .x;
+            let sort = ui
+                .painter()
+                .layout_no_wrap(" ↓".into(), theme::semi(12.0), Color32::WHITE)
+                .size()
+                .x;
+            need = header + sort + RESIZE_GRAB + CELL_PAD_X * 2.0;
+            data_grid(
+                ui,
+                42,
+                &result,
+                &[],
+                0,
+                None,
+                &HashSet::new(),
+                &HashMap::new(),
+                None,
+                true,
+                &[],
+                true,
+                &[],
+                &HashSet::new(),
+                None,
+            );
+            let width_id = ui.scope_id().with(("grid-widths", 42u64));
+            width = ui.data(|data| data.get_temp::<Vec<f32>>(width_id)).unwrap()[0];
+        });
+        full.textures_delta.clear();
+        assert!(
+            width + 0.5 >= need,
+            "is_active width {width:.1} is under header+sort+grab {need:.1}"
+        );
+    }
+
+    /// Structure uses the same grid. A six-column data page must not keep its
+    /// widths when the headers become `nullable` / `foreign_key`.
+    #[test]
+    fn structure_headers_fit_instead_of_reusing_data_widths() {
+        use std::collections::{HashMap, HashSet};
+
+        let ctx = egui::Context::default();
+        let data = ResultSet {
+            columns: ["id", "name", "email", "city", "is_active", "verified"]
+                .into_iter()
+                .map(|name| ColumnInfo {
+                    name: name.into(),
+                    type_name: "text".into(),
+                })
+                .collect(),
+            rows: vec![vec![
+                CellValue::Text("1".into()),
+                CellValue::Text("Ada".into()),
+                CellValue::Text("ada@example.com".into()),
+                CellValue::Text("London".into()),
+                CellValue::Text("1".into()),
+                CellValue::Text("0".into()),
+            ]],
+            truncated: false,
+        };
+        let structure = ResultSet {
+            columns: ["name", "type", "nullable", "default", "key", "foreign_key"]
+                .into_iter()
+                .map(|name| ColumnInfo {
+                    name: name.into(),
+                    type_name: "text".into(),
+                })
+                .collect(),
+            rows: vec![vec![
+                CellValue::Text("id".into()),
+                CellValue::Text("INTEGER".into()),
+                CellValue::Text("NO".into()),
+                CellValue::Null,
+                CellValue::Text("PK".into()),
+                CellValue::Text("".into()),
+            ]],
+            truncated: false,
+        };
+        let paint = |result: &ResultSet| {
+            let mut widths = Vec::new();
+            let mut full = ctx.run_ui(screen_input(), |ui| {
+                data_grid(
+                    ui,
+                    8,
+                    result,
+                    &[],
+                    0,
+                    None,
+                    &HashSet::new(),
+                    &HashMap::new(),
+                    None,
+                    false,
+                    &[],
+                    false,
+                    &[],
+                    &HashSet::new(),
+                    None,
+                );
+                let width_id = ui.scope_id().with(("grid-widths", 8u64));
+                widths = ui.data(|data| data.get_temp::<Vec<f32>>(width_id)).unwrap();
+            });
+            full.textures_delta.clear();
+            widths
+        };
+        let _data_widths = paint(&data);
+        let widths = paint(&structure);
+        let mut full = ctx.run_ui(screen_input(), |ui| {
+            for (index, column) in structure.columns.iter().enumerate() {
+                let header = ui
+                    .painter()
+                    .layout_no_wrap(column.name.clone(), theme::semi(12.0), Color32::WHITE)
+                    .size()
+                    .x;
+                let sort = ui
+                    .painter()
+                    .layout_no_wrap(" ↓".into(), theme::semi(12.0), Color32::WHITE)
+                    .size()
+                    .x;
+                let need = header + sort + RESIZE_GRAB + CELL_PAD_X * 2.0;
+                assert!(
+                    widths[index] + 0.5 >= need,
+                    "{} width {:.1} is under header+sort+grab {need:.1}",
+                    column.name,
+                    widths[index]
+                );
+            }
+        });
+        full.textures_delta.clear();
+    }
+
     /// One Escape closes the boolean menu and leaves the row selection alone.
     #[test]
     fn bool_menu_closes_on_one_escape_and_keeps_selection() {
@@ -2513,10 +2666,7 @@ mod tests {
             ],
             rows: vec![
                 vec![CellValue::Text("Ada".into()), CellValue::Text("1".into())],
-                vec![
-                    CellValue::Text("Grace".into()),
-                    CellValue::Text("0".into()),
-                ],
+                vec![CellValue::Text("Grace".into()), CellValue::Text("0".into())],
             ],
             truncated: false,
         };
@@ -2837,7 +2987,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn separator_point_is_inside_the_resize_handle() {
         let column = Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(80.0, 24.0));
@@ -2927,7 +3076,9 @@ mod tests {
         };
         frame(vec![egui::Event::PointerMoved(on_rule)]);
         frame(vec![press(on_rule, true)]);
-        frame(vec![egui::Event::PointerMoved(on_rule.lerp(dragged_to, 0.5))]);
+        frame(vec![egui::Event::PointerMoved(
+            on_rule.lerp(dragged_to, 0.5),
+        )]);
         frame(vec![egui::Event::PointerMoved(dragged_to)]);
         frame(vec![press(dragged_to, false)]);
         let after = ctx
