@@ -28,6 +28,7 @@ mod menu;
 mod menu_model;
 mod native_menu;
 mod panes;
+mod path_prompt;
 mod pending_history;
 mod query_pages;
 mod scripts;
@@ -109,6 +110,18 @@ pub struct TableXApp {
     ui_zoom: f32,
     /// Focus the Items search on the next frame.
     focus_item_search: bool,
+    /// Items search had keyboard focus last frame (Open Anything).
+    item_search_focused: bool,
+    /// Highlighted row in the filtered Items list while search is focused.
+    item_nav: usize,
+    /// Filtered row count from the previous frame, so Down stops on the last row.
+    item_nav_len: usize,
+    /// Filter text that `item_nav` belongs to. A new query jumps back to the first hit.
+    item_nav_query: String,
+    /// Scroll the highlighted Items row into view after an arrow key.
+    item_nav_follow: bool,
+    /// In-app path field used when the machine has no native file dialog.
+    path_prompt: Option<path_prompt::PathPrompt>,
     fullscreen: bool,
     /// Short confirmation for toolbar actions. Empty when nothing should show.
     toast: String,
@@ -738,6 +751,12 @@ impl TableXApp {
             show_results: true,
             ui_zoom: 1.0,
             focus_item_search: false,
+            item_search_focused: false,
+            item_nav: 0,
+            item_nav_len: 0,
+            item_nav_query: String::new(),
+            item_nav_follow: false,
+            path_prompt: None,
             fullscreen: false,
             toast: String::new(),
             toast_until: 0.0,
@@ -1780,53 +1799,36 @@ impl TableXApp {
 
     fn backup_selected(&mut self) {
         let Some(id) = self.focus_id() else {
-            self.status = "Select a connection to back up".into();
+            self.push_toast("Select a connection to back up.");
             return;
         };
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
         if config.engine != EngineKind::Sqlite {
-            self.status = "Server dumps aren't in this version yet.".into();
+            self.push_toast("Server dumps aren't in this version yet.");
             return;
         }
-        let src = Path::new(&config.file_path);
-        if !src.is_file() {
-            self.status = "SQLite file was not found".into();
+        if !Path::new(&config.file_path).is_file() {
+            self.push_toast("SQLite file was not found.");
             return;
         }
-        let dest = format!("{}.bak", config.file_path);
-        match std::fs::copy(src, &dest) {
-            Ok(bytes) => self.status = format!("Backed up {bytes} bytes to {dest}"),
-            Err(err) => self.status = format!("Backup failed: {err}"),
-        }
+        self.prompt_for(path_prompt::PathPurpose::Backup { id });
     }
 
     fn restore_selected(&mut self) {
         let Some(id) = self.focus_id() else {
-            self.status = "Select a connection to restore".into();
+            self.push_toast("Select a connection to restore.");
             return;
         };
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
         if config.engine != EngineKind::Sqlite {
-            self.status = "Server dumps aren't in this version yet.".into();
+            self.push_toast("Server dumps aren't in this version yet.");
             return;
         }
-        let bak = format!("{}.bak", config.file_path);
-        if !Path::new(&bak).is_file() {
-            self.status = format!("No backup file at {bak}");
-            return;
-        }
-        self.disconnect_id(id);
-        self.live.remove(&id);
-        match std::fs::copy(&bak, &config.file_path) {
-            Ok(_) => {
-                self.status = format!("Restored from {bak}. Connect again to open it.");
-            }
-            Err(err) => self.status = format!("Restore failed: {err}"),
-        }
+        self.prompt_for(path_prompt::PathPurpose::Restore { id });
     }
 
     fn open_table(&mut self, connection_id: Uuid, schema: &str, table: &str) {
@@ -2926,12 +2928,7 @@ impl TableXApp {
                 .unwrap_or(CellValue::Null);
             crate::value_menu::cell_matches_bool(&cell, true)
         };
-        self.write_cell(
-            tab_id,
-            row,
-            column,
-            table_sql::PendingValue::Bool(!current),
-        );
+        self.write_cell(tab_id, row, column, table_sql::PendingValue::Bool(!current));
         true
     }
 
@@ -3034,7 +3031,8 @@ impl TableXApp {
                     .insert(column.to_string(), value.clone());
             }
         }
-        let mut after = pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
+        let mut after =
+            pending_history::snapshot_cells(&self.tabs[index].pending, &base_rows, column);
         let rows_after = pending_history::capture_rows(
             &self.tabs[index].pending_deletes,
             &self.tabs[index].pending_inserts,
@@ -3230,6 +3228,9 @@ impl TableXApp {
 impl eframe::App for TableXApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.ctx = ui.ctx().clone();
+        if self.path_prompt.is_some() && menu::consume_escape(&self.ctx) {
+            self.path_prompt = None;
+        }
         self.sample_frame_time();
         self.poll();
         self.finish_pending_restore();

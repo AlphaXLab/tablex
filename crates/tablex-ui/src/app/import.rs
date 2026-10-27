@@ -22,7 +22,6 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
-use super::files::{pick_folder, pick_import_files, pick_import_job};
 use super::import_logic::{
     action_for_target_name, apply_source_select, column_map_entries, default_column_map,
     file_stem_label, included_column_count, kind_for_path, partition_dropped, validate_column_map,
@@ -306,10 +305,7 @@ impl ImportState {
 
 impl TableXApp {
     pub(super) fn import_preview_ready(&self) -> bool {
-        self.import
-            .mappings
-            .iter()
-            .any(|row| !row.rows.is_empty())
+        self.import.mappings.iter().any(|row| !row.rows.is_empty())
     }
 
     pub(super) fn open_import_tsv(&mut self) {
@@ -988,7 +984,7 @@ impl TableXApp {
                         } else {
                             format!("{}  ·  coming soon", option.label())
                         };
-                        ui.selectable_value(&mut kind, option, label);
+                        crate::widgets::combo_select(ui, &mut kind, option, label);
                     }
                 });
             if kind != self.import.source_kind {
@@ -1063,14 +1059,7 @@ impl TableXApp {
         }
         ui.add_space(6.0);
         if quiet_button(ui, Icon::Plus, "Add files…").clicked() {
-            if let Some(message) = super::files::picker_unavailable_message() {
-                self.push_toast(message);
-            } else {
-                match pick_import_files(self.import.source_kind) {
-                    Some(paths) if !paths.is_empty() => self.add_import_paths(paths),
-                    _ => {}
-                }
-            }
+            self.prompt_for(super::path_prompt::PathPurpose::ImportAdd);
         }
         ui.add_space(8.0);
         match self.import.source_kind {
@@ -1114,7 +1103,7 @@ impl TableXApp {
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for option in DelimiterChoice::all() {
-                        ui.selectable_value(&mut delimiter, option, option.label());
+                        crate::widgets::combo_select(ui, &mut delimiter, option, option.label());
                     }
                 });
             self.import.delimiter = delimiter;
@@ -1176,9 +1165,9 @@ impl TableXApp {
             })
             .width(ui.available_width())
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut database, String::new(), "All databases");
+                crate::widgets::combo_select(ui, &mut database, String::new(), "All databases");
                 for name in &schemas {
-                    ui.selectable_value(&mut database, name.clone(), name);
+                    crate::widgets::combo_select(ui, &mut database, name.clone(), name);
                 }
             });
         self.import.source_database = database;
@@ -1292,9 +1281,15 @@ impl TableXApp {
                 .selected_text(target_kind_label(destination))
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut destination, TargetKind::Database, "Database");
+                    crate::widgets::combo_select(
+                        ui,
+                        &mut destination,
+                        TargetKind::Database,
+                        "Database",
+                    );
                     for format in OutputFormat::all() {
-                        ui.selectable_value(
+                        crate::widgets::combo_select(
+                            ui,
                             &mut destination,
                             TargetKind::Files(format),
                             format.label(),
@@ -1318,9 +1313,7 @@ impl TableXApp {
                 self.import.output_dir = folder;
                 ui.add_space(6.0);
                 if quiet_button(ui, Icon::Import, "Browse…").clicked() {
-                    if let Some(path) = pick_folder("Output folder") {
-                        self.import.output_dir = path.display().to_string();
-                    }
+                    self.prompt_for(super::path_prompt::PathPurpose::ImportOutput);
                 }
                 return;
             }
@@ -1375,7 +1368,7 @@ impl TableXApp {
                     .width(ui.available_width())
                     .show_ui(ui, |ui| {
                         for name in &schemas {
-                            ui.selectable_value(&mut schema, name.clone(), name);
+                            crate::widgets::combo_select(ui, &mut schema, name.clone(), name);
                         }
                     });
                 if schema != self.import.target_schema {
@@ -1423,7 +1416,7 @@ impl TableXApp {
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for (id, name) in options {
-                    ui.selectable_value(&mut picked, id, name);
+                    crate::widgets::combo_select(ui, &mut picked, id, name);
                 }
             });
         if source {
@@ -1519,7 +1512,12 @@ impl TableXApp {
                                 .width(148.0)
                                 .show_ui(ui, |ui| {
                                     for option in ImportAction::all() {
-                                        ui.selectable_value(&mut action, option, option.label());
+                                        crate::widgets::combo_select(
+                                            ui,
+                                            &mut action,
+                                            option,
+                                            option.label(),
+                                        );
                                     }
                                 });
                         }
@@ -1801,7 +1799,7 @@ impl TableXApp {
                                 .width(150.0)
                                 .show_ui(ui, |ui| {
                                     for name in &source_columns {
-                                        ui.selectable_value(&mut source, name.clone(), name);
+                                        crate::widgets::combo_select(ui, &mut source, name.clone(), name);
                                     }
                                 });
                             if source != draft.rows[index].source {
@@ -1820,7 +1818,7 @@ impl TableXApp {
                                 .width(36.0)
                                 .show_ui(ui, |ui| {
                                     for name in &choices {
-                                        ui.selectable_value(&mut target, name.clone(), name);
+                                        crate::widgets::combo_select(ui, &mut target, name.clone(), name);
                                     }
                                 });
                             if target != draft.rows[index].target {
@@ -2182,10 +2180,10 @@ impl TableXApp {
     pub(super) fn save_current_import_job(&mut self) {
         let dir = import_jobs_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let suggested = dir.join("import.tablex-import");
-        let Some(path) = pick_import_job(true, &suggested) else {
-            return;
-        };
+        self.prompt_for(super::path_prompt::PathPurpose::ImportJobSave);
+    }
+
+    pub(super) fn write_import_job_at(&mut self, path: PathBuf) {
         let document = self.import_document();
         match save_import_job(&path, &document) {
             Ok(()) => {
@@ -2200,14 +2198,32 @@ impl TableXApp {
     }
 
     pub(super) fn open_saved_import_job(&mut self) {
-        let dir = import_jobs_dir();
-        let Some(path) = pick_import_job(false, dir.as_path()) else {
-            return;
-        };
+        self.prompt_for(super::path_prompt::PathPurpose::ImportJobOpen);
+    }
+
+    pub(super) fn read_import_job_at(&mut self, path: PathBuf) {
         match load_import_job(&path) {
             Ok(document) => self.apply_import_document(document),
             Err(err) => self.push_toast(err.to_string()),
         }
+    }
+
+    pub(super) fn prompt_import_file(&mut self) {
+        if self.screen == super::Screen::Import {
+            self.prompt_for(super::path_prompt::PathPurpose::ImportAdd);
+        }
+    }
+
+    pub(super) fn import_output_dir(&self) -> String {
+        self.import.output_dir.clone()
+    }
+
+    pub(super) fn set_import_output_dir(&mut self, dir: String) {
+        self.import.output_dir = dir;
+    }
+
+    pub(super) fn native_import_files(&self) -> Option<Vec<PathBuf>> {
+        super::files::pick_import_files(self.import.source_kind)
     }
 
     pub(super) fn open_connection_import(&mut self, id: uuid::Uuid) {

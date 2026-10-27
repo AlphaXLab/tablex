@@ -4,7 +4,7 @@ use tablex_core::{EngineKind, Environment, PasswordStorage, SshAuthMethod, SslMo
 use crate::theme;
 use crate::widgets;
 
-use super::files::{self, PickKind};
+use super::path_prompt::PathPurpose;
 use super::TableXApp;
 
 /// Compact TablePlus-sized connection sheet.
@@ -31,6 +31,7 @@ impl TableXApp {
         }
         self.show_settings_dialog();
         self.show_save_as_dialog();
+        self.show_path_prompt();
         if self.show_form {
             if super::menu::consume_escape(&self.ctx) {
                 self.show_form = false;
@@ -180,7 +181,8 @@ impl TableXApp {
                     .width(130.0)
                     .show_ui(ui, |ui| {
                         for environment in Environment::all() {
-                            ui.selectable_value(
+                            crate::widgets::combo_select(
+                                ui,
                                 &mut self.form.environment,
                                 environment,
                                 environment.label(),
@@ -205,7 +207,12 @@ impl TableXApp {
                 .width(field_w.min(220.0))
                 .show_ui(ui, |ui| {
                     for engine in EngineKind::all() {
-                        ui.selectable_value(&mut self.form.engine, engine, engine.label());
+                        crate::widgets::combo_select(
+                            ui,
+                            &mut self.form.engine,
+                            engine,
+                            engine.label(),
+                        );
                     }
                 });
         });
@@ -234,6 +241,7 @@ impl TableXApp {
 
         match self.form.engine {
             EngineKind::Sqlite => {
+                let mut browse_sqlite = false;
                 form_row(ui, label_w, "File", |ui| {
                     ui.horizontal(|ui| {
                         ui.add(
@@ -242,16 +250,13 @@ impl TableXApp {
                                 .desired_width((field_w - 72.0).max(160.0)),
                         );
                         if ui.button("Browse…").clicked() {
-                            if let Some(path) = files::pick_path(
-                                PickKind::OpenAny,
-                                "SQLite database",
-                                &self.form.file_path,
-                            ) {
-                                self.form.file_path = path.display().to_string();
-                            }
+                            browse_sqlite = true;
                         }
                     });
                 });
+                if browse_sqlite {
+                    self.prompt_for(PathPurpose::SqliteBrowse);
+                }
                 ui.horizontal(|ui| {
                     ui.add_sized([label_w, 18.0], egui::Label::new(""));
                     ui.checkbox(
@@ -268,7 +273,8 @@ impl TableXApp {
                         .width(field_w.min(280.0))
                         .show_ui(ui, |ui| {
                             for mode in SslMode::all() {
-                                ui.selectable_value(
+                                crate::widgets::combo_select(
+                                    ui,
                                     &mut self.form.ssl_mode,
                                     mode,
                                     mode.dialog_label(),
@@ -291,9 +297,12 @@ impl TableXApp {
                 });
                 ui.add_space(4.0);
                 if self.form.encrypt && !self.form.trust_server_certificate {
+                    let mut pick_ca = false;
                     form_row(ui, label_w, "SSL CA", |ui| {
                         ui.horizontal(|ui| {
-                            ssl_pick_button(ui, "CA Cert…", &mut self.form.ssl_ca);
+                            if ssl_pick_button(ui, "CA Cert…", &self.form.ssl_ca) {
+                                pick_ca = true;
+                            }
                             if !self.form.ssl_ca.is_empty()
                                 && ui
                                     .button(RichText::new("—").strong())
@@ -304,6 +313,9 @@ impl TableXApp {
                             }
                         });
                     });
+                    if pick_ca {
+                        self.prompt_for(PathPurpose::SslCa);
+                    }
                 }
             }
             EngineKind::Redis => {
@@ -326,7 +338,8 @@ impl TableXApp {
                                 SslMode::VerifyCa,
                                 SslMode::VerifyFull,
                             ] {
-                                ui.selectable_value(
+                                crate::widgets::combo_select(
+                                    ui,
                                     &mut self.form.ssl_mode,
                                     mode,
                                     mode.dialog_label(),
@@ -377,7 +390,8 @@ impl TableXApp {
                         .width(field_w.min(220.0))
                         .show_ui(ui, |ui| {
                             for method in SshAuthMethod::all() {
-                                ui.selectable_value(
+                                crate::widgets::combo_select(
+                                    ui,
                                     &mut self.form.ssh_auth,
                                     method,
                                     method.label(),
@@ -397,6 +411,7 @@ impl TableXApp {
                         });
                     }
                     SshAuthMethod::PrivateKey => {
+                        let mut browse_key = false;
                         form_row(ui, label_w, "Private key", |ui| {
                             ui.horizontal(|ui| {
                                 ui.add(
@@ -405,16 +420,13 @@ impl TableXApp {
                                         .desired_width((field_w - 72.0).max(160.0)),
                                 );
                                 if ui.button("Browse…").clicked() {
-                                    if let Some(path) = files::pick_path(
-                                        PickKind::OpenAny,
-                                        "SSH private key",
-                                        &self.form.ssh_private_key,
-                                    ) {
-                                        self.form.ssh_private_key = path.display().to_string();
-                                    }
+                                    browse_key = true;
                                 }
                             });
                         });
+                        if browse_key {
+                            self.prompt_for(PathPurpose::SshKey);
+                        }
                         form_row(ui, label_w, "Passphrase", |ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.form.ssh_passphrase)
@@ -538,7 +550,8 @@ impl TableXApp {
                     .width(148.0)
                     .show_ui(ui, |ui| {
                         for mode in PasswordStorage::all() {
-                            ui.selectable_value(
+                            crate::widgets::combo_select(
+                                ui,
                                 &mut self.form.password_storage,
                                 mode,
                                 mode.label(),
@@ -560,11 +573,18 @@ impl TableXApp {
     }
 
     fn ssl_keys_row(&mut self, ui: &mut egui::Ui, label_w: f32) {
+        let mut picked = None;
         form_row(ui, label_w, "SSL keys", |ui| {
             ui.horizontal(|ui| {
-                ssl_pick_button(ui, "Key…", &mut self.form.ssl_key);
-                ssl_pick_button(ui, "Cert…", &mut self.form.ssl_cert);
-                ssl_pick_button(ui, "CA Cert…", &mut self.form.ssl_ca);
+                if ssl_pick_button(ui, "Key…", &self.form.ssl_key) {
+                    picked = Some(PathPurpose::SslKey);
+                }
+                if ssl_pick_button(ui, "Cert…", &self.form.ssl_cert) {
+                    picked = Some(PathPurpose::SslCert);
+                }
+                if ssl_pick_button(ui, "CA Cert…", &self.form.ssl_ca) {
+                    picked = Some(PathPurpose::SslCa);
+                }
                 if (!self.form.ssl_key.is_empty()
                     || !self.form.ssl_cert.is_empty()
                     || !self.form.ssl_ca.is_empty())
@@ -579,6 +599,9 @@ impl TableXApp {
                 }
             });
         });
+        if let Some(purpose) = picked {
+            self.prompt_for(purpose);
+        }
     }
 }
 
@@ -638,7 +661,7 @@ pub(super) fn layout_trace(name: &str, width: f32, height: f32) {
     }
 }
 
-fn ssl_pick_button(ui: &mut egui::Ui, label: &str, path: &mut String) {
+fn ssl_pick_button(ui: &mut egui::Ui, label: &str, path: &str) -> bool {
     let text = if path.trim().is_empty() {
         label.to_string()
     } else {
@@ -651,11 +674,7 @@ fn ssl_pick_button(ui: &mut egui::Ui, label: &str, path: &mut String) {
     let response = ui.button(text).on_hover_text(if path.is_empty() {
         label.to_string()
     } else {
-        path.clone()
+        path.to_string()
     });
-    if response.clicked() {
-        if let Some(picked) = files::pick_path(PickKind::OpenAny, label, path) {
-            *path = picked.display().to_string();
-        }
-    }
+    response.clicked()
 }

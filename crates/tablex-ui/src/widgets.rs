@@ -168,7 +168,10 @@ pub fn search_field(
             StrokeKind::Inside,
         );
     }
-    response.union(edit)
+    // `has_focus` / `surrender_focus` follow the response id. The outer hover
+    // rect is not the TextEdit, so union must keep the editor's id or Open
+    // Anything never sees that the field is focused (Enter and arrows no-op).
+    edit.union(response)
 }
 
 pub fn wide_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
@@ -363,8 +366,105 @@ pub fn section_header(
     }
 }
 
+/// One combo / dropdown row. The whole row is the click target, including the
+/// glyph itself. `selectable_value` misses clicks on short labels like `>`.
+pub fn combo_select<T: PartialEq>(
+    ui: &mut egui::Ui,
+    current: &mut T,
+    value: T,
+    label: impl AsRef<str>,
+) -> egui::Response {
+    let label = label.as_ref();
+    let selected = *current == value;
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), theme::ui(13.0), Color32::WHITE)
+        .size()
+        .x;
+    let width = ui.available_width().max(text_w + 16.0);
+    let height = ui.spacing().interact_size.y.max(22.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let pal = colors(ui);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), pal.accent);
+    } else if selected {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), pal.selection);
+    }
+    ui.painter().text(
+        rect.left_center() + egui::vec2(8.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        theme::ui(13.0),
+        if response.hovered() {
+            Color32::WHITE
+        } else {
+            pal.text
+        },
+    );
+    if response.clicked() && !selected {
+        *current = value;
+    }
+    response
+}
+
 pub fn faint(text: impl Into<String>, pal: Palette) -> egui::RichText {
     egui::RichText::new(text.into())
         .color(pal.text_faint)
         .size(12.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::combo_select;
+    use eframe::egui::{self, Context, Event, PointerButton, Pos2, Rect, Vec2};
+
+    fn screen() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+            focused: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clicking_the_operator_glyph_selects_the_row() {
+        let ctx = Context::default();
+        let mut picked = "eq".to_string();
+        let mut glyph = Pos2::ZERO;
+        {
+            let mut discover = |ui: &mut egui::Ui| {
+                let response = combo_select(ui, &mut picked, "gt".to_string(), ">");
+                glyph = response.rect.left_center() + Vec2::new(10.0, 0.0);
+                assert!(response.rect.contains(glyph));
+                assert!(response.rect.width() > 80.0, "{}", response.rect.width());
+            };
+            let mut full = ctx.run_ui(screen(), &mut discover);
+            full.textures_delta.clear();
+        }
+        let mut paint = |ui: &mut egui::Ui| {
+            combo_select(ui, &mut picked, "gt".to_string(), ">");
+        };
+        let mut input = screen();
+        input.events.push(Event::PointerMoved(glyph));
+        input.events.push(Event::PointerButton {
+            pos: glyph,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        let mut full = ctx.run_ui(input.clone(), &mut paint);
+        full.textures_delta.clear();
+        input.events.pop();
+        input.events.push(Event::PointerButton {
+            pos: glyph,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        let mut full = ctx.run_ui(input, &mut paint);
+        full.textures_delta.clear();
+        assert_eq!(picked, "gt");
+    }
 }

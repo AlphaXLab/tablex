@@ -170,7 +170,11 @@ pub(super) fn drop_sql(engine: EngineKind, name: &str, host: &str) -> Result<Str
             Ok(format!("DROP ROLE {ident}"))
         }
         EngineKind::Mysql => {
-            let host = if host.trim().is_empty() { "%" } else { host.trim() };
+            let host = if host.trim().is_empty() {
+                "%"
+            } else {
+                host.trim()
+            };
             Ok(format!("DROP USER {}@{}", lit(name), lit(host)))
         }
         other => Err(unsupported_reason(other)
@@ -257,7 +261,11 @@ pub(super) fn grant_sql(
 
 pub(super) fn show_grants_sql(user: &str, host: &str) -> Result<String, String> {
     check_name(user)?;
-    let host = if host.trim().is_empty() { "%" } else { host.trim() };
+    let host = if host.trim().is_empty() {
+        "%"
+    } else {
+        host.trim()
+    };
     Ok(format!("SHOW GRANTS FOR {}@{}", lit(user), lit(host)))
 }
 
@@ -409,10 +417,7 @@ impl TableXApp {
         let Some(session) = self.users.as_mut() else {
             return;
         };
-        session.grants = result
-            .as_ref()
-            .map(grants_text)
-            .unwrap_or_default();
+        session.grants = result.as_ref().map(grants_text).unwrap_or_default();
         session.loading = false;
     }
 
@@ -554,7 +559,9 @@ impl TableXApp {
                     }
                 });
                 ui.add_space(8.0);
-                let selected = session.selected.and_then(|index| session.rows.get(index).cloned());
+                let selected = session
+                    .selected
+                    .and_then(|index| session.rows.get(index).cloned());
                 if let Some(user) = selected {
                     ui.label(RichText::new(format!("Selected: {}", user.label())).strong());
                     let drop_label = if session.drop_armed {
@@ -605,7 +612,8 @@ impl TableXApp {
                             .width(140.0)
                             .show_ui(ui, |ui| {
                                 for privilege in PRIVILEGES {
-                                    ui.selectable_value(
+                                    crate::widgets::combo_select(
+                                        ui,
                                         &mut session.privilege,
                                         privilege.to_string(),
                                         privilege,

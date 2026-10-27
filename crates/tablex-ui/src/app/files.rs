@@ -17,6 +17,14 @@ pub(super) enum PickKind {
     OpenAny,
 }
 
+/// Native dialogs are usable on this machine.
+///
+/// Linux needs zenity. When this is false, callers open the in-app path field
+/// instead of treating a missing dialog as a cancel.
+pub(super) fn native_picker_ready() -> bool {
+    picker_unavailable_message().is_none()
+}
+
 /// `rfd` on Linux shells out to zenity and returns `None` both when the person
 /// cancels and when zenity is missing. Callers can toast this before opening.
 pub(super) fn picker_unavailable_message() -> Option<&'static str> {

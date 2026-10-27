@@ -96,7 +96,10 @@ impl ToolbarId {
 }
 
 pub(super) fn default_ids() -> Vec<String> {
-    ToolbarId::all().iter().map(|item| item.id().to_string()).collect()
+    ToolbarId::all()
+        .iter()
+        .map(|item| item.id().to_string())
+        .collect()
 }
 
 pub(super) fn is_default(saved: &[String]) -> bool {
@@ -107,7 +110,10 @@ pub(super) fn visible_ids(saved: &[String]) -> Vec<ToolbarId> {
     if is_default(saved) {
         return ToolbarId::all().to_vec();
     }
-    saved.iter().filter_map(|text| ToolbarId::parse(text)).collect()
+    saved
+        .iter()
+        .filter_map(|text| ToolbarId::parse(text))
+        .collect()
 }
 
 fn custom_right_width(count: usize) -> f32 {
@@ -151,7 +157,9 @@ impl TableXApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
             .show(&ctx, |ui| {
                 ui.set_min_width(328.0);
-                ui.label("Show, hide, and reorder the toolbar. Reset restores the original layout.");
+                ui.label(
+                    "Show, hide, and reorder the toolbar. Reset restores the original layout.",
+                );
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
                     .id_salt("toolbar-custom-list")
@@ -165,7 +173,12 @@ impl TableXApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.add_enabled(index + 1 < count, egui::Button::new("Down")).clicked()
+                                        if ui
+                                            .add_enabled(
+                                                index + 1 < count,
+                                                egui::Button::new("Down"),
+                                            )
+                                            .clicked()
                                         {
                                             move_by = Some((index, 1));
                                         }
@@ -259,7 +272,9 @@ impl TableXApp {
                     .map(|schema| schema.name.clone())
                     .filter(|name| {
                         focus_engine
-                            .map(|engine| show_system || !super::workspace::is_system_schema(engine, name))
+                            .map(|engine| {
+                                show_system || !super::workspace::is_system_schema(engine, name)
+                            })
                             .unwrap_or(true)
                     })
                     .collect()
@@ -325,10 +340,8 @@ impl TableXApp {
                 ui.add_space(theme::toolbar_pill_leading());
                 let right_w = custom_right_width(right.len());
                 let pill_w = (ui.available_width() - right_w).max(theme::TOOLBAR_PILL_MIN);
-                let (pill_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(pill_w, theme::TOOLBAR_PILL_H),
-                    Sense::hover(),
-                );
+                let (pill_rect, _) = ui
+                    .allocate_exact_size(egui::vec2(pill_w, theme::TOOLBAR_PILL_H), Sense::hover());
                 if let Some((text, environment)) = &pill {
                     super::workspace::paint_status_pill(
                         ui.painter(),
@@ -443,8 +456,12 @@ impl TableXApp {
             }
             ToolbarId::Schemas => {
                 let pal = theme::palette(ui.visuals().dark_mode);
-                let db_button =
-                    widgets::toolbar_icon(ui, Icon::Database, "Schemas", self.schema_focus.is_some());
+                let db_button = widgets::toolbar_icon(
+                    ui,
+                    Icon::Database,
+                    "Schemas",
+                    self.schema_focus.is_some(),
+                );
                 egui::Popup::menu(&db_button).show(|ui| {
                     ui.set_min_width(180.0);
                     if ui
@@ -504,14 +521,20 @@ impl TableXApp {
                     });
             }
             ToolbarId::Sidebar => {
-                if widgets::panel_toggle(ui, Icon::SidebarLeft, "Toggle sidebar", *sidebar).clicked()
+                if widgets::panel_toggle(ui, Icon::SidebarLeft, "Toggle sidebar", *sidebar)
+                    .clicked()
                 {
                     *sidebar = !*sidebar;
                 }
             }
             ToolbarId::Log => {
-                if widgets::panel_toggle(ui, Icon::PanelBottom, "Toggle statement log", self.show_log)
-                    .clicked()
+                if widgets::panel_toggle(
+                    ui,
+                    Icon::PanelBottom,
+                    "Toggle statement log",
+                    self.show_log,
+                )
+                .clicked()
                 {
                     self.show_log = !self.show_log;
                 }

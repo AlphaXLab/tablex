@@ -641,7 +641,8 @@ impl TableXApp {
         }
         self.menu_guard = Some((key, pass));
         match action {
-            MenuAction::Open | MenuAction::OpenConnection => {
+            MenuAction::Open => self.prompt_for(super::path_prompt::PathPurpose::OpenSqlite),
+            MenuAction::OpenConnection => {
                 self.screen = Screen::Welcome;
                 self.push_toast("Choose a connection.");
             }
@@ -651,22 +652,26 @@ impl TableXApp {
             MenuAction::NextWorkspace => self.cycle_workspace(1),
             MenuAction::PrevWorkspace => self.cycle_workspace(-1),
             MenuAction::NewSql | MenuAction::NewTab => self.new_query(),
-            MenuAction::Backup => {
-                self.backup_selected();
-                let message = self.status.clone();
-                self.push_toast(message);
-            }
-            MenuAction::Restore => {
-                self.restore_selected();
-                let message = self.status.clone();
-                self.push_toast(message);
-            }
+            MenuAction::Backup => self.backup_selected(),
+            MenuAction::Restore => self.restore_selected(),
             MenuAction::ExportTables => self.open_export_from_menu(false),
             MenuAction::ExportColumns => self.open_export_from_menu(true),
-            MenuAction::ImportCsv => self.open_import_kind(SourceKind::Csv),
-            MenuAction::ImportTsv => self.open_import_tsv(),
-            MenuAction::ImportJson => self.open_import_kind(SourceKind::Json),
-            MenuAction::ImportExcel => self.open_import_kind(SourceKind::Excel),
+            MenuAction::ImportCsv => {
+                self.open_import_kind(SourceKind::Csv);
+                self.prompt_import_file();
+            }
+            MenuAction::ImportTsv => {
+                self.open_import_tsv();
+                self.prompt_import_file();
+            }
+            MenuAction::ImportJson => {
+                self.open_import_kind(SourceKind::Json);
+                self.prompt_import_file();
+            }
+            MenuAction::ImportExcel => {
+                self.open_import_kind(SourceKind::Excel);
+                self.prompt_import_file();
+            }
             MenuAction::ImportSql => self.open_sql_dump(),
             MenuAction::OpenImportJob => self.open_saved_import_job(),
             MenuAction::SaveImportJob => self.save_current_import_job(),
@@ -865,13 +870,7 @@ impl TableXApp {
             });
         self.save_as_path = path;
         if browse {
-            if let Some(picked) = super::files::pick_path(
-                super::files::PickKind::SaveFile,
-                "Save SQL",
-                &self.save_as_path,
-            ) {
-                self.save_as_path = picked.display().to_string();
-            }
+            self.prompt_for(super::path_prompt::PathPurpose::SaveAsBrowse);
         }
         if !open {
             self.save_as_open = false;
@@ -1188,6 +1187,8 @@ impl TableXApp {
         }
         self.sidebar_tab = super::SidebarTab::Items;
         self.focus_item_search = true;
+        self.item_nav = 0;
+        self.item_nav_follow = true;
     }
 
     fn bump_zoom(&mut self, steps: f32) {
@@ -1404,7 +1405,8 @@ pub(super) fn consume_initial_press(ctx: &egui::Context, shortcut: KeyboardShort
                 repeat,
                 modifiers,
                 ..
-            } if *key == shortcut.logical_key && modifiers.matches_logically(shortcut.modifiers) =>
+            } if *key == shortcut.logical_key
+                && modifiers.matches_logically(shortcut.modifiers) =>
             {
                 fresh |= !*repeat;
                 false

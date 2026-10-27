@@ -218,16 +218,20 @@ impl TableXApp {
         let Some(saved) = self.pending_restore.clone() else {
             return;
         };
-        let waiting = saved.panes.iter().flat_map(|pane| pane.tabs.iter()).any(|tab| {
-            tab.connection_id.is_some_and(|id| {
-                self.store.get(id).is_some()
-                    && !self.is_connected(id)
-                    && !matches!(
-                        self.live.get(&id).map(|live| &live.state),
-                        Some(super::LiveState::Failed(_))
-                    )
-            })
-        });
+        let waiting = saved
+            .panes
+            .iter()
+            .flat_map(|pane| pane.tabs.iter())
+            .any(|tab| {
+                tab.connection_id.is_some_and(|id| {
+                    self.store.get(id).is_some()
+                        && !self.is_connected(id)
+                        && !matches!(
+                            self.live.get(&id).map(|live| &live.state),
+                            Some(super::LiveState::Failed(_))
+                        )
+                })
+            });
         if waiting {
             return;
         }
@@ -253,8 +257,7 @@ impl TableXApp {
         for (index, pane) in panes.iter().enumerate() {
             if index > 0 {
                 let slot = self.panes.insert_after_active();
-                self.panes
-                    .focus(slot, &mut self.tabs, &mut self.active_tab);
+                self.panes.focus(slot, &mut self.tabs, &mut self.active_tab);
             }
             for tab in &pane.tabs {
                 self.spawn_saved_tab(tab);

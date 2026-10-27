@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use eframe::egui;
 use tablex_core::{qualified_name, quote_ident, EngineKind, RelationKind, ResultSet, SqlPiece};
 
-use super::files::{self, PickKind};
 use super::scripts::{self, ColumnDef, CsvOptions};
 use super::{ExportFileKind, SideKind, TableXApp};
 
@@ -209,6 +208,7 @@ impl TableXApp {
             .default_width(480.0)
             .min_width(440.0)
             .max_width(640.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
             .title_frame(crate::theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(dialog) = self.export_dialog.as_mut() else {
@@ -360,21 +360,11 @@ impl TableXApp {
         let Some(dialog) = self.export_dialog.as_ref() else {
             return;
         };
-        let many = dialog.tables.iter().filter(|table| table.selected).count() > 1;
-        let current = dialog.output.clone();
-        let picked = if many {
-            files::pick_path(PickKind::Folder, "Export tables", &current)
-        } else {
-            files::pick_path(PickKind::SaveFile, "Export", &current)
-        };
-        if let Some(path) = picked {
-            if let Some(dialog) = &mut self.export_dialog {
-                dialog.output = path.display().to_string();
-            }
-        }
+        let folder = dialog.tables.iter().filter(|table| table.selected).count() > 1;
+        self.prompt_for(super::path_prompt::PathPurpose::ExportBrowse { folder });
     }
 
-    fn begin_export(&mut self) {
+    pub(super) fn begin_export(&mut self) {
         let Some(dialog) = self.export_dialog.as_ref().map(ExportDialog::snapshot) else {
             return;
         };
@@ -412,22 +402,10 @@ impl TableXApp {
             None
         };
         let many = selected.len() > 1;
-        let mut output = dialog.output.trim().to_string();
+        let output = dialog.output.trim().to_string();
         if output.is_empty() {
-            let suggested = if many {
-                default_dir()
-            } else {
-                default_output(&selected[0].name, ext_of(dialog.format))
-            };
-            let picked = if many {
-                files::pick_path(PickKind::Folder, "Export tables", &suggested)
-            } else {
-                files::pick_path(PickKind::SaveFile, "Export", &suggested)
-            };
-            let Some(path) = picked else {
-                return;
-            };
-            output = path.display().to_string();
+            self.prompt_for(super::path_prompt::PathPurpose::ExportThenGo { folder: many });
+            return;
         }
         let base = PathBuf::from(&output);
         let ext = ext_of(dialog.format);
@@ -633,17 +611,7 @@ impl TableXApp {
     }
 
     pub(super) fn open_sql_dump(&mut self) {
-        let Some(path) = files::pick_path(PickKind::OpenFile, "Import SQL dump", "") else {
-            return;
-        };
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) => {
-                self.push_toast(format!("Could not read the dump: {err}"));
-                return;
-            }
-        };
-        self.start_sql_dump(path, text);
+        self.prompt_for(super::path_prompt::PathPurpose::SqlDump);
     }
 
     pub(super) fn start_sql_dump(&mut self, path: std::path::PathBuf, text: String) {
@@ -713,6 +681,7 @@ impl TableXApp {
             .default_width(460.0)
             .min_width(420.0)
             .max_width(640.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
             .title_frame(crate::theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
                 let Some(dump) = self.dump_import.as_ref() else {
