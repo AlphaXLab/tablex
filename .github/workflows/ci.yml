@@ -1,12 +1,7 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-    # `labeled` lets a `build-macos` label start the expensive package job.
-    types: [opened, synchronize, reopened, labeled]
+  # Manual only: run from the Actions tab (Run workflow). No automatic push/PR builds.
   workflow_dispatch:
     inputs:
       platform:
