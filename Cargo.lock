@@ -5329,7 +5329,7 @@ dependencies = [
 
 [[package]]
 name = "tablex"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "block2 0.6.2",
  "eframe",
@@ -5344,7 +5344,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "calamine",
@@ -5363,7 +5363,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-drivers"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5383,7 +5383,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-engine"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rust_xlsxwriter",
  "tablex-core",
@@ -5395,7 +5395,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-ui"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "arboard",
  "chrono",
