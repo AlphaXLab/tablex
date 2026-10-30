@@ -8,7 +8,7 @@ mod grid;
 mod highlight;
 mod icons;
 mod temporal;
-mod theme;
+pub mod theme;
 mod value_menu;
 mod widgets;
 
