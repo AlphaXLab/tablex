@@ -190,8 +190,30 @@ fn ns_window_from_handle(handle: AppKitWindowHandle) -> Option<objc2::rc::Retain
     ns_view.window()
 }
 
-/// egui temp-data key that `tablex-ui` reads for the full-screen reveal inset.
+/// egui temp-data key that `tablex-ui` reads for the full-screen menu inset.
 pub const FULLSCREEN_TOP_INSET_ID: &str = "tablex.fullscreen_top_inset";
+
+/// `0..=1` fraction of the full-screen title bar that is on screen.
+/// `tablex-ui` multiplies the windowed traffic-light gap by this so the icons
+/// slide aside only while the lights are actually in the toolbar.
+pub const FULLSCREEN_REVEAL_ID: &str = "tablex.fullscreen_traffic_reveal";
+
+/// Set when the standard window buttons are not in the AppKit title bar.
+/// `set_traffic_lights_position` would then treat the content view as the
+/// title bar and squash it. `tablex-ui` skips that call while this is set.
+pub const TRAFFIC_LIGHTS_DEFER_ID: &str = "tablex.traffic_lights_defer";
+
+/// What one frame of full-screen chrome measurement decided.
+pub struct FullscreenChrome {
+    /// Menu-bar coverage, in AppKit points. Divide by the egui zoom factor
+    /// before using it as a layout inset. Zero when the menu is hidden.
+    pub inset_pt: f32,
+    /// `0` hidden … `1` title bar fully on screen.
+    pub reveal: f32,
+    /// Traffic lights are not in the windowed title bar; don't run eframe's
+    /// positioner this frame.
+    pub defer_windowed_lights: bool,
+}
 
 /// How long to keep sampling after a Space / occlusion / activation change.
 /// The title bar finishes hiding after `NSWorkspaceActiveSpaceDidChange` fires,
@@ -298,23 +320,31 @@ fn observe(
     std::mem::forget(token);
 }
 
-/// In native full screen, AppKit shows the title bar in a separate window that
-/// slides down over our content when the menu bar is revealed. Measure how far
-/// that window currently intersects the screen (AppKit points) so the UI can
-/// push the toolbar below it. Returns 0 whenever that window is not actually
-/// on screen — a Space swipe must not leave a reserved strip behind.
-pub fn fullscreen_top_inset(frame: &Frame) -> f32 {
+/// In native full screen, AppKit shows the traffic lights in a separate window
+/// that slides down with the menu bar. Measure that window (AppKit points) and
+/// park the buttons in our toolbar row.
+///
+/// The returned inset is only the menu bar — the gap above the title-bar
+/// window — so the toolbar sits directly under the menu instead of below a
+/// second strip. It is 0 whenever that window is not actually on screen, so a
+/// Space swipe cannot leave a reserved strip behind.
+pub fn fullscreen_chrome(frame: &Frame, zoom: f32) -> FullscreenChrome {
+    let none = FullscreenChrome {
+        inset_pt: 0.0,
+        reveal: 0.0,
+        defer_windowed_lights: false,
+    };
     let Some(mtm) = MainThreadMarker::new() else {
-        return 0.0;
+        return none;
     };
     let Ok(handle) = frame.window_handle() else {
-        return 0.0;
+        return none;
     };
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return 0.0;
+        return none;
     };
     let Some(main) = ns_window_from_handle(appkit) else {
-        return 0.0;
+        return none;
     };
 
     let fullscreen = main.styleMask().contains(NSWindowStyleMask::FullScreen);
@@ -354,6 +384,7 @@ pub fn fullscreen_top_inset(frame: &Frame) -> f32 {
     };
 
     let mut windows = Vec::new();
+    let mut overlays: Vec<objc2::rc::Retained<NSWindow>> = Vec::new();
     if fullscreen {
         let app = NSApplication::sharedApplication(mtm);
         for window in app.windows().iter() {
@@ -367,6 +398,9 @@ pub fn fullscreen_top_inset(frame: &Frame) -> f32 {
                 && !class_name.contains("TitleBar")
             {
                 continue;
+            }
+            if fullscreen_inset::is_fullscreen_overlay(&class_name) {
+                overlays.push(window.clone());
             }
             windows.push(WindowGeom {
                 class_name,
@@ -393,17 +427,334 @@ pub fn fullscreen_top_inset(frame: &Frame) -> f32 {
         windows,
     };
     let evaluation = fullscreen_inset::evaluate(&inputs);
+    let screen_ok = screen_frame.w >= 1.0 && screen_frame.h >= 1.0;
+    if fullscreen && main_on_space && main_occlusion && screen_ok {
+        let titlebar = evaluation
+            .notes
+            .iter()
+            .find(|note| note.counted)
+            .map(|note| note.frame);
+        // Pull the buttons into our toolbar before clearing the overlay, so
+        // the clear cannot hide them inside the system title-bar view.
+        position_fullscreen_traffic_lights(&main, screen_frame, titlebar, zoom);
+        for overlay in &overlays {
+            clear_fullscreen_overlay(&main, overlay);
+        }
+    } else if fullscreen {
+        hide_parked_traffic_lights(&main);
+    } else {
+        restore_windowed_traffic_lights(&main);
+    }
     // A Space transition can leave the content view short by a menu bar even
     // after the title bar has hidden, which paints a black strip. Put the view
     // back only while the title bar is hidden — during a reveal the spacer
     // tracks the slide, and rewriting the view would fight it.
+    let titlebar_showing = evaluation.reveal > 0.02 || evaluation.inset_pt > 0.5;
     let pinned = fullscreen
         && main_on_space
         && main_occlusion
-        && evaluation.inset_pt <= 0.5
+        && !titlebar_showing
         && repair_content_top_gap(&main);
     log_inset_change(evaluation.inset_pt, &inputs, &evaluation, pinned);
-    evaluation.inset_pt as f32
+    FullscreenChrome {
+        inset_pt: evaluation.inset_pt as f32,
+        reveal: evaluation.reveal as f32,
+        defer_windowed_lights: !traffic_lights_in_titlebar(&main),
+    }
+}
+
+fn theme_frame(window: &NSWindow) -> Option<objc2::rc::Retained<NSView>> {
+    let content = window.contentView()?;
+    // SAFETY: main thread; the content view keeps its superview alive.
+    unsafe { content.superview() }
+}
+
+/// View that covers the full-screen window, which is where the buttons have
+/// to live so they aren't clipped. The theme frame normally does; if AppKit
+/// has shrunk it, fall back to the content view.
+fn button_host(window: &NSWindow) -> Option<objc2::rc::Retained<NSView>> {
+    let content = window.contentView()?;
+    if let Some(theme) = theme_frame(window) {
+        let theme_h = theme.bounds().size.height;
+        let window_h = window.frame().size.height;
+        if window_h <= 1.0 || theme_h + 1.0 >= window_h * 0.9 {
+            return Some(theme);
+        }
+    }
+    Some(content)
+}
+
+fn standard_buttons(
+    window: &NSWindow,
+) -> Option<(
+    objc2::rc::Retained<objc2_app_kit::NSButton>,
+    objc2::rc::Retained<objc2_app_kit::NSButton>,
+    objc2::rc::Retained<objc2_app_kit::NSButton>,
+)> {
+    Some((
+        window.standardWindowButton(NSWindowButton::CloseButton)?,
+        window.standardWindowButton(NSWindowButton::MiniaturizeButton)?,
+        window.standardWindowButton(NSWindowButton::ZoomButton)?,
+    ))
+}
+
+fn superview_is(view: &NSView, parent: &NSView) -> bool {
+    // SAFETY: main thread; `view` is retained by the caller.
+    unsafe { view.superview() }.is_some_and(|current| std::ptr::eq(&*current, parent))
+}
+
+fn traffic_lights_in_titlebar(window: &NSWindow) -> bool {
+    let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton) else {
+        return true;
+    };
+    // SAFETY: main thread; the button keeps its superview alive.
+    let Some(parent) = (unsafe { close.superview() }) else {
+        return true;
+    };
+    let name = class_name(&parent);
+    name.contains("Titlebar") || name.contains("TitleBar")
+}
+
+struct LightSpacing {
+    mini_dx: f64,
+    zoom_dx: f64,
+}
+
+fn spacing_slot() -> &'static Mutex<Option<LightSpacing>> {
+    static SPACING: Mutex<Option<LightSpacing>> = Mutex::new(None);
+    &SPACING
+}
+
+fn shared_origin_dx(anchor: &NSView, other: &NSView) -> Option<f64> {
+    // SAFETY: main thread; both views are retained by the caller.
+    let anchor_parent = unsafe { anchor.superview() }?;
+    let other_parent = unsafe { other.superview() }?;
+    if !std::ptr::eq(&*anchor_parent, &*other_parent) {
+        return None;
+    }
+    Some(other.frame().origin.x - anchor.frame().origin.x)
+}
+
+fn remember_spacing(close: &NSView, mini: &NSView, zoom: &NSView) {
+    let Some(mini_dx) = shared_origin_dx(close, mini) else {
+        return;
+    };
+    let Some(zoom_dx) = shared_origin_dx(close, zoom) else {
+        return;
+    };
+    if mini_dx <= 1.0 || zoom_dx <= mini_dx {
+        return;
+    }
+    let mut guard = spacing_slot().lock().unwrap_or_else(|err| err.into_inner());
+    *guard = Some(LightSpacing { mini_dx, zoom_dx });
+}
+
+fn button_spacing() -> (f64, f64) {
+    let guard = spacing_slot().lock().unwrap_or_else(|err| err.into_inner());
+    // macOS lays the three buttons on a 20 pt pitch. Used until we have
+    // measured a live cluster (they share a superview only before we move them).
+    guard
+        .as_ref()
+        .map(|spacing| (spacing.mini_dx, spacing.zoom_dx))
+        .unwrap_or((20.0, 40.0))
+}
+
+fn set_buttons_hidden(close: &NSView, mini: &NSView, zoom: &NSView, hidden: bool) {
+    close.setHidden(hidden);
+    mini.setHidden(hidden);
+    zoom.setHidden(hidden);
+}
+
+fn reparent_onto(parent: &NSView, button: &NSView) {
+    if superview_is(button, parent) {
+        return;
+    }
+    button.removeFromSuperview();
+    parent.addSubview(button);
+}
+
+/// Move the traffic lights onto the main window and center them in the toolbar.
+///
+/// eframe refuses to position them while `NSWindowStyleMask::FullScreen` is
+/// set, because AppKit has reparented the buttons into `NSToolbarFullScreenWindow`.
+/// That window is only a title-bar tall, so a button centered in it sits above
+/// our 52 pt row. Hosting the buttons on the theme frame (the content view's
+/// superview, the same place a normal title bar lives) lets us center them on
+/// the toolbar without resizing AppKit's overlay — resizing that window would
+/// corrupt the next frame's inset measurement and the Space-swipe fix.
+fn position_fullscreen_traffic_lights(
+    main: &NSWindow,
+    screen: RectPt,
+    titlebar: Option<RectPt>,
+    zoom: f32,
+) {
+    let Some(theme) = button_host(main) else {
+        return;
+    };
+    let Some((close, mini, zoom_btn)) = standard_buttons(main) else {
+        return;
+    };
+    let Some(titlebar) = titlebar else {
+        if superview_is(&close, &theme) {
+            set_buttons_hidden(&close, &mini, &zoom_btn, true);
+        }
+        return;
+    };
+
+    remember_spacing(&close, &mini, &zoom_btn);
+    let zoom = f64::from(zoom.max(0.5));
+    let toolbar_h = f64::from(tablex_ui::theme::TOOLBAR_H_MACOS) * zoom;
+    let left = f64::from(tablex_ui::theme::TOOLBAR_TRAFFIC_LEFT) * zoom;
+    let center_from_screen_top =
+        fullscreen_inset::traffic_center_from_top(titlebar, screen, toolbar_h);
+    let button_h = close.frame().size.height;
+    if center_from_screen_top + button_h * 0.5 < 0.5 {
+        if superview_is(&close, &theme) {
+            set_buttons_hidden(&close, &mini, &zoom_btn, true);
+        }
+        return;
+    }
+
+    reparent_onto(&theme, &close);
+    reparent_onto(&theme, &mini);
+    reparent_onto(&theme, &zoom_btn);
+    set_buttons_hidden(&close, &mini, &zoom_btn, false);
+
+    let (mini_dx, zoom_dx) = button_spacing();
+    let win = rect_pt(main.frame());
+    // `traffic_center_from_top` is from the screen top. The theme frame's top
+    // is the window's top, which in full screen is the screen top.
+    let window_top_gap = screen.max_y() - win.max_y();
+    let top_margin = center_from_screen_top - button_h * 0.5 - window_top_gap;
+    place_button(&theme, &close, left, top_margin);
+    place_button(&theme, &mini, left + mini_dx, top_margin);
+    place_button(&theme, &zoom_btn, left + zoom_dx, top_margin);
+}
+
+fn place_button(parent: &NSView, button: &NSView, x: f64, top_margin: f64) {
+    let bounds = parent.bounds();
+    let mut frame = button.frame();
+    let y = if parent.isFlipped() {
+        bounds.origin.y + top_margin
+    } else {
+        bounds.origin.y + bounds.size.height - top_margin - frame.size.height
+    };
+    let origin = objc2_foundation::NSPoint {
+        x: bounds.origin.x + x,
+        y,
+    };
+    if (frame.origin.x - origin.x).abs() < 0.2 && (frame.origin.y - origin.y).abs() < 0.2 {
+        return;
+    }
+    frame.origin = origin;
+    button.setFrame(frame);
+}
+
+fn hide_parked_traffic_lights(main: &NSWindow) {
+    let Some(theme) = button_host(main) else {
+        return;
+    };
+    let Some((close, mini, zoom_btn)) = standard_buttons(main) else {
+        return;
+    };
+    if superview_is(&close, &theme) {
+        set_buttons_hidden(&close, &mini, &zoom_btn, true);
+    }
+}
+
+fn find_titlebar_view(theme: &NSView) -> Option<objc2::rc::Retained<NSView>> {
+    for child in theme.subviews().iter() {
+        let name = class_name(&child);
+        if is_titlebar_host(&name) {
+            return Some(child);
+        }
+        for grandchild in child.subviews().iter() {
+            let name = class_name(&grandchild);
+            if is_titlebar_host(&name) {
+                return Some(grandchild);
+            }
+        }
+    }
+    None
+}
+
+fn is_titlebar_host(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    // The buttons' immediate parent. Not the container: eframe walks
+    // button → titlebar view → container → theme frame.
+    name.contains("titlebarview") || name.contains("titlebardecoration")
+}
+
+/// Put the buttons back in the AppKit title bar after leaving full screen.
+///
+/// eframe must not position them while they are still children of the theme
+/// frame: it would resize that view as if it were the title bar and collapse
+/// the content. The defer flag covers the frame where this cannot find the
+/// title bar yet.
+fn restore_windowed_traffic_lights(main: &NSWindow) {
+    if traffic_lights_in_titlebar(main) {
+        if let Some((close, mini, zoom_btn)) = standard_buttons(main) {
+            set_buttons_hidden(&close, &mini, &zoom_btn, false);
+        }
+        return;
+    }
+    let Some(theme) = theme_frame(main) else {
+        return;
+    };
+    let Some(titlebar) = find_titlebar_view(&theme) else {
+        return;
+    };
+    let Some((close, mini, zoom_btn)) = standard_buttons(main) else {
+        return;
+    };
+    reparent_onto(&titlebar, &close);
+    reparent_onto(&titlebar, &mini);
+    reparent_onto(&titlebar, &zoom_btn);
+    set_buttons_hidden(&close, &mini, &zoom_btn, false);
+}
+
+fn clear_fullscreen_overlay(main: &NSWindow, window: &NSWindow) {
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    window.setHasShadow(false);
+    // Once the buttons live on the main window, this overlay is only the
+    // transparent sheet that used to be the traffic-light strip. It must not
+    // eat toolbar clicks. While the buttons are still inside it, leave hit
+    // testing alone so close / zoom keep working.
+    let hosts_buttons = main
+        .standardWindowButton(NSWindowButton::CloseButton)
+        .and_then(|close| close.window())
+        .is_some_and(|host| std::ptr::eq(&*host, window));
+    window.setIgnoresMouseEvents(!hosts_buttons);
+    let tahoe = is_macos_tahoe_or_newer();
+    let Some(content) = window.contentView() else {
+        return;
+    };
+    clear_overlay_tree(&content, tahoe);
+    // SAFETY: main thread; the content view keeps its superview alive.
+    if let Some(parent) = unsafe { content.superview() } {
+        clear_overlay_tree(&parent, tahoe);
+    }
+}
+
+fn clear_overlay_tree(view: &NSView, tahoe: bool) {
+    let name = class_name(view);
+    if should_hide_titlebar_fill(&name, tahoe) {
+        view.setHidden(true);
+    } else if name.contains("Titlebar") || name.contains("TitleBar") {
+        clear_view_layer(view);
+    }
+    for child in view.subviews().iter() {
+        clear_overlay_tree(&child, tahoe);
+    }
+}
+
+fn clear_view_layer(view: &NSView) {
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        let clear = NSColor::clearColor();
+        layer.setBackgroundColor(Some(&clear.CGColor()));
+    }
 }
 
 fn rect_pt(rect: objc2_foundation::NSRect) -> RectPt {

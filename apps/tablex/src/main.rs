@@ -83,11 +83,19 @@ impl eframe::App for HostedApp {
             // deliver input. Observers wake us; while full screen we sample
             // every frame so a mid-swipe overlap cannot stay reserved.
             macos::install_inset_observers(&ctx);
-            let inset = macos::fullscreen_top_inset(frame) / ctx.zoom_factor();
-            let id = eframe::egui::Id::unique(macos::FULLSCREEN_TOP_INSET_ID);
-            ctx.data_mut(|d| d.insert_temp(id, inset));
+            let zoom = ctx.zoom_factor();
+            let chrome = macos::fullscreen_chrome(frame, zoom);
+            let inset = chrome.inset_pt / zoom;
+            let inset_id = eframe::egui::Id::unique(macos::FULLSCREEN_TOP_INSET_ID);
+            let reveal_id = eframe::egui::Id::unique(macos::FULLSCREEN_REVEAL_ID);
+            let defer_id = eframe::egui::Id::unique(macos::TRAFFIC_LIGHTS_DEFER_ID);
+            ctx.data_mut(|data| {
+                data.insert_temp(inset_id, inset);
+                data.insert_temp(reveal_id, chrome.reveal);
+                data.insert_temp(defer_id, chrome.defer_windowed_lights);
+            });
             let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            if fullscreen || inset > 0.0 || macos::inset_burst_active() {
+            if fullscreen || inset > 0.0 || chrome.reveal > 0.0 || macos::inset_burst_active() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
         }

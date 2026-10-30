@@ -61,25 +61,35 @@ pub(super) fn new_sql_tip() -> &'static str {
 
 /// Left inset for macOS traffic lights that share the toolbar row.
 ///
-/// Only reserve space when the lights are actually drawn over this bar
-/// (full-size content view, windowed). In fullscreen — or on other platforms —
-/// start the icon cluster at the normal left padding.
+/// Windowed mode always reserves the cluster: the lights are in the row.
+/// Full screen reserves it only while the menu reveal has brought the lights
+/// down (`tablex.fullscreen_traffic_reveal`, the same key the macOS host
+/// writes). Hidden matches TablePlus: the plug icon sits at the normal left
+/// padding, and the gap opens as the lights slide in.
 pub(super) fn toolbar_traffic_light_inset(ui: &egui::Ui) -> f32 {
     // Keep macOS chrome constants referenced on every target so Linux builds don't warn.
     let _ = theme::TOOLBAR_TRAFFIC_LEFT;
     if !cfg!(target_os = "macos") {
         return 0.0;
     }
+    // The frame already inset the row by TOOLBAR_EDGE_PAD. Lights occupy
+    // [TRAFFIC_LEFT, TRAFFIC_LEFT + TRAFFIC_LIGHTS]. This space ends one
+    // edge-pad past that cluster, so the first ink is ~20 pt after the lights.
+    let full = theme::TOOLBAR_TRAFFIC_LEFT + theme::TOOLBAR_TRAFFIC_LIGHTS;
     let fullscreen = ui
         .ctx()
         .input(|input| input.viewport().fullscreen.unwrap_or(false));
-    if fullscreen {
+    if !fullscreen {
+        return full;
+    }
+    let reveal: f32 = ui
+        .ctx()
+        .data(|data| data.get_temp(egui::Id::unique("tablex.fullscreen_traffic_reveal")))
+        .unwrap_or(0.0);
+    if reveal <= 0.01 {
         0.0
     } else {
-        // The frame already inset the row by TOOLBAR_EDGE_PAD. Lights occupy
-        // [TRAFFIC_LEFT, TRAFFIC_LEFT + TRAFFIC_LIGHTS]. This space ends one
-        // edge-pad past that cluster, so the first ink is ~20 pt after the lights.
-        theme::TOOLBAR_TRAFFIC_LEFT + theme::TOOLBAR_TRAFFIC_LIGHTS
+        full * reveal.clamp(0.0, 1.0)
     }
 }
 
