@@ -1,8 +1,8 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*.*.*"]
+  # Manual only: no automatic builds when a tag is pushed. To release, push the
+  # tag, then Actions -> Release -> Run workflow and pick that tag as the ref.
   workflow_dispatch:
     inputs:
       platform:

@@ -213,30 +213,92 @@ pub fn wide_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response
 }
 
 /// Brand mark for the welcome panel — TableX Grid X app icon.
+///
+/// The icon is resampled on the CPU to the exact physical pixel size it is shown
+/// at (area-averaged from the 1024 px master) and drawn on the pixel grid, so it
+/// stays crisp: GPU linear filtering of a much larger texture (no mipmaps) gave
+/// jagged corners and bright rim slivers.
 pub fn logo(ui: &mut egui::Ui, rect: Rect) {
-    let texture = brand_logo_texture(ui.ctx());
+    let ppp = ui.ctx().pixels_per_point();
+    let side_px = (rect.width().min(rect.height()) * ppp).round().max(1.0) as usize;
+    let texture = brand_logo_texture(ui.ctx(), side_px);
+    // Snap to whole physical pixels so texels map 1:1 to screen pixels.
+    let side = side_px as f32 / ppp;
+    let min = egui::pos2(
+        ((rect.center().x - side / 2.0) * ppp).round() / ppp,
+        ((rect.center().y - side / 2.0) * ppp).round() / ppp,
+    );
     ui.painter().image(
         texture.id(),
-        rect,
+        Rect::from_min_size(min, egui::vec2(side, side)),
         Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
         Color32::WHITE,
     );
 }
 
-fn brand_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
-    let key = egui::Id::unique(egui::IdSalt::new("tablex-brand-logo"));
+fn brand_logo_texture(ctx: &egui::Context, side_px: usize) -> egui::TextureHandle {
+    let key = egui::Id::unique(egui::IdSalt::new("tablex-brand-logo")).with(side_px);
     if let Some(tex) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(key)) {
         return tex;
     }
-    // Squircle app icon (transparent outside); 256 is sharp at the ~84 pt welcome size.
-    const PNG: &[u8] = include_bytes!("../../../assets/icons/tablex-256.png");
+    // Squircle app icon (transparent outside), 1024 px master.
+    const PNG: &[u8] = include_bytes!("../../../assets/icons/appicon-1024.png");
     let image = match eframe::icon_data::from_png_bytes(PNG) {
-        Ok(icon) => egui::ColorImage::from(&icon),
+        Ok(icon) => downscale_rgba(&icon.rgba, icon.width as usize, icon.height as usize, side_px),
         Err(_) => egui::ColorImage::new([1, 1], vec![theme::hex(0x2dd4bf)]),
     };
     let tex = ctx.load_texture("tablex-brand-logo", image, egui::TextureOptions::LINEAR);
     ctx.data_mut(|data| data.insert_temp(key, tex.clone()));
     tex
+}
+
+/// Area-average (box filter with fractional coverage) downscale of straight-alpha
+/// RGBA to `side`×`side`, averaging in premultiplied space so transparent edges
+/// do not bleed dark or light fringes.
+fn downscale_rgba(rgba: &[u8], w: usize, h: usize, side: usize) -> egui::ColorImage {
+    let side = side.max(1);
+    let sx = w as f32 / side as f32;
+    let sy = h as f32 / side as f32;
+    let mut out = Vec::with_capacity(side * side);
+    for oy in 0..side {
+        let y0 = oy as f32 * sy;
+        let y1 = y0 + sy;
+        for ox in 0..side {
+            let x0 = ox as f32 * sx;
+            let x1 = x0 + sx;
+            let (mut r, mut g, mut b, mut a, mut wsum) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            let mut y = y0.floor() as usize;
+            while (y as f32) < y1 && y < h {
+                let wy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).max(0.0);
+                let mut x = x0.floor() as usize;
+                while (x as f32) < x1 && x < w {
+                    let wx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).max(0.0);
+                    let wgt = wx * wy;
+                    let i = (y * w + x) * 4;
+                    let pa = rgba[i + 3] as f32 / 255.0;
+                    r += rgba[i] as f32 * pa * wgt;
+                    g += rgba[i + 1] as f32 * pa * wgt;
+                    b += rgba[i + 2] as f32 * pa * wgt;
+                    a += pa * wgt;
+                    wsum += wgt;
+                    x += 1;
+                }
+                y += 1;
+            }
+            if wsum <= 0.0 || a <= 0.0 {
+                out.push(Color32::TRANSPARENT);
+                continue;
+            }
+            let alpha = a / wsum;
+            out.push(Color32::from_rgba_unmultiplied(
+                (r / a).round().clamp(0.0, 255.0) as u8,
+                (g / a).round().clamp(0.0, 255.0) as u8,
+                (b / a).round().clamp(0.0, 255.0) as u8,
+                (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+            ));
+        }
+    }
+    egui::ColorImage::new([side, side], out)
 }
 
 pub fn empty_mark(painter: &egui::Painter, center: egui::Pos2, pal: Palette) {
