@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Package Linux x86_64 binary + .desktop + icons into a versioned tar.gz.
+# Package the Linux x86_64 build as a tar.gz (binary + .desktop + icons +
+# install.sh), a .deb and an AppImage. Set LINUX_FORMATS (default "deb appimage")
+# to choose which of the last two to build; the tar.gz is always built.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
@@ -21,9 +23,9 @@ mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/icons/hicolor"
 cp "$TARGET_DIR/x86_64-unknown-linux-gnu/release/$BIN_NAME" "$STAGE/bin/$BIN_NAME"
 chmod +x "$STAGE/bin/$BIN_NAME"
 
-# Desktop file with an absolute-friendly Exec name; packagers can rewrite Icon=.
-sed "s/^Version=.*/Version=$VERSION/" assets/icons/tablex.desktop \
-  > "$STAGE/share/applications/tablex.desktop"
+# Desktop file; install.sh rewrites Exec= to the installed path. (Version= is
+# the Desktop Entry spec version, not the app version, so leave it at 1.0.)
+cp assets/icons/tablex.desktop "$STAGE/share/applications/tablex.desktop"
 
 for size in 16 24 32 48 64 128 256 512; do
   src="assets/icons/linux/tablex-${size}.png"
@@ -34,17 +36,25 @@ for size in 16 24 32 48 64 128 256 512; do
   fi
 done
 
+install -m 0755 scripts/package/linux-install.sh "$STAGE/install.sh"
+
 cat > "$STAGE/README.txt" <<EOF
 TableX ${VERSION} (Linux x86_64)
 
 Run:
   ./bin/tablex
 
-Optional system install:
-  sudo cp bin/tablex /usr/local/bin/
-  sudo cp share/applications/tablex.desktop /usr/local/share/applications/
-  sudo cp -r share/icons/hicolor/* /usr/local/share/icons/hicolor/
-  sudo update-desktop-database /usr/local/share/applications || true
+TableX registers its own launcher and icon (~/.local/share/applications/
+tablex.desktop) the first time it runs, so the dock shows the TableX logo.
+Set TABLEX_NO_DESKTOP_INTEGRATION=1 to opt out.
+
+Install (copies the binary, launcher and icons):
+  ./install.sh                 just for you, into ~/.local (no sudo)
+  sudo ./install.sh --system   for all users, into /usr/local
+
+Uninstall:
+  ./install.sh --uninstall
+  sudo ./install.sh --uninstall --system
 EOF
 
 TAR="$OUT_DIR/TableX-${VERSION}-linux-${ARCH}.tar.gz"
@@ -52,4 +62,13 @@ rm -f "$TAR"
 tar -C "$OUT_DIR" -czf "$TAR" "$(basename "$STAGE")"
 rm -rf "$STAGE"
 ls -lh "$TAR"
+
+FORMATS="${LINUX_FORMATS:-deb appimage}"
+BUILT_BIN="$TARGET_DIR/x86_64-unknown-linux-gnu/release/$BIN_NAME"
+if [[ " $FORMATS " == *" deb "* ]]; then
+  VERSION="$VERSION" OUT_DIR="$OUT_DIR" BIN="$BUILT_BIN" scripts/package/linux-deb.sh
+fi
+if [[ " $FORMATS " == *" appimage "* ]]; then
+  VERSION="$VERSION" OUT_DIR="$OUT_DIR" BIN="$BUILT_BIN" scripts/package/linux-appimage.sh
+fi
 echo "linux packaging done"

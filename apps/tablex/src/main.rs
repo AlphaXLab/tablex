@@ -4,6 +4,10 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     macos::set_process_name("TableX");
 
+    // Dock / taskbar logo on GNOME & Wayland needs a matching .desktop entry.
+    #[cfg(target_os = "linux")]
+    linux_desktop::ensure_installed_in_background();
+
     let icon = load_app_icon();
 
     let mut options = eframe::NativeOptions::default();
@@ -27,6 +31,13 @@ fn main() -> eframe::Result {
         .with_min_inner_size([1100.0, 680.0]);
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
+    }
+    // Wayland app_id / X11 WM_CLASS: must match tablex.desktop (and its
+    // StartupWMClass) so the dock shows our icon. eframe's Linux storage dir
+    // is lowercased ("~/.local/share/tablex"), so persistence is unchanged.
+    #[cfg(target_os = "linux")]
+    {
+        viewport = viewport.with_app_id(linux_desktop::APP_ID);
     }
     // Unified title bar: content draws edge-to-edge; traffic lights sit in our
     // toolbar (52pt on macOS, 44pt elsewhere). egui-winit maps
@@ -122,5 +133,7 @@ impl eframe::App for HostedApp {
 }
 
 mod fullscreen_inset;
+#[cfg(target_os = "linux")]
+mod linux_desktop;
 #[cfg(target_os = "macos")]
 mod macos;
