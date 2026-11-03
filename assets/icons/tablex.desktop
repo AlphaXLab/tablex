@@ -9,4 +9,5 @@ Icon=tablex
 Terminal=false
 Categories=Development;Database;
 Keywords=sql;postgres;mysql;sqlite;redis;
-StartupWMClass=TableX
+StartupNotify=true
+StartupWMClass=tablex
