@@ -10,8 +10,10 @@
 //! `$XDG_DATA_HOME/applications` pointing at the running executable, plus the
 //! hicolor PNG icons. An existing entry that already launches this binary with
 //! our icon and window class is left alone; otherwise files are only written
-//! when their content differs. The work runs on a background thread, and every
-//! failure is logged and ignored.
+//! when their content differs. When a system launcher (e.g. from the .deb)
+//! already runs this binary, no user entry is written, and a stale user-level
+//! `tablex.desktop` that would shadow it is removed. The work runs on a
+//! background thread, and every failure is logged and ignored.
 //! Set `TABLEX_NO_DESKTOP_INTEGRATION=1` to opt out.
 
 use std::fs;
@@ -82,9 +84,21 @@ fn ensure_installed() -> Result<(), String> {
     let exe = launcher_path().ok_or("could not determine the executable path")?;
     let data_home = data_home().ok_or("neither XDG_DATA_HOME nor HOME is set")?;
 
-    // A system or user install (e.g. install.sh --system) already points at
-    // this binary: nothing to do, and no need for a duplicate user entry.
+    // A system install (the .deb, or install.sh --system) already points at
+    // this binary: no need for a duplicate user entry. A user-level
+    // tablex.desktop still shadows it in the XDG lookup, though, so a stale one
+    // (old window class, wrong icon, or a binary that moved) would keep the
+    // dock showing a gear. Remove it and let the system entry win.
     if system_entry_matches(&exe, &data_home) {
+        let apps_dir = data_home.join("applications");
+        match remove_stale_user_entry(&apps_dir.join(DESKTOP_FILE), &exe) {
+            Ok(true) => run_quietly(
+                "update-desktop-database",
+                &["-q".as_ref(), apps_dir.as_os_str()],
+            ),
+            Ok(false) => {}
+            Err(err) => return Err(format!("could not remove stale launcher: {err}")),
+        }
         return Ok(());
     }
 
@@ -182,6 +196,26 @@ fn system_entry_matches(exe: &Path, data_home: &Path) -> bool {
         .filter(|dir| dir.is_absolute() && dir != data_home)
         .filter_map(|dir| fs::read_to_string(dir.join("applications").join(DESKTOP_FILE)).ok())
         .any(|text| entry_is_current(&text, exe))
+}
+
+/// Delete the user's `tablex.desktop` at `path` unless it is current for
+/// `exe` (see [`entry_is_current`]). Returns whether a file was removed. A
+/// missing file is fine. Only called when a system entry already covers `exe`.
+fn remove_stale_user_entry(path: &Path, exe: &Path) -> std::io::Result<bool> {
+    let text = match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if entry_is_current(&text, exe) {
+        return Ok(false);
+    }
+    fs::remove_file(path)?;
+    eprintln!(
+        "tablex: removed stale launcher {} (the system launcher is used instead)",
+        path.display()
+    );
+    Ok(true)
 }
 
 /// First argument of the `Exec=` key in the `[Desktop Entry]` group, unquoted.
@@ -415,6 +449,46 @@ mod tests {
             &desktop_entry(Path::new("/tmp/tablex")),
             exe
         ));
+    }
+
+    #[test]
+    fn stale_user_entry_is_removed_when_system_entry_exists() {
+        let dir = std::env::temp_dir().join(format!("tablex-desktop-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("tablex");
+        fs::write(&exe, b"bin").unwrap();
+        let entry = dir.join(DESKTOP_FILE);
+
+        // No user entry: nothing to do.
+        assert!(!remove_stale_user_entry(&entry, &exe).unwrap());
+
+        // A current entry for this binary is kept.
+        fs::write(&entry, desktop_entry(&exe)).unwrap();
+        assert!(!remove_stale_user_entry(&entry, &exe).unwrap());
+        assert!(entry.is_file());
+
+        let manual = |exec: &Path, wm_class: &str, icon: &str| {
+            format!(
+                "[Desktop Entry]\nType=Application\nName=TableX\nExec={}\nIcon={icon}\nStartupWMClass={wm_class}\n",
+                exec.display()
+            )
+        };
+        for stale in [
+            // Hand-made launcher from before the app_id change.
+            manual(&exe, "TableX", ICON_NAME),
+            // Wrong icon.
+            manual(&exe, APP_ID, "/home/me/Downloads/tablex.png"),
+            // Binary that no longer exists.
+            manual(&dir.join("gone/tablex"), APP_ID, ICON_NAME),
+            // Some other binary.
+            manual(Path::new("/bin/sh"), APP_ID, ICON_NAME),
+        ] {
+            fs::write(&entry, &stale).unwrap();
+            assert!(remove_stale_user_entry(&entry, &exe).unwrap(), "{stale}");
+            assert!(!entry.exists(), "{stale}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
