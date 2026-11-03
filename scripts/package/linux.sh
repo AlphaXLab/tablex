@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Package Linux x86_64 binary + .desktop + icons + install.sh into a versioned tar.gz.
+# Package the Linux x86_64 build as a tar.gz (binary + .desktop + icons +
+# install.sh), a .deb and an AppImage. Set LINUX_FORMATS (default "deb appimage")
+# to choose which of the last two to build; the tar.gz is always built.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
@@ -60,4 +62,13 @@ rm -f "$TAR"
 tar -C "$OUT_DIR" -czf "$TAR" "$(basename "$STAGE")"
 rm -rf "$STAGE"
 ls -lh "$TAR"
+
+FORMATS="${LINUX_FORMATS:-deb appimage}"
+BUILT_BIN="$TARGET_DIR/x86_64-unknown-linux-gnu/release/$BIN_NAME"
+if [[ " $FORMATS " == *" deb "* ]]; then
+  VERSION="$VERSION" OUT_DIR="$OUT_DIR" BIN="$BUILT_BIN" scripts/package/linux-deb.sh
+fi
+if [[ " $FORMATS " == *" appimage "* ]]; then
+  VERSION="$VERSION" OUT_DIR="$OUT_DIR" BIN="$BUILT_BIN" scripts/package/linux-appimage.sh
+fi
 echo "linux packaging done"

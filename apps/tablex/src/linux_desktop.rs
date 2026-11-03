@@ -214,9 +214,32 @@ fn entry_value(desktop: &str, key: &str) -> Option<String> {
 /// An existing entry (ours, from install.sh, or hand-made) is good enough when
 /// it launches this binary and maps the window to our icon.
 fn entry_is_current(desktop: &str, exe: &Path) -> bool {
-    exec_program(desktop).is_some_and(|prog| Path::new(&prog) == exe)
+    exec_program(desktop).is_some_and(|prog| launches(&prog, exe))
         && entry_value(desktop, "Icon").as_deref() == Some(ICON_NAME)
         && entry_value(desktop, "StartupWMClass").as_deref() == Some(APP_ID)
+}
+
+/// Whether the `Exec=` program `prog` is the binary `exe`: same path, same file
+/// through symlinks (e.g. /usr/bin/tablex -> /opt/tablex/tablex), or a bare
+/// name that resolves to it on `$PATH`.
+fn launches(prog: &str, exe: &Path) -> bool {
+    let same = |candidate: &Path| {
+        candidate == exe
+            || matches!(
+                (fs::canonicalize(candidate), fs::canonicalize(exe)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    };
+    if prog.contains('/') {
+        return same(Path::new(prog));
+    }
+    !prog.is_empty()
+        && std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(prog))
+                .find(|candidate| candidate.is_file())
+                .is_some_and(|candidate| same(&candidate))
+        })
 }
 
 fn unescape_string_value(value: &str) -> String {
@@ -392,6 +415,20 @@ mod tests {
             &desktop_entry(Path::new("/tmp/tablex")),
             exe
         ));
+    }
+
+    #[test]
+    fn symlinked_exec_counts_as_this_binary() {
+        let dir = std::env::temp_dir().join(format!("tablex-desktop-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("tablex-real");
+        fs::write(&real, b"bin").unwrap();
+        let link = dir.join("tablex");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(entry_is_current(&desktop_entry(&link), &real));
+        assert!(!entry_is_current(&desktop_entry(&dir.join("other")), &real));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
