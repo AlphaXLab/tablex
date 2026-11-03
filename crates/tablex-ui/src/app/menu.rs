@@ -282,29 +282,49 @@ impl TableXApp {
         if cfg!(target_os = "macos") {
             return;
         }
-        let pal = crate::theme::palette(ui.visuals().dark_mode);
+        let dark = ui.visuals().dark_mode;
+        let pal = crate::theme::palette(dark);
         let mut action = None;
         egui::Panel::top("menu-bar")
             .resizable(false)
+            .exact_size(MENU_BAR_HEIGHT)
             .frame(
                 Frame::new()
                     .fill(pal.chrome)
-                    .inner_margin(Margin::symmetric(6, 2)),
+                    .inner_margin(Margin::symmetric(MENU_BAR_INSET, 0)),
             )
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.spacing_mut().button_padding = egui::vec2(10.0, 2.0);
-                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                ui.visuals_mut().widgets.hovered.weak_bg_fill = pal.hover;
-                ui.visuals_mut().widgets.active.weak_bg_fill = pal.hover;
-                egui::MenuBar::new().ui(ui, |ui| {
-                    for bar in model.iter().filter(|bar| !bar.system) {
-                        ui.menu_button(&bar.title, |ui| {
-                            ui.set_min_width(280.0);
-                            render_nodes(ui, &bar.items, &mut action);
-                        });
-                    }
-                });
+                let config = egui::containers::menu::MenuConfig::new()
+                    .style(menu_popup_style(dark))
+                    .submenu_gap(4.0);
+                egui::MenuBar::new()
+                    .style(menu_bar_style(dark))
+                    .config(config)
+                    .ui(ui, |ui| {
+                        ui.set_min_height(MENU_BAR_HEIGHT);
+                        for bar in model.iter().filter(|bar| !bar.system) {
+                            // Reserve a slot under the button so the open
+                            // menu's title keeps its highlight.
+                            let highlight = ui.painter().add(egui::Shape::Noop);
+                            let (response, open) = egui::containers::menu::MenuButton::new(
+                                bar.title.as_str(),
+                            )
+                            .ui(ui, |ui| {
+                                ui.set_min_width(MENU_POPUP_MIN_WIDTH);
+                                render_nodes(ui, &bar.items, &mut action);
+                            });
+                            if open.is_some() {
+                                ui.painter().set(
+                                    highlight,
+                                    egui::epaint::RectShape::filled(
+                                        response.rect,
+                                        egui::CornerRadius::same(MENU_ITEM_RADIUS),
+                                        menu_hover_fill(dark),
+                                    ),
+                                );
+                            }
+                        }
+                    });
             });
         if let Some(action) = action {
             self.apply_menu(action);
@@ -1545,12 +1565,127 @@ fn char_byte(text: &str, chars: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+/// In-window menu bar (Linux / Windows; macOS uses the native menu).
+const MENU_BAR_HEIGHT: f32 = 28.0;
+/// Left/right inset of the bar. With [`MENU_TITLE_PAD`] the first title's text
+/// starts ~14 px from the window edge, in line with the toolbar icons.
+const MENU_BAR_INSET: i8 = 5;
+const MENU_TITLE_PAD: f32 = 9.0;
+const MENU_TITLE_HEIGHT: f32 = 22.0;
+const MENU_ROW_HEIGHT: f32 = 24.0;
+const MENU_ITEM_RADIUS: u8 = 5;
+const MENU_POPUP_MIN_WIDTH: f32 = 260.0;
+const MENU_SUBMENU_MIN_WIDTH: f32 = 220.0;
+/// Minimum space between an item's label and its shortcut text.
+const MENU_SHORTCUT_GAP: f32 = 16.0;
+
+fn menu_hover_fill(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(62, 64, 70)
+    } else {
+        crate::theme::palette(false).hover
+    }
+}
+
+/// Shared by the bar titles and the dropdown rows: no frames, rounded hover.
+fn menu_widget_style(style: &mut egui::Style, dark: bool) {
+    let pal = crate::theme::palette(dark);
+    let hover = menu_hover_fill(dark);
+    let radius = egui::CornerRadius::same(MENU_ITEM_RADIUS);
+    let widgets = &mut style.visuals.widgets;
+    for (widget, fill) in [
+        (&mut widgets.inactive, Color32::TRANSPARENT),
+        (&mut widgets.hovered, hover),
+        (&mut widgets.active, hover),
+        (&mut widgets.open, hover),
+    ] {
+        widget.weak_bg_fill = fill;
+        widget.bg_fill = fill;
+        widget.bg_stroke = egui::Stroke::NONE;
+        widget.corner_radius = radius;
+        widget.fg_stroke = egui::Stroke::new(1.0, pal.text);
+        widget.expansion = 0.0;
+    }
+    widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, pal.text_faint);
+    style.visuals.weak_text_color = Some(pal.text_muted);
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, crate::theme::ui(13.0));
+}
+
+fn menu_bar_style(dark: bool) -> impl Fn(&mut egui::Style) + Send + Sync + 'static {
+    move |style: &mut egui::Style| {
+        menu_widget_style(style, dark);
+        style.spacing.item_spacing = egui::vec2(1.0, 0.0);
+        style.spacing.button_padding = egui::vec2(MENU_TITLE_PAD, 3.0);
+        style.spacing.interact_size.y = MENU_TITLE_HEIGHT;
+    }
+}
+
+fn menu_popup_style(dark: bool) -> impl Fn(&mut egui::Style) + Send + Sync + 'static {
+    move |style: &mut egui::Style| {
+        let pal = crate::theme::palette(dark);
+        menu_widget_style(style, dark);
+        style.spacing.item_spacing = egui::vec2(8.0, 1.0);
+        style.spacing.icon_spacing = 6.0;
+        style.spacing.button_padding = egui::vec2(10.0, 4.0);
+        style.spacing.interact_size.y = MENU_ROW_HEIGHT;
+        style.spacing.menu_margin = Margin::symmetric(5, 5);
+        // Same surface as the grid's value menus (`bool_menu_frame`).
+        style.visuals.window_fill = if dark {
+            Color32::from_rgb(44, 44, 46)
+        } else {
+            pal.elevated
+        };
+        style.visuals.window_stroke = egui::Stroke::new(
+            1.0,
+            if dark {
+                Color32::from_rgb(72, 72, 76)
+            } else {
+                pal.separator
+            },
+        );
+        style.visuals.menu_corner_radius = egui::CornerRadius::same(crate::theme::RADIUS_LG);
+        style.visuals.popup_shadow = style.visuals.window_shadow;
+        style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(
+            1.0,
+            if dark {
+                Color32::from_rgb(64, 64, 68)
+            } else {
+                pal.separator
+            },
+        );
+    }
+}
+
+/// Fixed-width leading slot holding a check mark (or nothing).
+fn check_atom(checked: bool) -> egui::Atom<'static> {
+    egui::Atom::paint(egui::vec2(14.0, 14.0), move |ui, args| {
+        if !checked {
+            return;
+        }
+        let r = args.rect;
+        let points = vec![
+            egui::pos2(r.left() + 2.0, r.center().y + 0.5),
+            egui::pos2(r.left() + 5.5, r.center().y + 4.0),
+            egui::pos2(r.right() - 1.5, r.center().y - 4.0),
+        ];
+        ui.painter().add(egui::Shape::line(
+            points,
+            egui::Stroke::new(1.6, args.fallback_text_color),
+        ));
+    })
+}
+
 fn render_nodes(
     ui: &mut egui::Ui,
     nodes: &[super::menu_model::MenuNode],
     action: &mut Option<MenuAction>,
 ) {
     use super::menu_model::MenuNode;
+    let has_checks = nodes
+        .iter()
+        .any(|node| matches!(node, MenuNode::Item { checked: true, .. }));
     for node in nodes {
         match node {
             MenuNode::Separator => {
@@ -1559,7 +1694,7 @@ fn render_nodes(
             MenuNode::System(_) => {}
             MenuNode::Submenu { label, items } => {
                 ui.menu_button(label, |ui| {
-                    ui.set_min_width(220.0);
+                    ui.set_min_width(MENU_SUBMENU_MIN_WIDTH);
                     render_nodes(ui, items, action);
                 });
             }
@@ -1570,14 +1705,17 @@ fn render_nodes(
                 enabled,
                 checked,
             } => {
-                let text = if *checked {
-                    format!("✓  {label}")
+                // Items in a group with any check mark share a check column so
+                // their labels line up.
+                let mut button = if has_checks {
+                    egui::Button::new((check_atom(*checked), label.as_str()))
                 } else {
-                    label.clone()
+                    egui::Button::new(label.as_str())
                 };
-                let mut button = egui::Button::new(text);
                 if let Some(shortcut) = shortcut {
-                    button = button.shortcut_text(ui.ctx().format_shortcut(shortcut));
+                    // Keep a clear gutter between the label and its shortcut.
+                    let gutter = egui::Atom::paint(egui::vec2(MENU_SHORTCUT_GAP, 0.0), |_, _| {});
+                    button = button.shortcut_text((gutter, ui.ctx().format_shortcut(shortcut)));
                 }
                 if ui.add_enabled(*enabled, button).clicked() {
                     *action = Some(next.clone());
@@ -1766,6 +1904,39 @@ mod tests {
         MenuDismiss, ModalConfirm, ModalKeys,
     };
     use eframe::egui::{Context, Event, Key, KeyboardShortcut, Modifiers};
+
+    #[test]
+    fn menu_bar_titles_and_rows_are_padded() {
+        use super::{menu_bar_style, menu_popup_style, MENU_BAR_HEIGHT};
+        use eframe::egui::{self, Color32};
+        for dark in [true, false] {
+            let mut bar = egui::Style::default();
+            menu_bar_style(dark)(&mut bar);
+            assert!(bar.spacing.button_padding.x >= 8.0);
+            assert!(bar.spacing.interact_size.y <= MENU_BAR_HEIGHT);
+            assert_eq!(
+                bar.visuals.widgets.inactive.weak_bg_fill,
+                Color32::TRANSPARENT
+            );
+            assert_ne!(
+                bar.visuals.widgets.hovered.weak_bg_fill,
+                Color32::TRANSPARENT
+            );
+
+            let mut popup = egui::Style::default();
+            menu_popup_style(dark)(&mut popup);
+            assert!(popup.spacing.interact_size.y >= 24.0);
+            assert!(popup.spacing.button_padding.x >= 8.0);
+            assert_eq!(
+                popup.visuals.menu_corner_radius,
+                egui::CornerRadius::same(crate::theme::RADIUS_LG)
+            );
+            assert_eq!(
+                popup.visuals.weak_text_color,
+                Some(crate::theme::palette(dark).text_muted)
+            );
+        }
+    }
 
     fn press(repeat: bool) -> Event {
         Event::Key {
