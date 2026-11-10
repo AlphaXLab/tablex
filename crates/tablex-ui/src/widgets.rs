@@ -137,13 +137,22 @@ pub fn search_field(
         Stroke::new(1.0, pal.separator),
         StrokeKind::Inside,
     );
-    let icon_rect = Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(16.0, 16.0));
-    icons::paint(ui.painter(), icon_rect, Icon::Search, pal.text_faint);
-    let edit_rect = Rect::from_min_max(
-        egui::pos2(rect.min.x + 30.0, rect.min.y + 2.0),
-        egui::pos2(rect.max.x - 8.0, rect.max.y - 2.0),
+    let icon_rect = Rect::from_center_size(
+        egui::pos2(rect.min.x + 16.0, rect.center().y),
+        egui::vec2(16.0, 16.0),
     );
-    let mut child = ui.new_child(UiBuilder::new().max_rect(edit_rect));
+    icons::paint(ui.painter(), icon_rect, Icon::Search, pal.text_faint);
+    let edit_h = 20.0;
+    let edit_rect = Rect::from_min_max(
+        egui::pos2(rect.min.x + 30.0, (rect.center().y - edit_h * 0.5).round()),
+        egui::pos2(rect.max.x - 8.0, (rect.center().y + edit_h * 0.5).round()),
+    );
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(edit_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing = egui::Vec2::ZERO;
     let edit_id = child.make_persistent_id(("search-edit", hint));
     let punched = crate::edit_keys::punch(child.ctx(), edit_id, text);
     let edit = child.add(
@@ -151,6 +160,7 @@ pub fn search_field(
             .id(edit_id)
             .hint_text(hint)
             .frame(Frame::NONE)
+            .margin(Margin::ZERO)
             .font(egui::TextStyle::Body)
             // Fill the allocated edit rect; never report available_width as a
             // desired size (that feedback loop grows side panels / windows).
@@ -303,10 +313,10 @@ fn downscale_rgba(rgba: &[u8], w: usize, h: usize, side: usize) -> egui::ColorIm
 
 pub fn empty_mark(painter: &egui::Painter, center: egui::Pos2, pal: Palette) {
     let card = Rect::from_center_size(center, egui::vec2(168.0, 112.0));
-    painter.rect_filled(card, CornerRadius::same(16), pal.elevated);
+    painter.rect_filled(card, CornerRadius::ZERO, pal.elevated);
     painter.rect_stroke(
         card,
-        CornerRadius::same(16),
+        CornerRadius::ZERO,
         Stroke::new(1.0, pal.separator),
         StrokeKind::Inside,
     );
@@ -389,10 +399,10 @@ pub fn section_header(
 ) -> bool {
     let pal = colors(ui);
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::click());
     if response.hovered() {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), pal.hover);
+            .rect_filled(rect, CornerRadius::ZERO, pal.hover);
     }
     let chevron = if open {
         Icon::ChevronDown
@@ -401,26 +411,24 @@ pub fn section_header(
     };
     icons::paint(
         ui.painter(),
-        Rect::from_min_size(rect.min + egui::vec2(2.0, 4.0), egui::vec2(16.0, 16.0)),
+        Rect::from_center_size(
+            egui::pos2(rect.left() + 8.0, rect.center().y),
+            egui::vec2(10.0, 10.0),
+        ),
         chevron,
         pal.text_faint,
     );
-    icons::paint(
-        ui.painter(),
-        Rect::from_min_size(rect.min + egui::vec2(20.0, 4.0), egui::vec2(16.0, 16.0)),
-        icon,
-        pal.text_muted,
-    );
     let mut painter = ui.painter().clone();
-    painter.shrink_clip_rect(rect.shrink2(egui::vec2(40.0, 0.0)));
+    painter.shrink_clip_rect(rect.shrink2(egui::vec2(18.0, 0.0)));
     painter.text(
-        rect.left_center() + egui::vec2(40.0, 0.0),
+        rect.left_center() + egui::vec2(18.0, 0.0),
         Align2::LEFT_CENTER,
         title,
-        theme::semi(12.0),
+        theme::semi(11.5),
         pal.text_muted,
     );
     let _ = id;
+    let _ = icon;
     if response.clicked() {
         !open
     } else {
@@ -449,10 +457,10 @@ pub fn combo_select<T: PartialEq>(
     let pal = colors(ui);
     if response.hovered() {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), pal.accent);
+            .rect_filled(rect, CornerRadius::ZERO, pal.accent);
     } else if selected {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), pal.selection);
+            .rect_filled(rect, CornerRadius::ZERO, pal.selection);
     }
     ui.painter().text(
         rect.left_center() + egui::vec2(8.0, 0.0),

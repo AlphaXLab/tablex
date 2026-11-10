@@ -342,7 +342,7 @@ fn group_header(ui: &mut egui::Ui, name: &str, count: usize, open: bool) -> egui
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::click());
     if response.hovered() {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(6), pal.hover);
+            .rect_filled(rect, egui::CornerRadius::ZERO, pal.hover);
     }
     let chevron = if open {
         Icon::ChevronDown
@@ -392,7 +392,7 @@ fn connection_row(ui: &mut egui::Ui, row: &ConnRow, selected: bool) -> egui::Res
     if bg != egui::Color32::TRANSPARENT {
         ui.painter().rect_filled(
             rect.shrink2(egui::vec2(0.0, 1.0)),
-            egui::CornerRadius::same(8),
+            egui::CornerRadius::ZERO,
             bg,
         );
     }
@@ -412,7 +412,7 @@ fn connection_row(ui: &mut egui::Ui, row: &ConnRow, selected: bool) -> egui::Res
     let status = theme::status_swatch(row.status_color);
     painter.rect_filled(
         egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 20.0), egui::vec2(4.0, 12.0)),
-        egui::CornerRadius::same(2),
+        egui::CornerRadius::ZERO,
         status,
     );
     if row.connected {

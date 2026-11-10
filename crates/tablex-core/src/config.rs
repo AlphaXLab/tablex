@@ -233,6 +233,14 @@ impl PasswordStorage {
         }
     }
 
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::StoreInConfig => "Save in config",
+            Self::AskEveryTime => "Ask every time",
+            Self::Keychain => "Save in Keychain",
+        }
+    }
+
     /// Secrets with these modes are omitted from `connections.json`.
     pub fn keeps_secrets_out_of_config(self) -> bool {
         matches!(self, Self::AskEveryTime | Self::Keychain)

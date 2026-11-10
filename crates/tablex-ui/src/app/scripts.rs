@@ -346,6 +346,48 @@ pub(super) fn clone_script(
     }
 }
 
+pub(super) fn rename_relation_script(
+    engine: EngineKind,
+    schema: &str,
+    name: &str,
+    new_name: &str,
+    kind: RelationKind,
+) -> tablex_core::Result<String> {
+    let old = qualified_name(engine, schema, name)?;
+    let new_ident = quote_ident(engine, new_name)?;
+    let word = if kind == RelationKind::View {
+        "VIEW"
+    } else {
+        "TABLE"
+    };
+    let sql = match engine {
+        EngineKind::Postgres => format!("ALTER {word} {old} RENAME TO {new_ident};"),
+        EngineKind::Mysql => {
+            let new_qualified = qualified_name(engine, schema, new_name)?;
+            format!("RENAME TABLE {old} TO {new_qualified};")
+        }
+        EngineKind::Sqlite => {
+            if kind == RelationKind::View {
+                return Err(tablex_core::Error::msg(
+                    "SQLite does not support renaming views directly",
+                ));
+            }
+            format!("ALTER TABLE {old} RENAME TO {new_ident};")
+        }
+        EngineKind::SqlServer => {
+            let path = format!("{schema}.{name}").replace('\'', "''");
+            let to_lit = new_name.replace('\'', "''");
+            format!("EXEC sp_rename N'{path}', N'{to_lit}';")
+        }
+        EngineKind::Redis => {
+            return Err(tablex_core::Error::msg(
+                "Redis does not support renaming tables or views",
+            ));
+        }
+    };
+    Ok(sql)
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct CsvOptions {
     pub header: bool,
@@ -1233,5 +1275,48 @@ mod tests {
         );
         assert!(structure.contains("\"city\" text"), "{structure}");
         assert!(!structure.contains("INSERT"), "{structure}");
+    }
+
+    #[test]
+    fn rename_relation_script_matches_dialect() {
+        let pg = rename_relation_script(
+            EngineKind::Postgres,
+            "public",
+            "customers",
+            "clients",
+            RelationKind::Table,
+        )
+        .unwrap();
+        assert_eq!(pg, "ALTER TABLE \"public\".\"customers\" RENAME TO \"clients\";");
+
+        let pg_view = rename_relation_script(
+            EngineKind::Postgres,
+            "public",
+            "v_customers",
+            "v_clients",
+            RelationKind::View,
+        )
+        .unwrap();
+        assert_eq!(pg_view, "ALTER VIEW \"public\".\"v_customers\" RENAME TO \"v_clients\";");
+
+        let mysql = rename_relation_script(
+            EngineKind::Mysql,
+            "store",
+            "customers",
+            "clients",
+            RelationKind::Table,
+        )
+        .unwrap();
+        assert_eq!(mysql, "RENAME TABLE `store`.`customers` TO `store`.`clients`;");
+
+        let sqlite = rename_relation_script(
+            EngineKind::Sqlite,
+            "main",
+            "customers",
+            "clients",
+            RelationKind::Table,
+        )
+        .unwrap();
+        assert_eq!(sqlite, "ALTER TABLE \"customers\" RENAME TO \"clients\";");
     }
 }

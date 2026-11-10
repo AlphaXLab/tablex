@@ -24,16 +24,19 @@ pub struct ValueMenuSpec<'a> {
     pub nullable: bool,
     pub has_default: bool,
     pub editable: bool,
+    pub foreign_key: Option<&'a str>,
 }
 
 /// Nullability and default presence parsed from a structure result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColumnMeta {
     pub nullable: bool,
     pub has_default: bool,
     /// Declared type is a boolean (including MySQL `tinyint(1)` / SQLite `BOOLEAN`).
     /// The result-set type name is sometimes only `TINYINT` or `INTEGER`.
     pub boolean: bool,
+    /// Foreign key target info, e.g. "users(id)"
+    pub foreign_key: Option<String>,
 }
 
 impl Default for ColumnMeta {
@@ -43,6 +46,7 @@ impl Default for ColumnMeta {
             nullable: true,
             has_default: false,
             boolean: false,
+            foreign_key: None,
         }
     }
 }
@@ -75,6 +79,7 @@ pub enum ValueMenuEntry {
     ManualInput,
     Copy,
     OpenEditor,
+    FollowForeignKey,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +177,9 @@ pub fn items(spec: &ValueMenuSpec<'_>) -> Vec<ValueMenuItem> {
     }
     rows.push(row(ValueMenuEntry::ManualInput, "Manual Input…", "", write));
     rows.push(separator());
+    if spec.foreign_key.is_some() {
+        rows.push(row(ValueMenuEntry::FollowForeignKey, "Go to Referenced Row ↗", "", true));
+    }
     rows.push(row(ValueMenuEntry::Copy, "Copy", copy_shortcut(), true));
     rows.push(row(ValueMenuEntry::OpenEditor, "Open in Editor", "", true));
     rows
@@ -232,6 +240,10 @@ pub fn parse_column_meta(result: &Option<ResultSet>) -> HashMap<String, ColumnMe
         let name = column.name.to_ascii_lowercase();
         name == "type" || name == "column_type" || name == "data_type" || name == "type_name"
     });
+    let fk_at = set.columns.iter().position(|column| {
+        let name = column.name.to_ascii_lowercase();
+        name == "foreign_key" || name == "fk"
+    });
     for row in &set.rows {
         let name = match row.get(name_at) {
             Some(CellValue::Text(text)) if !text.is_empty() => text.clone(),
@@ -252,16 +264,51 @@ pub fn parse_column_meta(result: &Option<ResultSet>) -> HashMap<String, ColumnMe
             Some(CellValue::Text(text)) => is_bool_column(text),
             Some(CellValue::Null) | None => false,
         });
+        let foreign_key = fk_at.and_then(|index| match row.get(index) {
+            Some(CellValue::Text(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
+            _ => None,
+        });
         map.insert(
             name,
             ColumnMeta {
                 nullable,
                 has_default,
                 boolean,
+                foreign_key,
             },
         );
     }
     map
+}
+
+pub fn parse_structure_columns(result: &Option<ResultSet>) -> Vec<tablex_core::ColumnInfo> {
+    let mut columns = Vec::new();
+    let Some(set) = result else {
+        return columns;
+    };
+    let name_at = set
+        .columns
+        .iter()
+        .position(|column| column.name.eq_ignore_ascii_case("name"))
+        .unwrap_or(0);
+    let type_at = set.columns.iter().position(|column| {
+        let name = column.name.to_ascii_lowercase();
+        name == "type" || name == "column_type" || name == "data_type" || name == "type_name"
+    });
+    for row in &set.rows {
+        let name = match row.get(name_at) {
+            Some(CellValue::Text(text)) if !text.is_empty() => text.clone(),
+            _ => continue,
+        };
+        let type_name = type_at
+            .and_then(|index| match row.get(index) {
+                Some(CellValue::Text(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "text".to_string());
+        columns.push(tablex_core::ColumnInfo { name, type_name });
+    }
+    columns
 }
 
 fn row(
@@ -461,7 +508,7 @@ pub fn bool_menu_frame(style: &egui::Style) -> egui::Frame {
     let dark = style.visuals.dark_mode;
     let pal = theme::palette(dark);
     egui::Frame::popup(style)
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::ZERO)
         .fill(if dark {
             Color32::from_rgb(44, 44, 46)
         } else {
@@ -596,7 +643,7 @@ pub fn show_bool_menu(ui: &mut egui::Ui, items: &[BoolMenuItem]) -> Option<Value
         if hot {
             let pill = rect.shrink2(egui::vec2(4.0, 1.0));
             ui.painter()
-                .rect_filled(pill, CornerRadius::same(6), pal.accent);
+                .rect_filled(pill, CornerRadius::ZERO, pal.accent);
         }
         let color = if !item.enabled {
             pal.text_faint
@@ -724,7 +771,7 @@ fn menu_row(ui: &mut egui::Ui, item: &ValueMenuItem) -> bool {
     let hot = item.enabled && response.hovered();
     if hot {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), pal.accent);
+            .rect_filled(rect, CornerRadius::ZERO, pal.accent);
     }
     let color = if !item.enabled {
         pal.text_faint
@@ -782,6 +829,7 @@ mod tests {
             nullable,
             has_default,
             editable,
+            foreign_key: None,
         }
     }
 
@@ -1093,6 +1141,7 @@ mod tests {
                 nullable: false,
                 has_default: true,
                 boolean: false,
+                foreign_key: None,
             })
         );
         assert_eq!(
@@ -1101,6 +1150,7 @@ mod tests {
                 nullable: true,
                 has_default: false,
                 boolean: false,
+                foreign_key: None,
             })
         );
         assert_eq!(
@@ -1109,9 +1159,44 @@ mod tests {
                 nullable: true,
                 has_default: false,
                 boolean: false,
+                foreign_key: None,
             })
         );
         assert!(parse_column_meta(&None).is_empty());
+    }
+
+    #[test]
+    fn parse_structure_columns_extracts_ordered_column_info() {
+        let set = ResultSet {
+            columns: vec![
+                ColumnInfo {
+                    name: "name".into(),
+                    type_name: "text".into(),
+                },
+                ColumnInfo {
+                    name: "type".into(),
+                    type_name: "text".into(),
+                },
+            ],
+            rows: vec![
+                vec![
+                    CellValue::Text("id".into()),
+                    CellValue::Text("integer".into()),
+                ],
+                vec![
+                    CellValue::Text("username".into()),
+                    CellValue::Text("varchar(255)".into()),
+                ],
+            ],
+            truncated: false,
+        };
+        let cols = parse_structure_columns(&Some(set));
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].name, "id");
+        assert_eq!(cols[0].type_name, "integer");
+        assert_eq!(cols[1].name, "username");
+        assert_eq!(cols[1].type_name, "varchar(255)");
+        assert!(parse_structure_columns(&None).is_empty());
     }
 
     #[test]

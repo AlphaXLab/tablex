@@ -86,6 +86,8 @@ pub(super) enum MenuAction {
     PrevWorkspace,
     SplitRight,
     SplitDown,
+    ClosePane,
+    UnsplitAll,
     Settings,
 }
 
@@ -166,6 +168,8 @@ impl MenuAction {
             Self::PrevWorkspace => "prev-workspace",
             Self::SplitRight => "split-right",
             Self::SplitDown => "split-down",
+            Self::ClosePane => "close-pane",
+            Self::UnsplitAll => "unsplit-all",
             Self::Settings => "settings",
         }
         .to_string()
@@ -252,6 +256,8 @@ impl MenuAction {
             "prev-workspace" => Self::PrevWorkspace,
             "split-right" => Self::SplitRight,
             "split-down" => Self::SplitDown,
+            "close-pane" => Self::ClosePane,
+            "unsplit-all" => Self::UnsplitAll,
             "settings" => Self::Settings,
             _ => return None,
         })
@@ -289,15 +295,17 @@ impl TableXApp {
             .frame(
                 Frame::new()
                     .fill(pal.chrome)
-                    .inner_margin(Margin::symmetric(6, 2)),
+                    .inner_margin(Margin::symmetric(8, 3)),
             )
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.spacing_mut().button_padding = egui::vec2(10.0, 2.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                 ui.visuals_mut().widgets.hovered.weak_bg_fill = pal.hover;
                 ui.visuals_mut().widgets.active.weak_bg_fill = pal.hover;
                 egui::MenuBar::new().ui(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
                     for bar in model.iter().filter(|bar| !bar.system) {
                         ui.menu_button(&bar.title, |ui| {
                             ui.set_min_width(280.0);
@@ -485,7 +493,9 @@ impl TableXApp {
         if self.take(cmd(Key::T)) {
             self.apply_menu(MenuAction::NewTab);
         }
-        if self.take(cmd(Key::W)) {
+        if self.take(cmd_shift(Key::W)) {
+            self.apply_menu(MenuAction::ClosePane);
+        } else if self.take(cmd(Key::W)) {
             self.apply_menu(MenuAction::CloseTab);
         }
         if self.take(cmd(Key::Num0)) {
@@ -595,6 +605,7 @@ impl TableXApp {
             || self.export_dialog.is_some()
             || self.settings_open
             || self.destructive.is_some()
+            || self.rename_dialog.is_some()
             || self.clone_dialog.is_some()
             || self.dump_import.is_some()
         {
@@ -766,7 +777,8 @@ impl TableXApp {
             MenuAction::AddRow => self.stage_insert_row(),
             MenuAction::Duplicate => self.duplicate_selected_rows(),
             MenuAction::Cut => self.cut_selection(),
-            MenuAction::Copy | MenuAction::CopyCells => self.copy_selected_tsv(),
+            MenuAction::Copy => self.copy_selected_tsv(),
+            MenuAction::CopyCells => self.copy_selected_cells(),
             MenuAction::CopyCsv => self.copy_selected_csv(),
             MenuAction::CopySql => self.copy_selected_sql(),
             MenuAction::Paste | MenuAction::PasteCells => self.paste_rows(),
@@ -900,6 +912,8 @@ impl TableXApp {
             }
             MenuAction::SplitRight => self.split_pane(super::panes::PaneAxis::Horizontal),
             MenuAction::SplitDown => self.split_pane(super::panes::PaneAxis::Vertical),
+            MenuAction::ClosePane => self.close_active_pane(),
+            MenuAction::UnsplitAll => self.unsplit_all(),
             MenuAction::Settings => {
                 self.settings_open = true;
             }
@@ -986,6 +1000,7 @@ impl TableXApp {
             sql_dump: self.dump_import.is_some(),
             settings: self.settings_open,
             destructive: self.destructive.is_some(),
+            rename_dialog: self.rename_dialog.is_some(),
             clone_dialog: self.clone_dialog.is_some(),
             open_anything: self.open_anything.is_some(),
             import_error: self.import_error_is_open(),
@@ -1727,6 +1742,7 @@ pub(super) struct MenuDismiss {
     pub sql_dump: bool,
     pub settings: bool,
     pub destructive: bool,
+    pub rename_dialog: bool,
     pub clone_dialog: bool,
     pub open_anything: bool,
     pub import_error: bool,
@@ -1740,6 +1756,7 @@ pub(super) fn context_menu_should_close(layer: MenuDismiss) -> bool {
         || layer.sql_dump
         || layer.settings
         || layer.destructive
+        || layer.rename_dialog
         || layer.clone_dialog
         || layer.open_anything
         || layer.import_error
@@ -1881,6 +1898,7 @@ mod tests {
             sql_dump: false,
             settings: false,
             destructive: false,
+            rename_dialog: false,
             clone_dialog: false,
             open_anything: false,
             import_error: false,

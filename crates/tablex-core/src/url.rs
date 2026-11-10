@@ -6,21 +6,26 @@ use crate::config::{ConnectionConfig, EngineKind, SslMode};
 use crate::{Error, Result};
 
 /// Parse `postgres://`, `mysql://` / `mariadb://`, `sqlserver://` / `mssql://`,
-/// `redis://` / `rediss://`, `sqlite://`, or a bare SQLite path.
+/// `redis://` / `rediss://`, `sqlite://`, or a bare SQLite path, as well as
+/// quoted strings, DSNs (`host=... user=...`), JDBC URLs, and env assignments (`DATABASE_URL=...`).
 pub fn parse_connection_url(input: &str) -> Result<ConnectionConfig> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    let cleaned = clean_input(input);
+    if cleaned.is_empty() {
         return Err(Error::InvalidUrl("empty string".into()));
     }
 
-    if let Some(path) = sqlite_without_authority(trimmed) {
+    if let Some(path) = sqlite_without_authority(&cleaned) {
         return sqlite_config(path);
     }
-    if looks_like_sqlite_path(trimmed) {
-        return sqlite_config(trimmed);
+    if looks_like_sqlite_path(&cleaned) {
+        return sqlite_config(&cleaned);
+    }
+    if looks_like_key_value_dsn(&cleaned) {
+        return parse_key_value_dsn(&cleaned);
     }
 
-    let parsed = Url::parse(trimmed).map_err(|err| Error::InvalidUrl(err.to_string()))?;
+    let sanitized = sanitize_url_input(&cleaned);
+    let parsed = Url::parse(&sanitized).map_err(|err| Error::InvalidUrl(err.to_string()))?;
     match parsed.scheme() {
         "postgres" | "postgresql" => parse_server(EngineKind::Postgres, 5432, &parsed),
         "mysql" | "mariadb" => parse_server(EngineKind::Mysql, 3306, &parsed),
@@ -29,6 +34,220 @@ pub fn parse_connection_url(input: &str) -> Result<ConnectionConfig> {
         "sqlite" => sqlite_config(&sqlite_path_from_url(&parsed)?),
         other => Err(Error::InvalidUrl(format!("unsupported scheme {other}"))),
     }
+}
+
+fn clean_input(input: &str) -> String {
+    let mut s = input.trim();
+    s = strip_quotes(s);
+    if let Some(rest) = s.strip_prefix("export ") {
+        s = rest.trim();
+    }
+    for prefix in &["DATABASE_URL=", "DATABASE_URI=", "DB_URL=", "URI=", "URL="] {
+        if let Some(idx) = s.find(prefix) {
+            s = &s[idx + prefix.len()..].trim();
+            s = strip_quotes(s);
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_prefix("psql") {
+        let mut rest = rest.trim();
+        if let Some(d_rest) = rest.strip_prefix("-d") {
+            rest = d_rest.trim();
+        }
+        s = strip_quotes(rest);
+    }
+    if let Some(rest) = s.strip_prefix("jdbc:") {
+        s = rest.trim();
+    }
+    s.to_string()
+}
+
+fn strip_quotes(input: &str) -> &str {
+    let s = input.trim();
+    if (s.starts_with('"') && s.ends_with('"'))
+        || (s.starts_with('\'') && s.ends_with('\''))
+        || (s.starts_with('`') && s.ends_with('`'))
+    {
+        if s.len() >= 2 {
+            &s[1..s.len() - 1].trim()
+        } else {
+            s
+        }
+    } else {
+        s
+    }
+}
+
+fn looks_like_key_value_dsn(input: &str) -> bool {
+    if input.contains("://") {
+        return false;
+    }
+    let lower = input.to_ascii_lowercase();
+    (lower.contains("host=") || lower.contains("server=") || lower.contains("data source="))
+        && (lower.contains("dbname=")
+            || lower.contains("database=")
+            || lower.contains("user=")
+            || lower.contains("uid=")
+            || lower.contains("port="))
+}
+
+fn parse_key_value_dsn(input: &str) -> Result<ConnectionConfig> {
+    let mut host = String::new();
+    let mut port = 0u16;
+    let mut user = String::new();
+    let mut password = String::new();
+    let mut database = String::new();
+    let mut ssl_mode = SslMode::Prefer;
+    let mut engine = EngineKind::Postgres;
+    let mut encrypt = false;
+    let mut trust_server_certificate = false;
+
+    let delimiter = if input.contains(';') { ';' } else { ' ' };
+    for part in input.split(delimiter) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let value = strip_quotes(v.trim());
+        match key.as_str() {
+            "host" | "server" | "data source" | "addr" | "address" => host = value.to_string(),
+            "port" => port = value.parse().unwrap_or(0),
+            "dbname" | "database" | "initial catalog" | "db" => database = value.to_string(),
+            "user" | "username" | "uid" | "user id" => user = value.to_string(),
+            "password" | "pwd" => password = value.to_string(),
+            "sslmode" | "ssl-mode" | "ssl" => {
+                ssl_mode = match value.to_ascii_lowercase().as_str() {
+                    "disable" | "disabled" | "false" | "0" => SslMode::Disable,
+                    "allow" | "prefer" | "preferred" => SslMode::Prefer,
+                    "require" | "required" | "true" | "1" => SslMode::Require,
+                    "verify-ca" | "verify_ca" => SslMode::VerifyCa,
+                    "verify-full" | "verify_full" => SslMode::VerifyFull,
+                    _ => SslMode::Prefer,
+                };
+            }
+            "encrypt" => {
+                encrypt = matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "require"
+                );
+            }
+            "trustservercertificate" | "trust_server_certificate" => {
+                trust_server_certificate = matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes"
+                );
+            }
+            "driver" | "engine" => {
+                let v_lower = value.to_ascii_lowercase();
+                if v_lower.contains("mysql") || v_lower.contains("maria") {
+                    engine = EngineKind::Mysql;
+                } else if v_lower.contains("sql server") || v_lower.contains("mssql") {
+                    engine = EngineKind::SqlServer;
+                } else if v_lower.contains("postgres") {
+                    engine = EngineKind::Postgres;
+                } else if v_lower.contains("redis") {
+                    engine = EngineKind::Redis;
+                } else if v_lower.contains("sqlite") {
+                    engine = EngineKind::Sqlite;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if host.is_empty() {
+        return Err(Error::InvalidUrl("missing host or server in connection string".into()));
+    }
+
+    if port == 0 {
+        port = engine.default_port();
+    } else if engine == EngineKind::Postgres {
+        if port == 3306 {
+            engine = EngineKind::Mysql;
+        } else if port == 1433 {
+            engine = EngineKind::SqlServer;
+        } else if port == 6379 {
+            engine = EngineKind::Redis;
+        }
+    }
+
+    let mut config = ConnectionConfig::new(default_server_name(engine, &database, &host), engine);
+    config.host = host;
+    config.port = port;
+    config.username = user;
+    config.password = password;
+    config.database = database;
+    config.ssl_mode = ssl_mode;
+    config.encrypt = encrypt;
+    config.trust_server_certificate = trust_server_certificate;
+    Ok(config)
+}
+
+fn sanitize_url_input(input: &str) -> String {
+    let with_scheme = if !input.contains("://") && (input.contains('@') || input.contains(':')) {
+        format!("postgres://{input}")
+    } else {
+        input.to_string()
+    };
+
+    let Some(scheme_idx) = with_scheme.find("://") else {
+        return with_scheme;
+    };
+    let scheme = &with_scheme[..scheme_idx];
+    let rest = &with_scheme[scheme_idx + 3..];
+
+    let path_start = rest.find('/').or_else(|| rest.find('?')).unwrap_or(rest.len());
+    let authority = &rest[..path_start];
+    let path_and_query = &rest[path_start..];
+
+    let Some(last_at) = authority.rfind('@') else {
+        return with_scheme;
+    };
+
+    let userinfo = &authority[..last_at];
+    let host_and_port = &authority[last_at + 1..];
+
+    let encoded_userinfo = if let Some(colon) = userinfo.find(':') {
+        let user = &userinfo[..colon];
+        let pass = &userinfo[colon + 1..];
+        format!("{}:{}", encode_userinfo_component(user), encode_userinfo_component(pass))
+    } else {
+        encode_userinfo_component(userinfo)
+    };
+
+    format!("{scheme}://{encoded_userinfo}@{host_and_port}{path_and_query}")
+}
+
+fn encode_userinfo_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
+        match b {
+            b'@' | b':' | b'#' | b'?' | b'/' | b'%' | b' ' | b'[' | b']' | b'\\' | b'^' => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+            _ => out.push(b as char),
+        }
+        i += 1;
+    }
+    out
 }
 
 fn parse_server(engine: EngineKind, default_port: u16, parsed: &Url) -> Result<ConnectionConfig> {
@@ -338,5 +557,70 @@ mod tests {
         assert!(parse_connection_url("oracle://localhost").is_err());
         assert!(parse_connection_url("").is_err());
         assert!(parse_connection_url("postgres://").is_err());
+    }
+
+    #[test]
+    fn parses_quoted_and_prefixed_urls() {
+        let quoted = parse_connection_url("\"postgres://user:pass@localhost:5432/mydb\"").unwrap();
+        assert_eq!(quoted.host, "localhost");
+        assert_eq!(quoted.database, "mydb");
+        assert_eq!(quoted.username, "user");
+        assert_eq!(quoted.password, "pass");
+
+        let env_url = parse_connection_url(
+            "DATABASE_URL=\"postgresql://postgres:secret@db.host.com:5432/production?sslmode=require\"",
+        )
+        .unwrap();
+        assert_eq!(env_url.host, "db.host.com");
+        assert_eq!(env_url.ssl_mode, SslMode::Require);
+
+        let psql_cmd = parse_connection_url("psql 'postgresql://admin:123@10.0.0.1:5432/app'").unwrap();
+        assert_eq!(psql_cmd.host, "10.0.0.1");
+        assert_eq!(psql_cmd.username, "admin");
+
+        let jdbc = parse_connection_url("jdbc:postgresql://localhost:5432/analytics").unwrap();
+        assert_eq!(jdbc.engine, EngineKind::Postgres);
+        assert_eq!(jdbc.database, "analytics");
+    }
+
+    #[test]
+    fn parses_passwords_with_special_characters_and_dotted_users() {
+        let config = parse_connection_url(
+            "postgresql://postgres.gcfngwgtelvpukrgsjdb:p@ss#word!123@aws-0-us-west-1.pooler.supabase.com:6543/postgres?sslmode=require",
+        )
+        .unwrap();
+        assert_eq!(config.engine, EngineKind::Postgres);
+        assert_eq!(config.username, "postgres.gcfngwgtelvpukrgsjdb");
+        assert_eq!(config.password, "p@ss#word!123");
+        assert_eq!(config.host, "aws-0-us-west-1.pooler.supabase.com");
+        assert_eq!(config.port, 6543);
+        assert_eq!(config.database, "postgres");
+        assert_eq!(config.ssl_mode, SslMode::Require);
+    }
+
+    #[test]
+    fn parses_key_value_dsn_strings() {
+        let dsn = parse_connection_url(
+            "host=db.example.com port=5432 dbname=shop user=postgres password=mysecret sslmode=require",
+        )
+        .unwrap();
+        assert_eq!(dsn.engine, EngineKind::Postgres);
+        assert_eq!(dsn.host, "db.example.com");
+        assert_eq!(dsn.port, 5432);
+        assert_eq!(dsn.database, "shop");
+        assert_eq!(dsn.username, "postgres");
+        assert_eq!(dsn.password, "mysecret");
+        assert_eq!(dsn.ssl_mode, SslMode::Require);
+
+        let semi = parse_connection_url(
+            "Host=127.0.0.1;Port=3306;Database=analytics;Username=root;Password=rootpass;driver=mysql;",
+        )
+        .unwrap();
+        assert_eq!(semi.engine, EngineKind::Mysql);
+        assert_eq!(semi.host, "127.0.0.1");
+        assert_eq!(semi.port, 3306);
+        assert_eq!(semi.database, "analytics");
+        assert_eq!(semi.username, "root");
+        assert_eq!(semi.password, "rootpass");
     }
 }

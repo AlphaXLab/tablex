@@ -406,6 +406,16 @@ pub(super) fn workspace_menu(
                     Some(cmd_alt(Key::D)),
                     MenuAction::SplitDown,
                 ),
+                item(
+                    "Close Split Pane",
+                    Some(cmd_shift(Key::W)),
+                    MenuAction::ClosePane,
+                ),
+                item(
+                    "Unsplit All Panes",
+                    None,
+                    MenuAction::UnsplitAll,
+                ),
             ],
         },
         MenuBar {

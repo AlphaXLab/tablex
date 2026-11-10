@@ -48,11 +48,32 @@ impl SchemaKind {
 }
 
 #[derive(Clone)]
+pub(super) struct DesignerColumn {
+    pub name: String,
+    pub type_name: String,
+    pub not_null: bool,
+    pub is_pk: bool,
+    pub default_val: String,
+}
+
+#[derive(Clone)]
+pub(super) struct TableDesigner {
+    pub connection_id: uuid::Uuid,
+    pub schema: String,
+    pub table_name: String,
+    pub columns: Vec<DesignerColumn>,
+}
+
+#[derive(Clone)]
 pub(super) struct SchemaEdit {
     pub kind: SchemaKind,
     pub name: String,
     pub type_name: String,
     pub extra: String,
+    pub not_null: bool,
+    pub default_val: String,
+    pub is_pk: bool,
+    pub is_unique: bool,
 }
 
 enum GridCopy {
@@ -79,6 +100,33 @@ impl TableXApp {
 
     pub(super) fn copy_selected_tsv(&mut self) {
         self.copy_grid(GridCopy::Tsv);
+    }
+
+    pub(super) fn copy_selected_cells(&mut self) {
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Select cells in a table to copy.");
+            return;
+        };
+        let tab = &self.tabs[index];
+        let tab_id = tab.id;
+        let Some((columns, rows)) = materialize_grid(tab) else {
+            self.push_toast("Wait for the table to load.");
+            return;
+        };
+        if let Some((f_tab, f_row, f_col)) = self.encoding_focus {
+            if f_tab == tab_id && f_row < rows.len() && f_col < columns.len() {
+                let cell_val = rows.get(f_row).and_then(|r| r.get(f_col));
+                let text = match cell_val {
+                    Some(CellValue::Text(s)) => s.clone(),
+                    Some(CellValue::Null) | None => String::new(),
+                };
+                self.ctx.copy_text(text);
+                self.push_toast("Copied cell value.");
+                return;
+            }
+        }
+        // Fallback to row copy if no specific cell was focused
+        self.copy_selected_tsv();
     }
 
     pub(super) fn copy_selected_csv(&mut self) {
@@ -374,23 +422,37 @@ impl TableXApp {
         }
         let base = result.rows.len();
         let tab_id = self.tabs[index].id;
+        let start_col = self
+            .encoding_focus
+            .and_then(|(id, _, col)| (id == tab_id).then_some(col))
+            .unwrap_or(0);
         let start = self
-            .selected_rows
-            .get(&tab_id)
-            .and_then(|rows| rows.iter().copied().min())
+            .encoding_focus
+            .and_then(|(id, row, _)| (id == tab_id).then_some(row))
+            .or_else(|| {
+                self.selected_rows
+                    .get(&tab_id)
+                    .and_then(|rows| rows.iter().copied().min())
+            })
             .unwrap_or(base);
         let mut updates: Vec<(usize, usize, PendingValue)> = Vec::new();
         let mut inserts: Vec<HashMap<String, PendingValue>> = Vec::new();
         for (offset, pasted) in parsed.iter().enumerate() {
             let row = start + offset;
             if row < base {
-                for (column, value) in pasted.iter().enumerate().take(columns.len()) {
-                    updates.push((row, column, value.clone()));
+                for (column_offset, value) in pasted.iter().enumerate() {
+                    let column = start_col + column_offset;
+                    if column < columns.len() {
+                        updates.push((row, column, value.clone()));
+                    }
                 }
             } else {
                 let mut map = HashMap::new();
-                for (column, value) in pasted.iter().enumerate().take(columns.len()) {
-                    super::apply_insert_cell(&mut map, &columns[column], value);
+                for (column_offset, value) in pasted.iter().enumerate() {
+                    let column = start_col + column_offset;
+                    if column < columns.len() {
+                        super::apply_insert_cell(&mut map, &columns[column], value);
+                    }
                 }
                 inserts.push(map);
             }
@@ -583,13 +645,17 @@ impl TableXApp {
         };
         self.schema_edit = Some(SchemaEdit {
             kind,
-            name,
+            name: if kind == SchemaKind::AddColumn { "new_col".into() } else { name },
             type_name: "TEXT".into(),
             extra: String::new(),
+            not_null: false,
+            default_val: String::new(),
+            is_pk: false,
+            is_unique: false,
         });
     }
 
-    fn selected_structure_name(&self) -> String {
+    pub(super) fn selected_structure_name(&self) -> String {
         let Some(index) = self.active_table_index() else {
             return String::new();
         };
@@ -650,6 +716,12 @@ impl TableXApp {
                     SchemaKind::AddColumn => {
                         labeled(ui, "Name", &mut edit.name);
                         labeled(ui, "Type", &mut edit.type_name);
+                        labeled(ui, "Default", &mut edit.default_val);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut edit.not_null, "NOT NULL");
+                            ui.checkbox(&mut edit.is_pk, "PRIMARY KEY");
+                            ui.checkbox(&mut edit.is_unique, "UNIQUE");
+                        });
                     }
                     SchemaKind::RenameColumn => {
                         labeled(ui, "From", &mut edit.name);
@@ -677,7 +749,7 @@ impl TableXApp {
                     if ui.button("Cancel").clicked() {
                         cancel = true;
                     }
-                    let can_run = preview.is_ok();
+                    let can_run = preview.is_ok() && !edit.name.trim().is_empty();
                     if ui.add_enabled(can_run, egui::Button::new("Run")).clicked() {
                         run = true;
                     }
@@ -690,6 +762,199 @@ impl TableXApp {
         self.schema_edit = Some(edit);
         if run {
             self.run_schema_edit();
+        }
+    }
+
+    pub(super) fn open_table_designer(&mut self, connection_id: uuid::Uuid, schema: String) {
+        let engine = self
+            .store
+            .get(connection_id)
+            .map(|config| config.engine)
+            .unwrap_or(EngineKind::Sqlite);
+        let id_type = match engine {
+            EngineKind::Postgres => "SERIAL",
+            EngineKind::Mysql | EngineKind::SqlServer => "BIGINT",
+            _ => "INTEGER",
+        };
+        let text_type = match engine {
+            EngineKind::Postgres | EngineKind::Sqlite => "TEXT",
+            EngineKind::Mysql => "VARCHAR(255)",
+            EngineKind::SqlServer => "NVARCHAR(255)",
+            _ => "TEXT",
+        };
+        self.table_designer = Some(TableDesigner {
+            connection_id,
+            schema,
+            table_name: "new_table".into(),
+            columns: vec![
+                DesignerColumn {
+                    name: "id".into(),
+                    type_name: id_type.into(),
+                    not_null: true,
+                    is_pk: true,
+                    default_val: String::new(),
+                },
+                DesignerColumn {
+                    name: "name".into(),
+                    type_name: text_type.into(),
+                    not_null: false,
+                    is_pk: false,
+                    default_val: String::new(),
+                },
+            ],
+        });
+    }
+
+    pub(super) fn show_table_designer_dialog(&mut self) {
+        let Some(mut designer) = self.table_designer.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut cancel = false;
+        let mut create = false;
+        let mut add_col = false;
+        let mut remove_col = None;
+        let ctx = self.ctx.clone();
+
+        egui::Window::new("Design Table")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(620.0)
+            .min_width(540.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
+            .title_frame(crate::theme::sheet_title_frame(&ctx))
+            .show(&ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Table Name:");
+                    ui.add(egui::TextEdit::singleline(&mut designer.table_name).desired_width(200.0));
+                    if !designer.schema.is_empty() {
+                        ui.label(format!("in schema '{}'", designer.schema));
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Columns").strong());
+                
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for (idx, col) in designer.columns.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut col.name).hint_text("column_name").desired_width(120.0));
+                                ui.add(egui::TextEdit::singleline(&mut col.type_name).hint_text("data_type").desired_width(110.0));
+                                ui.checkbox(&mut col.is_pk, "PK");
+                                ui.checkbox(&mut col.not_null, "NOT NULL");
+                                ui.add(egui::TextEdit::singleline(&mut col.default_val).hint_text("Default").desired_width(80.0));
+                                if ui.button("✕").clicked() {
+                                    remove_col = Some(idx);
+                                }
+                            });
+                        }
+                    });
+
+                if ui.button("+ Add Column").clicked() {
+                    add_col = true;
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    let can_create = !designer.table_name.trim().is_empty() && !designer.columns.is_empty();
+                    if ui.add_enabled(can_create, egui::Button::new("Create Table")).clicked() {
+                        create = true;
+                    }
+                });
+            });
+
+        if add_col {
+            designer.columns.push(DesignerColumn {
+                name: format!("col_{}", designer.columns.len() + 1),
+                type_name: "TEXT".into(),
+                not_null: false,
+                is_pk: false,
+                default_val: String::new(),
+            });
+        }
+        if let Some(idx) = remove_col {
+            if designer.columns.len() > 1 {
+                designer.columns.remove(idx);
+            }
+        }
+
+        if !open || cancel {
+            self.table_designer = None;
+            return;
+        }
+        self.table_designer = Some(designer.clone());
+
+        if create {
+            self.execute_create_table(designer);
+        }
+    }
+
+    fn execute_create_table(&mut self, designer: TableDesigner) {
+        let Some(engine) = self.store.get(designer.connection_id).map(|config| config.engine) else {
+            return;
+        };
+        let target = match tablex_core::qualified_name(engine, &designer.schema, &designer.table_name) {
+            Ok(t) => t,
+            Err(e) => {
+                self.push_toast(e.to_string());
+                return;
+            }
+        };
+        let mut col_defs = Vec::new();
+        for col in &designer.columns {
+            let col_name = match tablex_core::quote_ident(engine, col.name.trim()) {
+                Ok(q) => q,
+                Err(_) => col.name.trim().to_string(),
+            };
+            let mut def = format!("{col_name} {}", col.type_name.trim());
+            if col.is_pk {
+                def.push_str(" PRIMARY KEY");
+            } else if col.not_null {
+                def.push_str(" NOT NULL");
+            }
+            if !col.default_val.trim().is_empty() {
+                def.push_str(&format!(" DEFAULT {}", col.default_val.trim()));
+            }
+            col_defs.push(def);
+        }
+        let sql = format!("CREATE TABLE {target} (\n    {}\n);", col_defs.join(",\n    "));
+        let req = self.alloc_request();
+        let conn_id = designer.connection_id;
+        let schema_name = designer.schema.clone();
+        let table_name = designer.table_name.clone();
+        let initial_cols: Vec<tablex_core::ColumnInfo> = designer
+            .columns
+            .iter()
+            .map(|col| tablex_core::ColumnInfo {
+                name: col.name.trim().to_string(),
+                type_name: col.type_name.trim().to_string(),
+            })
+            .collect();
+        self.log_on_connection(conn_id, &sql);
+        self.engine.execute(req, conn_id, sql, 1);
+        self.table_designer = None;
+        self.push_toast(format!("Created table {table_name}"));
+        self.load_schema(conn_id, &schema_name);
+        self.open_table(conn_id, &schema_name, &table_name);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| {
+            t.connection_id == Some(conn_id)
+                && t.schema == schema_name
+                && t.table == table_name
+        }) {
+            tab.structure_columns = initial_cols.clone();
+            tab.known_columns = initial_cols.iter().map(|c| c.name.clone()).collect();
+            if tab.result.is_none() {
+                tab.result = Some(tablex_core::ResultSet {
+                    columns: initial_cols,
+                    rows: Vec::new(),
+                    truncated: false,
+                });
+            }
         }
     }
 
@@ -731,6 +996,7 @@ impl TableXApp {
             self.push_toast("Connect to a database first.");
             return;
         };
+        let schema = self.tabs[index].schema.clone();
         self.schema_edit = None;
         self.commit_failed = false;
         let tab_id = self.tabs[index].id;
@@ -739,6 +1005,7 @@ impl TableXApp {
         self.commit_requests.insert(request, tab_id);
         self.engine.execute(request, connection_id, sql, 1);
         self.status = "Saving…".into();
+        self.load_schema(connection_id, &schema);
         self.request_tick();
     }
 
@@ -826,6 +1093,10 @@ impl SchemaEdit {
             SchemaKind::AddColumn => SchemaChange::AddColumn {
                 name: self.name.clone(),
                 type_name: self.type_name.clone(),
+                not_null: self.not_null,
+                default_val: self.default_val.clone(),
+                is_pk: self.is_pk,
+                is_unique: self.is_unique,
             },
             SchemaKind::RenameColumn => SchemaChange::RenameColumn {
                 from: self.name.clone(),

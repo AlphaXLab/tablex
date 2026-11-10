@@ -171,6 +171,7 @@ pub struct TableXApp {
     script_batches: HashMap<u64, ScriptBatch>,
     overview: Option<ItemOverview>,
     destructive: Option<DestructiveDialog>,
+    rename_dialog: Option<RenameDialog>,
     clone_dialog: Option<CloneDialog>,
     export_dialog: Option<export_ui::ExportDialog>,
     export_run: Option<export_ui::ExportRun>,
@@ -216,6 +217,8 @@ pub struct TableXApp {
     panes: panes::PaneMemory<Tab>,
     /// Pane to focus after this frame when a split happens during paint.
     pane_focus_after: Option<usize>,
+    /// Pane to close after this frame when user closes a pane or last tab.
+    pub(super) pane_close_after: Option<usize>,
     view_encoding: encoding::ViewEncoding,
     encoding_open: bool,
     encoding_title: String,
@@ -225,6 +228,7 @@ pub struct TableXApp {
     encoding_focus: Option<(u64, usize, usize)>,
     diagram: Option<diagram::Session>,
     users: Option<users::Session>,
+    table_designer: Option<edit_actions::TableDesigner>,
     toolbar_custom_open: bool,
     workspace_prompt: bool,
     workspace_draft: String,
@@ -282,6 +286,16 @@ struct DestructiveDialog {
     action: DestructiveAction,
     items: Vec<SidebarItem>,
     cascade: bool,
+}
+
+#[derive(Clone)]
+struct RenameDialog {
+    connection_id: Uuid,
+    engine: EngineKind,
+    schema: String,
+    name: String,
+    new_name: String,
+    kind: RelationKind,
 }
 
 #[derive(Clone)]
@@ -500,6 +514,7 @@ struct Tab {
     pk_request: u64,
     /// Column name → nullability and default, from the structure query.
     column_meta: HashMap<String, crate::value_menu::ColumnMeta>,
+    structure_columns: Vec<tablex_core::ColumnInfo>,
     nullable_request: u64,
     /// Data-mode edits parked while Structure or Index is showing.
     held_edits: Option<edit_actions::HeldEdits>,
@@ -801,6 +816,7 @@ impl TableXApp {
             script_batches: HashMap::new(),
             overview: None,
             destructive: None,
+            rename_dialog: None,
             clone_dialog: None,
             export_dialog: None,
             export_run: None,
@@ -835,6 +851,7 @@ impl TableXApp {
             nav_suppress: false,
             panes: panes::PaneMemory::new(),
             pane_focus_after: None,
+            pane_close_after: None,
             view_encoding,
             encoding_open: false,
             encoding_title: String::new(),
@@ -844,6 +861,7 @@ impl TableXApp {
             encoding_focus: None,
             diagram: None,
             users: None,
+            table_designer: None,
             toolbar_custom_open: false,
             workspace_prompt: false,
             workspace_draft: String::new(),
@@ -1224,7 +1242,12 @@ impl TableXApp {
                                     self.tabs[index].pending_history.clear();
                                     self.status = "Committed.".into();
                                     self.push_toast("Committed.");
+                                    let conn_id = self.tabs[index].connection_id;
+                                    let schema_name = self.tabs[index].schema.clone();
                                     self.reload_table(index);
+                                    if let Some(conn) = conn_id {
+                                        self.load_schema(conn, &schema_name);
+                                    }
                                 }
                             }
                         }
@@ -1245,6 +1268,18 @@ impl TableXApp {
                         .find(|tab| tab.nullable_request == request_id && request_id != 0)
                     {
                         tab.column_meta = crate::value_menu::parse_column_meta(&outcome.result);
+                        let struct_cols = crate::value_menu::parse_structure_columns(&outcome.result);
+                        if !struct_cols.is_empty() {
+                            tab.structure_columns = struct_cols.clone();
+                            if tab.known_columns.is_empty() {
+                                tab.known_columns = struct_cols.iter().map(|c| c.name.clone()).collect();
+                            }
+                            if let Some(set) = tab.result.as_mut() {
+                                if set.columns.is_empty() {
+                                    set.columns = struct_cols;
+                                }
+                            }
+                        }
                         continue;
                     }
                     if let Some(tab) = self
@@ -1300,16 +1335,20 @@ impl TableXApp {
                         tab.message = outcome.message.clone();
                         tab.result = outcome.result;
                         tab.elapsed_ms = Some(elapsed_ms);
-                        if tab.kind == TabKind::Table
-                            && tab.mode == TableMode::Data
-                            && (tab.known_columns.is_empty() || tab.hidden_columns.is_empty())
-                        {
-                            if let Some(set) = tab.result.as_ref() {
-                                tab.known_columns = set
-                                    .columns
-                                    .iter()
-                                    .map(|column| column.name.clone())
-                                    .collect();
+                        if tab.kind == TabKind::Table && tab.mode == TableMode::Data {
+                            if let Some(set) = tab.result.as_mut() {
+                                if set.columns.is_empty() && !tab.structure_columns.is_empty() {
+                                    set.columns = tab.structure_columns.clone();
+                                }
+                            }
+                            if tab.known_columns.is_empty() {
+                                if let Some(set) = tab.result.as_ref() {
+                                    tab.known_columns = set
+                                        .columns
+                                        .iter()
+                                        .map(|column| column.name.clone())
+                                        .collect();
+                                }
                             }
                         }
                         self.status = format!("{} · {elapsed_ms} ms", tab.message);
@@ -1345,6 +1384,11 @@ impl TableXApp {
                                 sql: format!("-- {message}"),
                                 failed: true,
                             });
+                            // Issue rollback on failure
+                            if let Some(conn_id) = tab.connection_id {
+                                let rollback_req = self.alloc_request();
+                                self.engine.execute(rollback_req, conn_id, "ROLLBACK".to_string(), 1);
+                            }
                         }
                         self.push_log(format!("-- {message}"), true);
                         self.push_toast(&message);
@@ -1694,7 +1738,13 @@ impl TableXApp {
     }
 
     fn apply_import_url(&mut self) {
-        match parse_connection_url(&self.form.import_url) {
+        let input = self.form.import_url.trim();
+        let to_parse = if input.is_empty() {
+            "postgres://user@localhost/db"
+        } else {
+            input
+        };
+        match parse_connection_url(to_parse) {
             Ok(parsed) => {
                 let id = self.form.id;
                 let keep_name =
@@ -1704,18 +1754,25 @@ impl TableXApp {
                 let environment = self.form.environment;
                 let status_color = self.form.status_color;
                 let password_storage = self.form.password_storage;
+                let import_url = self.form.import_url.clone();
                 let mut form = FormState::from_config(&parsed);
                 form.id = id;
                 form.group = group;
                 form.environment = environment;
                 form.status_color = status_color;
                 form.password_storage = password_storage;
+                form.import_url = import_url;
                 if keep_name {
                     form.name = name;
                 }
+                form.clear_feedback();
+                form.test_success = Some("Connection details imported from URL".into());
                 self.form = form;
+                self.status = "Connection details imported from URL".into();
             }
-            Err(err) => self.form.set_error(err.to_string()),
+            Err(err) => self
+                .form
+                .set_validation_error(format!("Could not import URL: {err}")),
         }
     }
 
@@ -1869,11 +1926,7 @@ impl TableXApp {
                 return;
             }
         }
-        let title = if schema.is_empty() || schema.eq_ignore_ascii_case("main") {
-            table.to_string()
-        } else {
-            format!("{schema}.{table}")
-        };
+        let title = table.to_string();
         let id = self.alloc_tab_id();
         self.tabs.push(Tab {
             id,
@@ -1920,6 +1973,7 @@ impl TableXApp {
             pk_known: false,
             pk_request: 0,
             column_meta: HashMap::new(),
+            structure_columns: Vec::new(),
             nullable_request: 0,
             held_edits: None,
             restore_held: false,
@@ -1978,6 +2032,7 @@ impl TableXApp {
             pk_known: false,
             pk_request: 0,
             column_meta: HashMap::new(),
+            structure_columns: Vec::new(),
             nullable_request: 0,
             held_edits: None,
             restore_held: false,
@@ -2048,6 +2103,7 @@ impl TableXApp {
             pk_known: false,
             pk_request: 0,
             column_meta: HashMap::new(),
+            structure_columns: Vec::new(),
             nullable_request: 0,
             held_edits: None,
             restore_held: false,
@@ -2225,15 +2281,6 @@ impl TableXApp {
         }
         self.note_table_sql(index, &load_sql);
         if let Some(sql) = &count_sql {
-            self.note_table_sql(index, sql);
-        }
-        if let Some(sql) = &meta_sql {
-            self.note_table_sql(index, sql);
-        }
-        if let Some(sql) = &pk_sql {
-            self.note_table_sql(index, sql);
-        }
-        if let Some(sql) = &nullable_sql {
             self.note_table_sql(index, sql);
         }
         let max_rows = match mode {
@@ -2616,6 +2663,9 @@ impl TableXApp {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
+        if self.tabs.is_empty() && self.panes.len() > 1 {
+            self.pane_close_after = Some(self.panes.active());
+        }
         // An emptied pane must yield to its sibling before later shortcut code
         // (or this same frame's paint) indexes `self.tabs`.
         self.panes
@@ -2724,7 +2774,26 @@ impl TableXApp {
             return;
         }
         self.commit_failed = false;
+        let mut statements_to_run = Vec::new();
+        let use_txn = engine != EngineKind::Redis && statements.len() > 1;
+        if use_txn {
+            match engine {
+                EngineKind::SqlServer => {
+                    statements_to_run.push("BEGIN TRANSACTION".to_string());
+                }
+                _ => {
+                    statements_to_run.push("BEGIN".to_string());
+                }
+            }
+        }
         for sql in statements {
+            statements_to_run.push(sql);
+        }
+        if use_txn {
+            statements_to_run.push("COMMIT".to_string());
+        }
+
+        for sql in statements_to_run {
             let request = self.alloc_request();
             self.note_table_sql(index, &sql);
             self.commit_requests.insert(request, tab_id);
@@ -2900,7 +2969,7 @@ impl TableXApp {
         let meta = self.tabs[index]
             .column_meta
             .get(&info.name)
-            .copied()
+            .cloned()
             .unwrap_or_default();
         if !(meta.boolean || crate::value_menu::is_bool_column(&info.type_name)) {
             return false;
@@ -3098,9 +3167,52 @@ impl TableXApp {
             }
             return;
         }
+        let fallback = if !self.tabs[index].structure_columns.is_empty() {
+            Some(self.tabs[index].structure_columns.clone())
+        } else if !self.tabs[index].known_columns.is_empty() {
+            Some(
+                self.tabs[index]
+                    .known_columns
+                    .iter()
+                    .map(|name| tablex_core::ColumnInfo {
+                        name: name.clone(),
+                        type_name: "text".into(),
+                    })
+                    .collect(),
+            )
+        } else if !self.tabs[index].column_meta.is_empty() {
+            let mut cols: Vec<String> = self.tabs[index].column_meta.keys().cloned().collect();
+            cols.sort();
+            Some(
+                cols.into_iter()
+                    .map(|name| tablex_core::ColumnInfo {
+                        name,
+                        type_name: "text".into(),
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
         if self.tabs[index].result.is_none() {
-            self.push_toast("Wait for the table to load.");
-            return;
+            if let Some(cols) = fallback.clone() {
+                self.tabs[index].result = Some(tablex_core::ResultSet {
+                    columns: cols,
+                    rows: Vec::new(),
+                    truncated: false,
+                });
+            } else {
+                self.push_toast("Wait for the table to load.");
+                return;
+            }
+        }
+        if let Some(cols) = fallback {
+            if let Some(set) = self.tabs[index].result.as_mut() {
+                if set.columns.is_empty() {
+                    set.columns = cols;
+                }
+            }
         }
         let rows_before = pending_history::capture_rows(
             &self.tabs[index].pending_deletes,
@@ -3128,6 +3240,14 @@ impl TableXApp {
         let tab_id = self.tabs[index].id;
         self.selected_rows.insert(tab_id, vec![row]);
         self.selection_anchor.insert(tab_id, row);
+        self.encoding_focus = Some((tab_id, row, 0));
+        self.grid_edit = Some(crate::grid::GridEdit {
+            tab_id,
+            row,
+            column: 0,
+            text: String::new(),
+            focus: true,
+        });
         self.status = "Row staged. Commit to insert it.".into();
     }
 
@@ -3211,6 +3331,24 @@ impl TableXApp {
 
     fn command_backspace(&mut self) {
         let text_focused = self.ctx.egui_wants_keyboard_input();
+        let is_structure = self.active_table_index().is_some_and(|index| {
+            self.tabs[index].kind == TabKind::Table && self.tabs[index].mode == TableMode::Structure
+        });
+        let is_index = self.active_table_index().is_some_and(|index| {
+            self.tabs[index].kind == TabKind::Table && self.tabs[index].mode == TableMode::Index
+        });
+        if !text_focused && (is_structure || is_index) {
+            let item_name = self.selected_structure_name();
+            if !item_name.is_empty() {
+                let kind = if is_structure {
+                    edit_actions::SchemaKind::DropColumn
+                } else {
+                    edit_actions::SchemaKind::DropIndex
+                };
+                self.open_schema_edit(kind);
+                return;
+            }
+        }
         let table_data = self.active_table_index().is_some_and(|index| {
             self.tabs[index].kind == TabKind::Table && self.tabs[index].mode == TableMode::Data
         });

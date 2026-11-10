@@ -267,7 +267,7 @@ pub fn show_date_picker(ui: &mut egui::Ui, state: &mut DatePickerState) -> DateP
             ui.set_width(outer_w);
             Frame::popup(ui.style())
                 .inner_margin(Margin::same(PICKER_PAD as i8))
-                .corner_radius(CornerRadius::same(8))
+                .corner_radius(CornerRadius::ZERO)
                 .stroke(Stroke::new(1.0, pal.separator))
                 .fill(pal.elevated)
                 .show(ui, |ui| {
@@ -420,13 +420,13 @@ fn calendar_ui(ui: &mut egui::Ui, state: &mut DatePickerState, pal: Palette) {
                     if selected {
                         ui.painter().rect_filled(
                             rect.shrink(2.0),
-                            CornerRadius::same(4),
+                            CornerRadius::ZERO,
                             pal.accent,
                         );
                     } else if response.hovered() {
                         ui.painter().rect_filled(
                             rect.shrink(2.0),
-                            CornerRadius::same(4),
+                            CornerRadius::ZERO,
                             pal.hover,
                         );
                     }

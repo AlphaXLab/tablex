@@ -30,6 +30,9 @@ impl TableXApp {
         if self.schema_edit.is_some() {
             self.show_schema_dialog();
         }
+        if self.table_designer.is_some() {
+            self.show_table_designer_dialog();
+        }
         self.show_settings_dialog();
         self.show_save_as_dialog();
         self.show_path_prompt();
@@ -122,15 +125,26 @@ impl TableXApp {
         // Fixed width — never `available_width()`, which feeds the growth loop.
         let field_w = CONNECTION_FIELD_WIDTH;
 
-        // Import URL stays available but compact — not part of the TablePlus chrome.
+        // Import URL with Enter-key and button support, perfectly spanning field_w
         form_row(ui, label_w, "Import URL", |ui| {
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.form.import_url)
-                        .hint_text("postgres://user@localhost/db")
-                        .desired_width((field_w - 72.0).max(160.0)),
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let btn_w = 64.0;
+                let edit_w = field_w - btn_w - 8.0;
+                let response = text_line(
+                    ui,
+                    "form-import-url",
+                    &mut self.form.import_url,
+                    "postgres://user@localhost/db",
+                    edit_w,
                 );
-                if ui.button("Apply").clicked() {
+                let hit_enter = (response.has_focus() || response.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let apply_clicked = ui.add_sized([btn_w, 22.0], egui::Button::new("Apply")).clicked();
+                if hit_enter || apply_clicked {
+                    if hit_enter {
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    }
                     self.apply_import_url();
                 }
             });
@@ -138,11 +152,7 @@ impl TableXApp {
         ui.add_space(6.0);
 
         form_row(ui, label_w, "Name", |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.form.name)
-                    .hint_text("Connection name")
-                    .desired_width(field_w),
-            );
+            text_line(ui, "form-name", &mut self.form.name, "Connection name", field_w);
         });
 
         form_row(ui, label_w, "Status color", |ui| {
@@ -154,18 +164,18 @@ impl TableXApp {
                     let (rect, response) =
                         ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
                     ui.painter()
-                        .rect_filled(rect, egui::CornerRadius::same(4), swatch);
+                        .rect_filled(rect, egui::CornerRadius::ZERO, swatch);
                     if selected {
                         ui.painter().rect_stroke(
                             rect,
-                            egui::CornerRadius::same(4),
+                            egui::CornerRadius::ZERO,
                             egui::Stroke::new(2.0, pal.text),
                             egui::StrokeKind::Outside,
                         );
                     } else if response.hovered() {
                         ui.painter().rect_stroke(
                             rect,
-                            egui::CornerRadius::same(4),
+                            egui::CornerRadius::ZERO,
                             egui::Stroke::new(1.0, pal.text_muted),
                             egui::StrokeKind::Outside,
                         );
@@ -175,37 +185,35 @@ impl TableXApp {
                     }
                     response.on_hover_text(color.label());
                 }
-                ui.add_space(12.0);
-                ui.label(RichText::new("Tag").color(pal.text_muted).size(12.5));
-                egui::ComboBox::from_id_salt("connection-tag")
-                    .selected_text(self.form.environment.label())
-                    .width(130.0)
-                    .show_ui(ui, |ui| {
-                        for environment in Environment::all() {
-                            crate::widgets::combo_select(
-                                ui,
-                                &mut self.form.environment,
-                                environment,
-                                environment.label(),
-                            );
-                        }
-                    });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    egui::ComboBox::from_id_salt("connection-tag")
+                        .selected_text(self.form.environment.label())
+                        .width(118.0)
+                        .show_ui(ui, |ui| {
+                            for environment in Environment::all() {
+                                crate::widgets::combo_select(
+                                    ui,
+                                    &mut self.form.environment,
+                                    environment,
+                                    environment.label(),
+                                );
+                            }
+                        });
+                    ui.label(RichText::new("Tag").color(pal.text_muted).size(12.5));
+                });
             });
         });
 
         form_row(ui, label_w, "Group", |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.form.group)
-                    .hint_text("Connections")
-                    .desired_width(field_w),
-            );
+            text_line(ui, "form-group", &mut self.form.group, "Connections", field_w);
         });
 
         let previous = self.form.engine;
         form_row(ui, label_w, "Engine", |ui| {
             egui::ComboBox::from_id_salt("connection-engine")
                 .selected_text(self.form.engine.label())
-                .width(field_w.min(220.0))
+                .width(field_w)
                 .show_ui(ui, |ui| {
                     for engine in EngineKind::all() {
                         crate::widgets::combo_select(
@@ -245,12 +253,17 @@ impl TableXApp {
                 let mut browse_sqlite = false;
                 form_row(ui, label_w, "File", |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.form.file_path)
-                                .hint_text("/path/to/database.db")
-                                .desired_width((field_w - 72.0).max(160.0)),
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let btn_w = 72.0;
+                        let edit_w = field_w - btn_w - 8.0;
+                        text_line(
+                            ui,
+                            "form-sqlite-path",
+                            &mut self.form.file_path,
+                            "/path/to/database.db",
+                            edit_w,
                         );
-                        if ui.button("Browse…").clicked() {
+                        if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse…")).clicked() {
                             browse_sqlite = true;
                         }
                     });
@@ -258,8 +271,7 @@ impl TableXApp {
                 if browse_sqlite {
                     self.prompt_for(PathPurpose::SqliteBrowse);
                 }
-                ui.horizontal(|ui| {
-                    ui.add_sized([label_w, 18.0], egui::Label::new(""));
+                form_row(ui, label_w, "", |ui| {
                     ui.checkbox(
                         &mut self.form.create_if_missing,
                         "Create the file if it is missing",
@@ -271,7 +283,7 @@ impl TableXApp {
                 form_row(ui, label_w, "SSL mode", |ui| {
                     egui::ComboBox::from_id_salt("ssl-mode")
                         .selected_text(self.form.ssl_mode.dialog_label())
-                        .width(field_w.min(280.0))
+                        .width(field_w)
                         .show_ui(ui, |ui| {
                             for mode in SslMode::all() {
                                 crate::widgets::combo_select(
@@ -287,10 +299,9 @@ impl TableXApp {
             }
             EngineKind::SqlServer => {
                 self.network_common_fields(ui, label_w, field_w, &pal, true);
-                ui.horizontal(|ui| {
-                    ui.add_sized([label_w, 18.0], egui::Label::new(""));
+                form_row(ui, label_w, "", |ui| {
                     ui.checkbox(&mut self.form.encrypt, "Encrypt");
-                    ui.add_space(12.0);
+                    ui.add_space(16.0);
                     ui.checkbox(
                         &mut self.form.trust_server_certificate,
                         "Trust server certificate",
@@ -301,12 +312,14 @@ impl TableXApp {
                     let mut pick_ca = false;
                     form_row(ui, label_w, "SSL CA", |ui| {
                         ui.horizontal(|ui| {
-                            if ssl_pick_button(ui, "CA Cert…", &self.form.ssl_ca) {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let btn_w = field_w - 36.0;
+                            if ssl_pick_button(ui, "CA Cert…", &self.form.ssl_ca, btn_w) {
                                 pick_ca = true;
                             }
                             if !self.form.ssl_ca.is_empty()
                                 && ui
-                                    .button(RichText::new("—").strong())
+                                    .add_sized([28.0, 22.0], egui::Button::new(RichText::new("—").strong()))
                                     .on_hover_text("Clear CA path")
                                     .clicked()
                             {
@@ -322,16 +335,12 @@ impl TableXApp {
             EngineKind::Redis => {
                 self.network_common_fields(ui, label_w, field_w, &pal, false);
                 form_row(ui, label_w, "Database", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.form.database)
-                            .hint_text("0–15")
-                            .desired_width(field_w.min(80.0)),
-                    );
+                    text_line(ui, "form-redis-db", &mut self.form.database, "0–15", field_w);
                 });
                 form_row(ui, label_w, "SSL mode", |ui| {
                     egui::ComboBox::from_id_salt("redis-ssl-mode")
                         .selected_text(self.form.ssl_mode.dialog_label())
-                        .width(field_w.min(280.0))
+                        .width(field_w)
                         .show_ui(ui, |ui| {
                             for mode in [
                                 SslMode::Disable,
@@ -353,42 +362,50 @@ impl TableXApp {
 
         if self.form.engine.supports_ssh() {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_sized([label_w, 18.0], egui::Label::new(""));
+            form_row(ui, label_w, "SSH", |ui| {
                 ui.add_enabled(
                     !self.form.busy,
-                    egui::Checkbox::new(&mut self.form.over_ssh, "Over SSH"),
+                    egui::Checkbox::new(&mut self.form.over_ssh, "Connect over SSH"),
                 );
             });
             if self.form.over_ssh {
                 ui.add_space(4.0);
                 form_row(ui, label_w, "SSH host", |ui| {
                     ui.horizontal(|ui| {
-                        let host_w = (field_w - 120.0).max(160.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.form.ssh_host)
-                                .hint_text("bastion.example.com")
-                                .desired_width(host_w),
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let port_w = 64.0;
+                        let port_lbl_w = 28.0;
+                        let host_w = field_w - port_w - port_lbl_w - 16.0;
+                        text_line(
+                            ui,
+                            "form-ssh-host",
+                            &mut self.form.ssh_host,
+                            "bastion.example.com",
+                            host_w,
                         );
-                        ui.label(RichText::new("Port").color(pal.text_muted).size(12.5));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.form.ssh_port)
-                                .hint_text("22")
-                                .desired_width(72.0),
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(port_lbl_w, 22.0),
+                            Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| {
+                                ui.label(RichText::new("Port").color(pal.text_muted).size(12.5));
+                            },
                         );
+                        text_line(ui, "form-ssh-port", &mut self.form.ssh_port, "22", port_w);
                     });
                 });
                 form_row(ui, label_w, "SSH user", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.form.ssh_user)
-                            .hint_text("ssh user")
-                            .desired_width(field_w),
+                    text_line(
+                        ui,
+                        "form-ssh-user",
+                        &mut self.form.ssh_user,
+                        "ssh user",
+                        field_w,
                     );
                 });
                 form_row(ui, label_w, "SSH auth", |ui| {
                     egui::ComboBox::from_id_salt("ssh-auth")
                         .selected_text(self.form.ssh_auth.label())
-                        .width(field_w.min(220.0))
+                        .width(field_w)
                         .show_ui(ui, |ui| {
                             for method in SshAuthMethod::all() {
                                 crate::widgets::combo_select(
@@ -403,11 +420,16 @@ impl TableXApp {
                 match self.form.ssh_auth {
                     SshAuthMethod::Password => {
                         form_row(ui, label_w, "SSH password", |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.form.ssh_password)
-                                    .password(true)
-                                    .hint_text("ssh password")
-                                    .desired_width(field_w),
+                            let pass_id = ui.make_persistent_id("form-ssh-password");
+                            crate::edit_keys::show_singleline(
+                                ui,
+                                pass_id,
+                                &mut self.form.ssh_password,
+                                |edit| {
+                                    edit.password(true)
+                                        .hint_text("ssh password")
+                                        .desired_width(field_w)
+                                },
                             );
                         });
                     }
@@ -415,12 +437,17 @@ impl TableXApp {
                         let mut browse_key = false;
                         form_row(ui, label_w, "Private key", |ui| {
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.form.ssh_private_key)
-                                        .hint_text("~/.ssh/id_rsa")
-                                        .desired_width((field_w - 72.0).max(160.0)),
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let btn_w = 72.0;
+                                let edit_w = field_w - btn_w - 8.0;
+                                text_line(
+                                    ui,
+                                    "form-ssh-key",
+                                    &mut self.form.ssh_private_key,
+                                    "~/.ssh/id_rsa",
+                                    edit_w,
                                 );
-                                if ui.button("Browse…").clicked() {
+                                if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse…")).clicked() {
                                     browse_key = true;
                                 }
                             });
@@ -429,17 +456,21 @@ impl TableXApp {
                             self.prompt_for(PathPurpose::SshKey);
                         }
                         form_row(ui, label_w, "Passphrase", |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.form.ssh_passphrase)
-                                    .password(true)
-                                    .hint_text("optional")
-                                    .desired_width(field_w),
+                            let pass_id = ui.make_persistent_id("form-ssh-passphrase");
+                            crate::edit_keys::show_singleline(
+                                ui,
+                                pass_id,
+                                &mut self.form.ssh_passphrase,
+                                |edit| {
+                                    edit.password(true)
+                                        .hint_text("optional")
+                                        .desired_width(field_w)
+                                },
                             );
                         });
                     }
                     SshAuthMethod::Agent => {
-                        ui.horizontal(|ui| {
-                            ui.add_sized([label_w, 18.0], egui::Label::new(""));
+                        form_row(ui, label_w, "", |ui| {
                             ui.label(
                                 RichText::new("Uses the local SSH agent (SSH_AUTH_SOCK).")
                                     .color(pal.text_muted)
@@ -469,9 +500,10 @@ impl TableXApp {
 
         let busy = self.form.busy;
         ui.horizontal(|ui| {
+            let test = ui.add_enabled(!busy, egui::Button::new("Test Connection"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 let connect = ui.add_enabled(!busy, egui::Button::new("Connect"));
-                let test = ui.add_enabled(!busy, egui::Button::new("Test"));
                 let save = ui.add_enabled(!busy, egui::Button::new("Save"));
                 let cancel = ui.add_enabled(!busy, egui::Button::new("Cancel"));
 
@@ -481,13 +513,13 @@ impl TableXApp {
                 if save.clicked() {
                     let _ = self.save_form(true);
                 }
-                if test.clicked() {
-                    self.test_form();
-                }
                 if connect.clicked() {
                     self.connect_form();
                 }
             });
+            if test.clicked() {
+                self.test_form();
+            }
         });
 
         if busy {
@@ -515,11 +547,20 @@ impl TableXApp {
         let _ = require_user;
         form_row(ui, label_w, "Host/Socket", |ui| {
             ui.horizontal(|ui| {
-                let host_w = (field_w - 120.0).max(160.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let port_w = 64.0;
+                let port_lbl_w = 28.0;
+                let host_w = field_w - port_w - port_lbl_w - 16.0;
                 text_line(ui, "form-host", &mut self.form.host, "127.0.0.1", host_w);
-                ui.label(RichText::new("Port").color(pal.text_muted).size(12.5));
+                ui.allocate_ui_with_layout(
+                    egui::vec2(port_lbl_w, 22.0),
+                    Layout::centered_and_justified(egui::Direction::LeftToRight),
+                    |ui| {
+                        ui.label(RichText::new("Port").color(pal.text_muted).size(12.5));
+                    },
+                );
                 let port_hint = self.form.engine.default_port().to_string();
-                text_line(ui, "form-port", &mut self.form.port, port_hint, 72.0);
+                text_line(ui, "form-port", &mut self.form.port, port_hint, port_w);
             });
         });
 
@@ -534,7 +575,9 @@ impl TableXApp {
 
         form_row(ui, label_w, "Password", |ui| {
             ui.horizontal(|ui| {
-                let pass_w = (field_w - 160.0).max(120.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let storage_w = 140.0;
+                let pass_w = field_w - storage_w - 8.0;
                 let pass_hint = if self.form.engine.is_redis() {
                     "optional"
                 } else {
@@ -547,8 +590,8 @@ impl TableXApp {
                         .desired_width(pass_w)
                 });
                 egui::ComboBox::from_id_salt("password-storage")
-                    .selected_text(self.form.password_storage.label())
-                    .width(148.0)
+                    .selected_text(self.form.password_storage.short_label())
+                    .width(storage_w)
                     .show_ui(ui, |ui| {
                         for mode in PasswordStorage::all() {
                             crate::widgets::combo_select(
@@ -564,33 +607,41 @@ impl TableXApp {
 
         if !self.form.engine.is_redis() {
             form_row(ui, label_w, "Database", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.form.database)
-                        .hint_text("database name")
-                        .desired_width(field_w),
+                text_line(
+                    ui,
+                    "form-database",
+                    &mut self.form.database,
+                    "database name",
+                    field_w,
                 );
             });
         }
     }
 
     fn ssl_keys_row(&mut self, ui: &mut egui::Ui, label_w: f32) {
+        let field_w = CONNECTION_FIELD_WIDTH;
         let mut picked = None;
         form_row(ui, label_w, "SSL keys", |ui| {
             ui.horizontal(|ui| {
-                if ssl_pick_button(ui, "Key…", &self.form.ssl_key) {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let has_keys = !self.form.ssl_key.is_empty()
+                    || !self.form.ssl_cert.is_empty()
+                    || !self.form.ssl_ca.is_empty();
+                let clear_w = if has_keys { 26.0 } else { 0.0 };
+                let spacing_total = if has_keys { 3.0 * 6.0 } else { 2.0 * 6.0 };
+                let btn_w = ((field_w - clear_w - spacing_total) / 3.0).floor();
+                if ssl_pick_button(ui, "Key…", &self.form.ssl_key, btn_w) {
                     picked = Some(PathPurpose::SslKey);
                 }
-                if ssl_pick_button(ui, "Cert…", &self.form.ssl_cert) {
+                if ssl_pick_button(ui, "Cert…", &self.form.ssl_cert, btn_w) {
                     picked = Some(PathPurpose::SslCert);
                 }
-                if ssl_pick_button(ui, "CA Cert…", &self.form.ssl_ca) {
+                if ssl_pick_button(ui, "CA Cert…", &self.form.ssl_ca, btn_w) {
                     picked = Some(PathPurpose::SslCa);
                 }
-                if (!self.form.ssl_key.is_empty()
-                    || !self.form.ssl_cert.is_empty()
-                    || !self.form.ssl_ca.is_empty())
+                if has_keys
                     && ui
-                        .button(RichText::new("—").strong())
+                        .add_sized([clear_w, 22.0], egui::Button::new(RichText::new("—").strong()))
                         .on_hover_text("Clear SSL key paths")
                         .clicked()
                 {
@@ -662,7 +713,7 @@ pub(super) fn layout_trace(name: &str, width: f32, height: f32) {
     }
 }
 
-fn ssl_pick_button(ui: &mut egui::Ui, label: &str, path: &str) -> bool {
+fn ssl_pick_button(ui: &mut egui::Ui, label: &str, path: &str, width: f32) -> bool {
     let text = if path.trim().is_empty() {
         label.to_string()
     } else {
@@ -672,10 +723,12 @@ fn ssl_pick_button(ui: &mut egui::Ui, label: &str, path: &str) -> bool {
             .unwrap_or(label)
             .to_string()
     };
-    let response = ui.button(text).on_hover_text(if path.is_empty() {
-        label.to_string()
-    } else {
-        path.to_string()
-    });
+    let response = ui
+        .add_sized([width, 22.0], egui::Button::new(text))
+        .on_hover_text(if path.is_empty() {
+            label.to_string()
+        } else {
+            path.to_string()
+        });
     response.clicked()
 }

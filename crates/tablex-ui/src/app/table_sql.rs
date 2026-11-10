@@ -13,7 +13,13 @@ pub(super) enum FilterOp {
     Ne,
     Lt,
     Gt,
+    Lte,
+    Gte,
     Contains,
+    StartsWith,
+    EndsWith,
+    In,
+    NotIn,
     IsNull,
     IsNotNull,
     /// The value is a boolean SQL expression, ANDed as-is. The column is ignored.
@@ -21,12 +27,18 @@ pub(super) enum FilterOp {
 }
 
 impl FilterOp {
-    pub(super) const ALL: [FilterOp; 8] = [
+    pub(super) const ALL: [FilterOp; 14] = [
         Self::Eq,
         Self::Ne,
         Self::Lt,
         Self::Gt,
+        Self::Lte,
+        Self::Gte,
         Self::Contains,
+        Self::StartsWith,
+        Self::EndsWith,
+        Self::In,
+        Self::NotIn,
         Self::IsNull,
         Self::IsNotNull,
         Self::Raw,
@@ -38,7 +50,13 @@ impl FilterOp {
             Self::Ne => "<>",
             Self::Lt => "<",
             Self::Gt => ">",
+            Self::Lte => "<=",
+            Self::Gte => ">=",
             Self::Contains => "Contains",
+            Self::StartsWith => "Starts with",
+            Self::EndsWith => "Ends with",
+            Self::In => "IN",
+            Self::NotIn => "NOT IN",
             Self::IsNull => "IS NULL",
             Self::IsNotNull => "IS NOT NULL",
             Self::Raw => "Raw SQL",
@@ -355,11 +373,33 @@ fn where_clause(engine: EngineKind, filters: &[RowFilter]) -> Option<String> {
             FilterOp::Ne => format!("{column} <> {}", sql_value(&filter.value)),
             FilterOp::Lt => format!("{column} < {}", sql_value(&filter.value)),
             FilterOp::Gt => format!("{column} > {}", sql_value(&filter.value)),
+            FilterOp::Lte => format!("{column} <= {}", sql_value(&filter.value)),
+            FilterOp::Gte => format!("{column} >= {}", sql_value(&filter.value)),
             FilterOp::Contains => {
                 format!(
                     "{column} LIKE {}",
                     sql_literal(&format!("%{}%", filter.value))
                 )
+            }
+            FilterOp::StartsWith => {
+                format!(
+                    "{column} LIKE {}",
+                    sql_literal(&format!("{}%", filter.value))
+                )
+            }
+            FilterOp::EndsWith => {
+                format!(
+                    "{column} LIKE {}",
+                    sql_literal(&format!("%{}", filter.value))
+                )
+            }
+            FilterOp::In => {
+                let items = format_in_clause(&filter.value);
+                format!("{column} IN ({items})")
+            }
+            FilterOp::NotIn => {
+                let items = format_in_clause(&filter.value);
+                format!("{column} NOT IN ({items})")
             }
             FilterOp::IsNull => format!("{column} IS NULL"),
             FilterOp::IsNotNull => format!("{column} IS NOT NULL"),
@@ -371,6 +411,33 @@ fn where_clause(engine: EngineKind, filters: &[RowFilter]) -> Option<String> {
         None
     } else {
         Some(parts.join(" AND "))
+    }
+}
+
+fn format_in_clause(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return "NULL".into();
+    }
+    let parts: Vec<String> = raw
+        .split(',')
+        .map(|item| {
+            let item = item.trim();
+            if item.parse::<i64>().is_ok()
+                || (item.parse::<f64>().is_ok()
+                    && !item.starts_with('+')
+                    && (item.contains('.') || item.contains('e') || item.contains('E')))
+            {
+                item.to_string()
+            } else {
+                sql_literal(item)
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        "NULL".into()
+    } else {
+        parts.join(", ")
     }
 }
 
@@ -617,11 +684,42 @@ fn pk_predicate(
 fn pending_literal(value: &PendingValue, engine: EngineKind) -> String {
     match value {
         PendingValue::Null => "NULL".into(),
-        PendingValue::Text(text) => sql_literal(text),
+        PendingValue::Text(text) => format_smart_literal(text, engine),
         PendingValue::Default => "DEFAULT".into(),
         PendingValue::Now => now_literal(engine).into(),
         PendingValue::Bool(flag) => bool_literal(engine, *flag).into(),
     }
+}
+
+pub(super) fn format_smart_literal(text: &str, engine: EngineKind) -> String {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("NULL") {
+        return "NULL".into();
+    }
+    if trimmed.eq_ignore_ascii_case("DEFAULT") {
+        return "DEFAULT".into();
+    }
+    if trimmed.eq_ignore_ascii_case("TRUE") {
+        return bool_literal(engine, true).into();
+    }
+    if trimmed.eq_ignore_ascii_case("FALSE") {
+        return bool_literal(engine, false).into();
+    }
+    if trimmed.eq_ignore_ascii_case("NOW()") || trimmed.eq_ignore_ascii_case("CURRENT_TIMESTAMP") {
+        return now_literal(engine).into();
+    }
+    // Explicit raw expression or unquoted literal hint prefix: e.g. "EXPR:..." or "RAW:..." or "SQL:..."
+    if let Some(expr) = trimmed
+        .strip_prefix("EXPR:")
+        .or_else(|| trimmed.strip_prefix("expr:"))
+        .or_else(|| trimmed.strip_prefix("RAW:"))
+        .or_else(|| trimmed.strip_prefix("raw:"))
+        .or_else(|| trimmed.strip_prefix("SQL:"))
+        .or_else(|| trimmed.strip_prefix("sql:"))
+    {
+        return expr.trim().to_string();
+    }
+    sql_literal(text)
 }
 
 /// Dialect boolean literal. SQL Server `bit` takes 1 / 0; the others take TRUE / FALSE.
@@ -695,7 +793,14 @@ fn leading_zero(value: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SchemaChange {
-    AddColumn { name: String, type_name: String },
+    AddColumn {
+        name: String,
+        type_name: String,
+        not_null: bool,
+        default_val: String,
+        is_pk: bool,
+        is_unique: bool,
+    },
     RenameColumn { from: String, to: String },
     DropColumn { name: String },
     AddIndex { name: String, columns: String },
@@ -714,8 +819,19 @@ pub(super) fn schema_change_sql(
     }
     let target = qualified_name(engine, schema, table).map_err(|err| err.to_string())?;
     match change {
-        SchemaChange::AddColumn { name, type_name } => {
-            let name = quote_ident(engine, name.trim()).map_err(|err| err.to_string())?;
+        SchemaChange::AddColumn {
+            name,
+            type_name,
+            not_null,
+            default_val,
+            is_pk,
+            is_unique,
+        } => {
+            let trimmed_name = name.trim();
+            if trimmed_name.is_empty() {
+                return Err("Enter a column name.".into());
+            }
+            let name = quote_ident(engine, trimmed_name).map_err(|err| err.to_string())?;
             let type_name = type_name.trim();
             if type_name.is_empty() {
                 return Err("Enter a column type.".into());
@@ -735,7 +851,20 @@ pub(super) fn schema_change_sql(
             } else {
                 "ADD COLUMN"
             };
-            Ok(format!("ALTER TABLE {target} {verb} {name} {type_name}"))
+            let mut clause = format!("ALTER TABLE {target} {verb} {name} {type_name}");
+            if *is_pk {
+                clause.push_str(" PRIMARY KEY");
+            } else if *is_unique {
+                clause.push_str(" UNIQUE");
+            }
+            if *not_null && !*is_pk {
+                clause.push_str(" NOT NULL");
+            }
+            let default_trimmed = default_val.trim();
+            if !default_trimmed.is_empty() {
+                clause.push_str(&format!(" DEFAULT {default_trimmed}"));
+            }
+            Ok(clause)
         }
         SchemaChange::RenameColumn { from, to } => {
             let from_name = from.trim();
@@ -1327,6 +1456,10 @@ mod tests {
             &SchemaChange::AddColumn {
                 name: "note".into(),
                 type_name: "TEXT".into(),
+                not_null: false,
+                default_val: String::new(),
+                is_pk: false,
+                is_unique: false,
             },
         )
         .unwrap();

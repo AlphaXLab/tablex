@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use eframe::egui::scroll_area::{DragScroll, ScrollBarVisibility, ScrollSource};
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Rangef, Rect, ScrollArea,
+    self, Color32, CornerRadius, CursorIcon, FontId, Layout, Rangef, Rect, ScrollArea,
     Sense, Stroke, StrokeKind, UiBuilder, Vec2,
 };
 use tablex_core::{CellValue, ColumnInfo, ResultSet};
@@ -125,7 +125,11 @@ pub fn data_grid(
 
     // Stay inside the caller's clip. A larger `max_rect` would let the header
     // and scrolled cell text paint over the toolbar.
-    let area = ui.max_rect().intersect(ui.clip_rect());
+    let mut area = ui.max_rect().intersect(ui.clip_rect());
+    area.min.x = area.min.x.round();
+    area.min.y = area.min.y.round();
+    area.max.x = area.max.x.round();
+    area.max.y = area.max.y.round();
     let header_rect = Rect::from_min_size(area.min, egui::vec2(area.width(), theme::HEADER_H));
     let body_rect = Rect::from_min_max(egui::pos2(area.min.x, header_rect.max.y), area.max);
     if header_rect.width() < 2.0 || body_rect.height() < 2.0 {
@@ -378,18 +382,13 @@ fn paint_header(
     let mut painter = ui.painter().clone();
     painter.shrink_clip_rect(header_rect);
     painter.rect_filled(header_rect, CornerRadius::ZERO, pal.header);
-    painter.hline(
-        header_rect.x_range(),
-        header_rect.bottom(),
-        Stroke::new(1.0, pal.grid_line),
-    );
 
     let columns_clip = header_rect;
     painter.shrink_clip_rect(columns_clip);
-    let mut x = columns_clip.min.x - scroll_x;
+    let mut x = (columns_clip.min.x - scroll_x).round();
     let mut header_clicked = None;
     for (index, column) in result.columns.iter().enumerate() {
-        let width = widths.get(index).copied().unwrap_or(120.0);
+        let width = widths.get(index).copied().unwrap_or(120.0).round();
         let rect = Rect::from_min_size(
             egui::pos2(x, header_rect.min.y),
             egui::vec2(width, theme::HEADER_H),
@@ -431,9 +430,9 @@ fn paint_header(
         }
         x += width;
     }
-    x = columns_clip.min.x - scroll_x;
+    x = (columns_clip.min.x - scroll_x).round();
     for index in 0..result.columns.len() {
-        let width = widths.get(index).copied().unwrap_or(120.0);
+        let width = widths.get(index).copied().unwrap_or(120.0).round();
         let rect = Rect::from_min_size(
             egui::pos2(x, header_rect.min.y),
             egui::vec2(width, theme::HEADER_H),
@@ -446,11 +445,11 @@ fn paint_header(
         );
         if response.double_clicked() {
             if let Some(slot) = widths.get_mut(index) {
-                *slot = fit_width(ui, result, index, column_meta);
+                *slot = fit_width(ui, result, index, column_meta).round();
             }
         } else if response.dragged() {
             if let Some(slot) = widths.get_mut(index) {
-                *slot = (*slot + response.drag_delta().x).clamp(COL_MIN, COL_DRAG_MAX);
+                *slot = (*slot + response.drag_delta().x).round().clamp(COL_MIN, COL_DRAG_MAX);
             }
         }
         if response.hovered() || response.dragged() {
@@ -462,11 +461,19 @@ fn paint_header(
     // the resize handles at each column's right edge.
     paint_column_separators(
         &painter,
-        columns_clip.min.x - scroll_x,
+        (columns_clip.min.x - scroll_x).round(),
         header_rect.y_range(),
         widths,
         Stroke::new(1.0, pal.grid_line),
     );
+    // Draw the horizontal separator at the bottom of the header row last with ui.painter()
+    // so it is never clipped by header_rect or covered by body rows.
+    let sep_rect = Rect::from_min_max(
+        egui::pos2(header_rect.min.x, header_rect.max.y - 1.0),
+        header_rect.max,
+    );
+    ui.painter()
+        .rect_filled(sep_rect, CornerRadius::ZERO, pal.separator);
     header_clicked
 }
 
@@ -478,9 +485,9 @@ fn paint_column_separators(
     widths: &[f32],
     stroke: Stroke,
 ) {
-    let mut x = origin_x;
+    let mut x = origin_x.round();
     for width in widths {
-        x += *width;
+        x += width.round();
         painter.vline(x, y_range, stroke);
     }
 }
@@ -490,7 +497,7 @@ fn extend_sheet(
     widths: &[f32],
     viewport_h: f32,
     row_count: usize,
-    pal: Palette,
+    _pal: Palette,
 ) {
     let used = row_count as f32 * theme::ROW_H;
     let extra = viewport_h - used;
@@ -498,17 +505,11 @@ fn extend_sheet(
         return;
     }
     let total = widths.iter().sum::<f32>();
-    let (rect, _) = ui.allocate_exact_size(
+    let _ = ui.allocate_exact_size(
         egui::vec2(total.max(ui.available_width()), extra),
         Sense::hover(),
     );
-    paint_column_separators(
-        ui.painter(),
-        rect.min.x,
-        rect.y_range(),
-        widths,
-        Stroke::new(1.0, pal.grid_line),
-    );
+    // TablePlus does not draw vertical grid lines beyond the rows.
 }
 
 fn column_is_bool(column: &ColumnInfo, meta: Option<&crate::value_menu::ColumnMeta>) -> bool {
@@ -636,7 +637,7 @@ fn measure_column(
         .size()
         .x;
     let header = header + sort_room + RESIZE_GRAB;
-    (header.max(sample) + CELL_PAD_X * 2.0).clamp(COL_MIN, max)
+    ((header.max(sample) + CELL_PAD_X * 2.0).ceil()).clamp(COL_MIN, max)
 }
 
 struct RowPick {
@@ -690,14 +691,6 @@ fn body_rows(
     let base_len = result.rows.len();
     let n_rows = base_len + trailing.len();
     if n_rows == 0 {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(total.max(160.0), 36.0), Sense::hover());
-        ui.painter().text(
-            rect.left_center() + egui::vec2(12.0, 0.0),
-            Align2::LEFT_CENTER,
-            "No rows",
-            theme::ui(12.5),
-            pal.text_faint,
-        );
         return pick;
     }
 
@@ -781,6 +774,10 @@ fn body_rows(
         // Not focusable. A focused row spends the first Escape on blur and the
         // boolean menu stays open until a second press.
         let (rect, response) = ui.allocate_exact_size(egui::vec2(total, row_h), Sense::CLICK);
+        let on = selected_set.contains(&row_index);
+        if on && inserted {
+            response.scroll_to_me(Some(egui::Align::Center));
+        }
         // Skip paint when the row misses the clip. `rect` is in ui coordinates.
         // `viewport` is only the scroll offset, so comparing the two hides every
         // row once the grid sits lower on the screen than it is tall.
@@ -802,11 +799,21 @@ fn body_rows(
         // TablePlus separates rows by the zebra fill, not a stroke on every row.
         paint_column_separators(
             ui.painter(),
-            rect.min.x,
+            rect.min.x.round(),
             rect.y_range(),
             widths,
             Stroke::new(1.0, pal.grid_line),
         );
+        // TablePlus bounds the lowest content cells with a bottom border.
+        if row_index + 1 == n_rows {
+            let total_cols: f32 = widths.iter().map(|w| w.round()).sum();
+            let line_rect = Rect::from_min_max(
+                egui::pos2(rect.min.x.round(), (rect.max.y - 1.0).round()),
+                egui::pos2(rect.min.x.round() + total_cols, rect.max.y.round()),
+            );
+            ui.painter()
+                .rect_filled(line_rect, CornerRadius::ZERO, pal.grid_line);
+        }
 
         let pointer_in_row = pointer.is_some_and(|pos| rect.contains(pos));
         let pointer_col = pointer.and_then(|pos| {
@@ -816,10 +823,10 @@ fn body_rows(
             column_at_x(widths, pos.x - rect.min.x)
         });
 
-        let mut x = rect.min.x + x_before;
+        let mut x = rect.min.x.round() + x_before;
         let mut chevron_clicked = false;
         for col_index in first_col..last_col {
-            let width = widths[col_index];
+            let width = widths[col_index].round();
             let cell_rect =
                 Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(width, row_h));
             let key = (row_index, col_index);
@@ -838,17 +845,22 @@ fn body_rows(
                     .rect_filled(cell_rect, CornerRadius::ZERO, pal.edited_bg);
             }
             if editing {
+                ui.painter().rect_filled(
+                    cell_rect,
+                    CornerRadius::ZERO,
+                    pal.canvas,
+                );
                 ui.painter().rect_stroke(
                     cell_rect.shrink(1.0),
-                    CornerRadius::same(3),
-                    Stroke::new(1.0, pal.accent),
+                    CornerRadius::ZERO,
+                    Stroke::new(1.5, pal.accent),
                     StrokeKind::Inside,
                 );
             }
             if editing {
                 if let Some(edit) = edit.as_mut() {
                     let mut child = ui.new_child(
-                        UiBuilder::new().max_rect(cell_rect.shrink2(egui::vec2(4.0, 3.0))),
+                        UiBuilder::new().max_rect(cell_rect.shrink2(egui::vec2(6.0, 3.0))),
                     );
                     let edit_id =
                         child.make_persistent_id(("grid-edit", tab_id, row_index, col_index));
@@ -870,7 +882,8 @@ fn body_rows(
                     let field = child.add(
                         egui::TextEdit::singleline(&mut edit.text)
                             .font(egui::FontId::monospace(12.0))
-                            .desired_width(cell_rect.width() - 8.0)
+                            .frame(egui::Frame::NONE)
+                            .desired_width(f32::INFINITY)
                             .id(edit_id),
                     );
                     crate::edit_keys::finish(child.ctx(), edit_id, field.has_focus(), punched);
@@ -988,7 +1001,7 @@ fn body_rows(
                         .get(col_index)
                         .map(|column| column.type_name.clone())
                         .unwrap_or_default();
-                    let meta = column_meta.get(col_index).copied().unwrap_or_default();
+                    let meta = column_meta.get(col_index).cloned().unwrap_or_default();
                     if boolean {
                         let current = crate::value_menu::bool_token_of_cell(cell);
                         let model = crate::value_menu::bool_menu(
@@ -1048,6 +1061,7 @@ fn body_rows(
                             nullable: meta.nullable,
                             has_default: meta.has_default,
                             editable,
+                            foreign_key: meta.foreign_key.as_deref(),
                         });
                         let mut popup = egui::Popup::menu(&chevron)
                             .id(menu_id)
@@ -2119,6 +2133,7 @@ mod tests {
                 nullable: true,
                 has_default: true,
                 boolean: false,
+                foreign_key: None,
             };
             4
         ];
@@ -2425,6 +2440,7 @@ mod tests {
             nullable: true,
             has_default: true,
             boolean: true,
+            foreign_key: None,
         }];
         let widths = vec![120.0_f32];
         let chevron = egui::pos2(120.0 - CHEVRON_HIT_W * 0.5, 36.0);
@@ -2636,6 +2652,7 @@ mod tests {
             nullable: true,
             has_default: true,
             boolean: true,
+            foreign_key: None,
         }];
         let widths = vec![120.0_f32];
         let body = egui::pos2(36.0, 36.0);
@@ -2827,6 +2844,7 @@ mod tests {
             nullable: true,
             has_default: false,
             boolean: true,
+            foreign_key: None,
         }];
         let widths = vec![120.0_f32];
         let chevron = egui::pos2(120.0 - CHEVRON_HIT_W * 0.5, 36.0);
@@ -2928,6 +2946,7 @@ mod tests {
             nullable: true,
             has_default: false,
             boolean: false,
+            foreign_key: None,
         }];
         let widths = vec![140.0_f32];
         let glyph_x = 140.0 - CHEVRON_HIT_W * 0.5;
@@ -3004,6 +3023,7 @@ mod tests {
             nullable: true,
             has_default: false,
             boolean: true,
+            foreign_key: None,
         }];
         let widths = vec![120.0_f32];
         // Row 4 (index 3) sits at y = 24 + 3*24 = 96, center 108.

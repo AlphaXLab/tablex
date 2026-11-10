@@ -16,6 +16,7 @@ pub enum Icon {
     ChevronDown,
     ChevronRight,
     ChevronLeft,
+    #[allow(dead_code)]
     ChevronsUpDown,
     Table,
     View,

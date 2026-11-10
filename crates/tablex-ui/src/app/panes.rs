@@ -128,6 +128,33 @@ impl<T> PaneMemory<T> {
         }
     }
 
+    /// Close the pane at `index`. If it's the active pane, focus a sibling.
+    pub(super) fn close_pane(
+        &mut self,
+        index: usize,
+        live: &mut Vec<T>,
+        live_active: &mut usize,
+    ) {
+        if self.parked.len() <= 1 || index >= self.parked.len() {
+            return;
+        }
+        if index == self.active {
+            live.clear();
+            self.parked.remove(index);
+            self.active = self.active.min(self.parked.len() - 1);
+            std::mem::swap(live, &mut self.parked[self.active].items);
+            *live_active = self.parked[self.active].active_item;
+            if !live.is_empty() && *live_active >= live.len() {
+                *live_active = live.len() - 1;
+            }
+        } else {
+            self.parked.remove(index);
+            if index < self.active {
+                self.active -= 1;
+            }
+        }
+    }
+
     /// Take every tab and leave a single empty pane.
     pub(super) fn take_all(&mut self, live: &mut Vec<T>) -> Vec<T> {
         std::mem::swap(live, &mut self.parked[self.active].items);
@@ -230,6 +257,38 @@ impl super::TableXApp {
             .focus(next, &mut self.tabs, &mut self.active_tab);
         self.pane_focus_after = Some(next);
     }
+
+    pub(super) fn close_active_pane(&mut self) {
+        if self.panes.len() <= 1 {
+            return;
+        }
+        let active = self.panes.active();
+        self.panes
+            .close_pane(active, &mut self.tabs, &mut self.active_tab);
+        self.pane_focus_after = Some(self.panes.active());
+        self.push_toast("Closed split pane.");
+    }
+
+    pub(super) fn close_pane_at(&mut self, index: usize) {
+        if self.panes.len() <= 1 {
+            return;
+        }
+        self.panes
+            .close_pane(index, &mut self.tabs, &mut self.active_tab);
+        self.pane_focus_after = Some(self.panes.active());
+        self.push_toast("Closed split pane.");
+    }
+
+    pub(super) fn unsplit_all(&mut self) {
+        if self.panes.len() <= 1 {
+            return;
+        }
+        let all = self.panes.take_all(&mut self.tabs);
+        self.tabs = all;
+        self.active_tab = 0;
+        self.pane_focus_after = Some(0);
+        self.push_toast("Unsplit all panes.");
+    }
 }
 
 #[cfg(test)]
@@ -248,6 +307,21 @@ mod tests {
         // Close the only tab in the active pane, the same state Ctrl+W leaves.
         live.clear();
         panes.collapse_empty(&mut live, &mut active);
+        assert_eq!(panes.len(), 1);
+        assert_eq!(live, vec!["customers"]);
+    }
+
+    #[test]
+    fn close_pane_removes_pane_and_restores_sibling() {
+        let mut panes = PaneMemory::new();
+        let mut live = vec!["customers"];
+        let mut active = 0;
+        let index = panes.insert_after_active();
+        panes.focus(index, &mut live, &mut active);
+        live = vec!["orders"];
+        active = 0;
+        assert_eq!(panes.len(), 2);
+        panes.close_pane(index, &mut live, &mut active);
         assert_eq!(panes.len(), 1);
         assert_eq!(live, vec!["customers"]);
     }

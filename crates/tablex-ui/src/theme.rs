@@ -16,9 +16,9 @@ pub const SPACE_3: f32 = 12.0;
 pub const SPACE_4: f32 = 16.0;
 pub const SPACE_5: f32 = 24.0;
 
-pub const RADIUS_SM: u8 = 4;
-pub const RADIUS_MD: u8 = 8;
-pub const RADIUS_LG: u8 = 10;
+pub const RADIUS_SM: u8 = 0;
+pub const RADIUS_MD: u8 = 0;
+pub const RADIUS_LG: u8 = 0;
 
 /// TablePlus data rows are 48 px at 2× (144 dpi) → 24 pt.
 pub const ROW_H: f32 = 24.0;
@@ -502,7 +502,7 @@ fn visuals(dark: bool) -> egui::Visuals {
     ] {
         widget.fg_stroke = text;
         widget.bg_stroke = hairline;
-        widget.corner_radius = CornerRadius::same(RADIUS_MD);
+        widget.corner_radius = CornerRadius::ZERO;
     }
     visuals.widgets.noninteractive.bg_fill = pal.sidebar;
     visuals.widgets.inactive.bg_fill = pal.button;
@@ -514,8 +514,8 @@ fn visuals(dark: bool) -> egui::Visuals {
     visuals.widgets.open.weak_bg_fill = pal.chrome;
     visuals.widgets.noninteractive.weak_bg_fill = pal.chrome;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text);
-    visuals.menu_corner_radius = CornerRadius::same(RADIUS_MD);
-    visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
+    visuals.menu_corner_radius = CornerRadius::ZERO;
+    visuals.window_corner_radius = CornerRadius::ZERO;
     visuals.selection.bg_fill = pal.selection;
     visuals.selection.stroke = Stroke::new(1.0, pal.accent);
     visuals.window_stroke = Stroke::new(1.0, pal.separator);
