@@ -420,6 +420,18 @@ pub struct SqlPiece {
 /// Handles doubled quotes, MySQL backslash escapes, `--` and `#` line comments,
 /// `/* */` block comments (including nested ones), and PostgreSQL `$tag$` bodies.
 pub fn split_sql_dump(script: &str) -> Vec<SqlPiece> {
+    split_sql_dump_for(script, None)
+}
+
+/// Dialect-aware SQL splitter.
+///
+/// Only applies MySQL `#` comments and `\'` escapes for MySQL (or generic dumps),
+/// and only opens PostgreSQL `$tag$` quotes outside identifiers.
+pub fn split_sql_dump_for(script: &str, engine: Option<EngineKind>) -> Vec<SqlPiece> {
+    let allow_hash_comment = matches!(engine, None | Some(EngineKind::Mysql));
+    let allow_backslash_escape = matches!(engine, None | Some(EngineKind::Mysql));
+    let allow_dollar_quote = matches!(engine, None | Some(EngineKind::Postgres));
+
     let chars: Vec<char> = script.chars().collect();
     let mut index = 0;
     let mut line = 1usize;
@@ -444,13 +456,21 @@ pub fn split_sql_dump(script: &str) -> Vec<SqlPiece> {
                     mode = DumpMode::Block(1);
                     buf.push_str("/*");
                     index += 2;
-                } else if ch == '#' {
+                } else if ch == '#' && allow_hash_comment {
                     mode = DumpMode::LineComment;
                     buf.push(ch);
                     index += 1;
                 } else if ch == '\'' {
                     note_code(&mut saw_code, &mut start_line, line);
-                    mode = DumpMode::Single;
+                    let is_pg_escape_str = matches!(engine, Some(EngineKind::Postgres))
+                        && index > 0
+                        && matches!(chars[index - 1], 'e' | 'E')
+                        && (index == 1
+                            || !(chars[index - 2].is_ascii_alphanumeric()
+                                || chars[index - 2] == '_'));
+                    mode = DumpMode::Single {
+                        backslash_escape: allow_backslash_escape || is_pg_escape_str,
+                    };
                     buf.push(ch);
                     index += 1;
                 } else if ch == '"' {
@@ -463,7 +483,10 @@ pub fn split_sql_dump(script: &str) -> Vec<SqlPiece> {
                     mode = DumpMode::Tick;
                     buf.push(ch);
                     index += 1;
-                } else if let Some((tag, len)) = dollar_open(&chars, index) {
+                } else if allow_dollar_quote
+                    && dollar_open(&chars, index).is_some()
+                {
+                    let (tag, len) = dollar_open(&chars, index).unwrap();
                     note_code(&mut saw_code, &mut start_line, line);
                     buf.push_str(&tag);
                     index += len;
@@ -509,11 +532,11 @@ pub fn split_sql_dump(script: &str) -> Vec<SqlPiece> {
                     index += 1;
                 }
             }
-            DumpMode::Single => {
+            DumpMode::Single { backslash_escape } => {
                 if ch == '\n' {
                     line += 1;
                 }
-                if ch == '\\' && index + 1 < chars.len() {
+                if backslash_escape && ch == '\\' && index + 1 < chars.len() {
                     buf.push(ch);
                     buf.push(chars[index + 1]);
                     if chars[index + 1] == '\n' {
@@ -586,7 +609,7 @@ enum DumpMode {
     Code,
     LineComment,
     Block(u32),
-    Single,
+    Single { backslash_escape: bool },
     Double,
     Tick,
     Dollar(String),
@@ -623,7 +646,20 @@ fn dollar_open(chars: &[char], index: usize) -> Option<(String, usize)> {
     if chars.get(index) != Some(&'$') {
         return None;
     }
+    // A dollar-quoted string cannot start in the middle of an identifier (e.g. `x$q$`).
+    if index > 0 {
+        let prev = chars[index - 1];
+        if prev.is_ascii_alphanumeric() || prev == '_' || prev == '$' {
+            return None;
+        }
+    }
     let mut end = index + 1;
+    // Tag identifier (if non-empty) cannot start with a digit (e.g. `$1`).
+    if let Some(&first) = chars.get(end) {
+        if first != '$' && !(first.is_ascii_alphabetic() || first == '_') {
+            return None;
+        }
+    }
     while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
         end += 1;
     }
@@ -634,37 +670,22 @@ fn dollar_open(chars: &[char], index: usize) -> Option<(String, usize)> {
     Some((tag, end - index + 1))
 }
 
-/// Split a script on semicolons that are outside single-quoted literals.
+/// Split a script on semicolons that are outside quotes, comments, and dollar bodies.
 pub fn split_statements(script: &str) -> Vec<String> {
-    let mut statements = Vec::new();
-    let mut current = String::new();
-    let mut chars = script.chars().peekable();
-    let mut quoted = false;
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            current.push(ch);
-            if quoted && chars.peek() == Some(&'\'') {
-                current.push(chars.next().unwrap_or('\''));
-            } else {
-                quoted = !quoted;
-            }
-            continue;
-        }
-        if ch == ';' && !quoted {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                statements.push(trimmed.to_string());
-            }
-            current.clear();
-            continue;
-        }
-        current.push(ch);
-    }
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        statements.push(trimmed.to_string());
-    }
-    statements
+    split_sql_dump(script)
+        .into_iter()
+        .map(|piece| piece.sql)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Dialect-aware statement splitter for a specific database engine.
+pub fn split_statements_for(script: &str, engine: EngineKind) -> Vec<String> {
+    split_sql_dump_for(script, Some(engine))
+        .into_iter()
+        .map(|piece| piece.sql)
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 
@@ -773,6 +794,42 @@ mod tests {
         let parts = split_statements("INSERT INTO t VALUES ('a;b');\nSELECT 1;");
         assert_eq!(parts.len(), 2);
         assert!(parts[0].contains("'a;b'"));
+    }
+
+    #[test]
+    fn split_ignores_semicolons_inside_identifiers_and_comments() {
+        let sql = "ALTER TABLE \"clients\" RENAME TO \"x; DROP TABLE orders; --\";\nSELECT 1;";
+        let parts = split_statements(sql);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], "ALTER TABLE \"clients\" RENAME TO \"x; DROP TABLE orders; --\"");
+        assert_eq!(parts[1], "SELECT 1");
+    }
+
+    #[test]
+    fn split_statements_for_prevents_dialect_bypass() {
+        // Postgres: x$q$ is an identifier, NOT a dollar quote opener.
+        let pg_dollar = split_statements_for(
+            "SELECT 1 AS x$q$; DELETE FROM orders WHERE id<5; SELECT 1 AS y$q$",
+            EngineKind::Postgres,
+        );
+        assert_eq!(pg_dollar.len(), 3, "{pg_dollar:?}");
+        assert_eq!(pg_dollar[1], "DELETE FROM orders WHERE id<5");
+
+        // Postgres: # is bitwise XOR, NOT a MySQL line comment.
+        let pg_hash = split_statements_for(
+            "SELECT 1 # 1; DELETE FROM orders WHERE id<10",
+            EngineKind::Postgres,
+        );
+        assert_eq!(pg_hash.len(), 2, "{pg_hash:?}");
+        assert_eq!(pg_hash[1], "DELETE FROM orders WHERE id<10");
+
+        // Postgres/SQLite: \' closes a standard single-quoted string literal.
+        let pg_bs = split_statements_for(
+            "SELECT 'a\\'; DELETE FROM orders; --'",
+            EngineKind::Postgres,
+        );
+        assert_eq!(pg_bs.len(), 2, "{pg_bs:?}");
+        assert_eq!(pg_bs[1], "DELETE FROM orders");
     }
 
     #[test]

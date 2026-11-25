@@ -26,10 +26,44 @@ impl Error {
 pub fn redact_secret(message: impl Into<String>, secret: &str) -> String {
     let message = message.into();
     if secret.is_empty() {
-        message
-    } else {
-        message.replace(secret, "******")
+        return message;
     }
+    // Avoid mangling identifiers when the secret is short (< 4 chars).
+    if secret.len() < 4 {
+        let mut out = message.clone();
+        for pattern in [
+            format!(":{secret}@"),
+            format!("'{secret}'"),
+            format!("\"{secret}\""),
+            format!(" {secret} "),
+        ] {
+            let masked = pattern.replace(secret, "******");
+            out = out.replace(&pattern, &masked);
+        }
+        return out;
+    }
+
+    // Avoid redacting the username/role name when it happens to match the password.
+    let mut out = String::new();
+    let mut rest = message.as_str();
+    while let Some(idx) = rest.find(secret) {
+        let prefix = &rest[..idx];
+        let is_user_context = prefix.ends_with("user \"")
+            || prefix.ends_with("role \"")
+            || prefix.ends_with("user '")
+            || prefix.ends_with("role '")
+            || prefix.ends_with("user ")
+            || prefix.ends_with("role ");
+        if is_user_context {
+            out.push_str(&rest[..idx + secret.len()]);
+        } else {
+            out.push_str(prefix);
+            out.push_str("******");
+        }
+        rest = &rest[idx + secret.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Short title plus one detail line for the connection dialog.
@@ -201,6 +235,22 @@ mod tests {
         let message = redact_secret("password hunter2 rejected", "hunter2");
         assert_eq!(message, "password ****** rejected");
         assert_eq!(redact_secret("no secret here", ""), "no secret here");
+
+        // Does not mangle identifiers when password is short:
+        assert_eq!(
+            redact_secret("table qa.customers_copy1 failed", "qa"),
+            "table qa.customers_copy1 failed"
+        );
+        assert_eq!(
+            redact_secret("postgres://user:qa@localhost", "qa"),
+            "postgres://user:******@localhost"
+        );
+
+        // Does not mangle user/role name when password equals username:
+        assert_eq!(
+            redact_secret("role \"postgres\" does not exist", "postgres"),
+            "role \"postgres\" does not exist"
+        );
     }
 
     #[test]

@@ -173,10 +173,13 @@ async fn key_preview(
 ) -> Result<(usize, String)> {
     match type_name {
         "string" => {
-            let val: Option<String> = conn.get(key).await.map_err(|e| Error::msg(e.to_string()))?;
-            let text = val.unwrap_or_default();
-            let size = text.len();
-            let preview = truncate(&text, 80);
+            let val: Option<Vec<u8>> = conn.get(key).await.map_err(|e| Error::msg(e.to_string()))?;
+            let bytes = val.unwrap_or_default();
+            let size = bytes.len();
+            let preview = match String::from_utf8(bytes) {
+                Ok(text) => truncate(&text, 80),
+                Err(err) => crate::decode::format_bytes(err.as_bytes()),
+            };
             Ok((size, preview))
         }
         "hash" => {
@@ -410,25 +413,67 @@ impl RedisSession {
 fn split_command(input: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
+    let mut has_token = false;
     let mut in_single = false;
     let mut in_double = false;
-    for ch in input.chars() {
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_double {
+            match ch {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        match next {
+                            '"' => current.push('"'),
+                            '\\' => current.push('\\'),
+                            'n' => current.push('\n'),
+                            'r' => current.push('\r'),
+                            't' => current.push('\t'),
+                            other => {
+                                current.push('\\');
+                                current.push(other);
+                            }
+                        }
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                '"' => {
+                    in_double = false;
+                }
+                c => current.push(c),
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
         match ch {
-            '\'' if !in_double => {
-                in_single = !in_single;
+            '\'' => {
+                in_single = true;
+                has_token = true;
             }
-            '"' if !in_single => {
-                in_double = !in_double;
+            '"' => {
+                in_double = true;
+                has_token = true;
             }
-            c if c.is_whitespace() && !in_single && !in_double => {
-                if !current.is_empty() {
+            c if c.is_whitespace() => {
+                if has_token {
                     parts.push(std::mem::take(&mut current));
+                    has_token = false;
                 }
             }
-            c => current.push(c),
+            c => {
+                current.push(c);
+                has_token = true;
+            }
         }
     }
-    if !current.is_empty() {
+    if has_token {
         parts.push(current);
     }
     parts
@@ -635,4 +680,25 @@ pub enum RedisKeyBody {
     Set(Vec<String>),
     ZSet(Vec<(String, String)>),
     Stream(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_command;
+
+    #[test]
+    fn split_command_unescapes_quotes_backslashes_and_keeps_empty_string() {
+        assert_eq!(
+            split_command(r#"SET "k" "say \"hi\"""#),
+            vec!["SET", "k", r#"say "hi""#]
+        );
+        assert_eq!(
+            split_command(r#"SET "k" "C:\\temp\\x""#),
+            vec!["SET", "k", r"C:\temp\x"]
+        );
+        assert_eq!(
+            split_command(r#"SET "k" """#),
+            vec!["SET", "k", ""]
+        );
+    }
 }

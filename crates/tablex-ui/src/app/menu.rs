@@ -89,6 +89,7 @@ pub(super) enum MenuAction {
     ClosePane,
     UnsplitAll,
     Settings,
+    Shortcuts,
 }
 
 impl MenuAction {
@@ -171,6 +172,7 @@ impl MenuAction {
             Self::ClosePane => "close-pane",
             Self::UnsplitAll => "unsplit-all",
             Self::Settings => "settings",
+            Self::Shortcuts => "shortcuts",
         }
         .to_string()
     }
@@ -259,6 +261,7 @@ impl MenuAction {
             "close-pane" => Self::ClosePane,
             "unsplit-all" => Self::UnsplitAll,
             "settings" => Self::Settings,
+            "shortcuts" => Self::Shortcuts,
             _ => return None,
         })
     }
@@ -435,33 +438,37 @@ impl TableXApp {
         }
         // Alt+Shift+Command (the Linux Control+Command stand-in) must win over
         // Shift+Command, which also matches when an extra Alt is held.
+        let modal = self.is_modal_open();
+        let grid_ready = !editing && !typing && !modal && workspace && table.is_some();
         if self.take(ctrl_cmd(Key::C)) {
             self.apply_menu(MenuAction::ToggleBottom);
-        } else if !editing && self.take(cmd_shift(Key::C)) {
+        } else if grid_ready && self.take(cmd_shift(Key::C)) {
             self.apply_menu(MenuAction::CopyCells);
-        } else if !editing && self.take(cmd(Key::C)) {
+        } else if grid_ready && self.take(cmd(Key::C)) {
             self.apply_menu(MenuAction::Copy);
         }
-        if !editing && self.take(cmd_shift(Key::V)) {
+        if grid_ready && self.take(cmd_shift(Key::V)) {
             self.apply_menu(MenuAction::PasteCells);
-        } else if !editing && self.take(cmd(Key::V)) {
+        } else if grid_ready && self.take(cmd(Key::V)) {
             self.apply_menu(MenuAction::Paste);
         }
-        if !editing && self.take(cmd(Key::X)) {
+        if grid_ready && self.take(cmd(Key::X)) {
             self.apply_menu(MenuAction::Cut);
         }
-        if !editing && self.take(cmd(Key::A)) {
+        if grid_ready && self.take(cmd(Key::A)) {
             self.apply_menu(MenuAction::SelectAll);
         }
-        if self.take(cmd_shift(Key::Delete)) {
+        if !modal && workspace && self.take(cmd_shift(Key::Delete)) {
             self.apply_menu(MenuAction::Discard);
-        } else if !editing && self.alt_delete() {
+        } else if !editing && !modal && workspace && self.alt_delete() {
             self.open_truncate_confirm();
-        } else if self.take(cmd(Key::Backspace)) || self.take(cmd(Key::Delete)) {
+        } else if !editing && !modal && workspace && (self.take(cmd(Key::Backspace)) || self.take(cmd(Key::Delete))) {
             // ⌘⌫ / Ctrl+Backspace, and the old Ctrl+Del chord. Never DROP TABLE.
             self.apply_menu(MenuAction::Delete);
         }
-        if self.take(cmd_alt(Key::Slash)) {
+        if self.take(cmd_shift(Key::Slash)) || self.take(bare(Key::F1)) {
+            self.apply_menu(MenuAction::Shortcuts);
+        } else if self.take(cmd_alt(Key::Slash)) {
             self.apply_menu(MenuAction::BlockComment);
         } else if self.take(cmd(Key::Slash)) {
             self.apply_menu(MenuAction::LineComment);
@@ -769,30 +776,157 @@ impl TableXApp {
             MenuAction::OpenImportJob => self.open_saved_import_job(),
             MenuAction::SaveImportJob => self.save_current_import_job(),
             MenuAction::Close => self.close_file(),
-            MenuAction::Undo => self.undo_pending_edits(),
-            MenuAction::Redo => self.redo_pending_edits(),
-            MenuAction::Commit => self.commit_or_save_query(),
-            MenuAction::Discard => self.discard_table_edits(),
-            MenuAction::Preview => self.toggle_quick_look(),
-            MenuAction::AddRow => self.stage_insert_row(),
-            MenuAction::Duplicate => self.duplicate_selected_rows(),
-            MenuAction::Cut => self.cut_selection(),
-            MenuAction::Copy => self.copy_selected_tsv(),
-            MenuAction::CopyCells => self.copy_selected_cells(),
-            MenuAction::CopyCsv => self.copy_selected_csv(),
-            MenuAction::CopySql => self.copy_selected_sql(),
-            MenuAction::Paste | MenuAction::PasteCells => self.paste_rows(),
-            MenuAction::Delete => self.command_backspace(),
-            MenuAction::SelectAll => self.select_all_rows(),
+            MenuAction::Undo => {
+                if self.is_text_focused() {
+                    self.ctx.input_mut(|i| {
+                        i.events.push(egui::Event::Key {
+                            key: egui::Key::Z,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::COMMAND,
+                        });
+                    });
+                } else if self.screen == Screen::Workspace && !self.is_modal_open() {
+                    self.undo_pending_edits();
+                }
+            }
+            MenuAction::Redo => {
+                if self.is_text_focused() {
+                    self.ctx.input_mut(|i| {
+                        i.events.push(egui::Event::Key {
+                            key: egui::Key::Z,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        });
+                    });
+                } else if self.screen == Screen::Workspace && !self.is_modal_open() {
+                    self.redo_pending_edits();
+                }
+            }
+            MenuAction::Commit => {
+                if self.screen == Screen::Workspace && !self.is_modal_open() {
+                    self.commit_or_save_query();
+                }
+            }
+            MenuAction::Discard => {
+                if self.screen == Screen::Workspace && !self.is_modal_open() {
+                    self.discard_table_edits();
+                }
+            }
+            MenuAction::Preview => {
+                if self.screen == Screen::Workspace && !self.is_modal_open() {
+                    self.toggle_quick_look();
+                }
+            }
+            MenuAction::AddRow => {
+                if self.screen == Screen::Workspace && !self.is_modal_open() {
+                    self.stage_insert_row();
+                }
+            }
+            MenuAction::Duplicate => {
+                if self.screen == Screen::Workspace && !self.is_modal_open() {
+                    self.duplicate_selected_rows();
+                }
+            }
+            MenuAction::Cut => {
+                if self.is_text_focused() {
+                    let has_event = self
+                        .ctx
+                        .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Cut)));
+                    if !has_event {
+                        self.ctx.input_mut(|i| i.events.push(egui::Event::Cut));
+                    }
+                } else if self.screen == Screen::Workspace && !self.is_modal_open() {
+                    self.cut_selection();
+                }
+            }
+            MenuAction::Copy | MenuAction::CopyCells => {
+                if self.is_text_focused() {
+                    let has_event = self
+                        .ctx
+                        .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+                    if !has_event {
+                        self.ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+                    }
+                } else if self.screen == Screen::Workspace
+                    && !self.is_modal_open()
+                    && self.active_table_index().is_some()
+                {
+                    if matches!(action, MenuAction::CopyCells) {
+                        self.copy_selected_cells();
+                    } else {
+                        self.copy_selected_tsv();
+                    }
+                }
+            }
+            MenuAction::CopyCsv => {
+                if self.screen == Screen::Workspace
+                    && !self.is_modal_open()
+                    && self.active_table_index().is_some()
+                {
+                    self.copy_selected_csv();
+                }
+            }
+            MenuAction::CopySql => {
+                if self.screen == Screen::Workspace
+                    && !self.is_modal_open()
+                    && self.active_table_index().is_some()
+                {
+                    self.copy_selected_sql();
+                }
+            }
+            MenuAction::Paste | MenuAction::PasteCells => {
+                if self.is_text_focused() {
+                    let has_event = self.ctx.input(|i| {
+                        i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                    });
+                    if !has_event {
+                        if let Some(text) = crate::edit_keys::read_clipboard(&self.ctx) {
+                            self.ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
+                        }
+                    }
+                } else if self.screen == Screen::Workspace
+                    && !self.is_modal_open()
+                    && self.active_table_index().is_some()
+                {
+                    self.paste_rows();
+                }
+            }
+            MenuAction::Delete => {
+                if self.is_text_focused() {
+                    crate::edit_keys::arm(&self.ctx);
+                } else if self.screen == Screen::Workspace && !self.is_modal_open() {
+                    self.command_backspace();
+                }
+            }
+            MenuAction::SelectAll => {
+                if self.is_text_focused() {
+                    self.ctx.input_mut(|i| {
+                        i.events.push(egui::Event::Key {
+                            key: egui::Key::A,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::COMMAND,
+                        });
+                    });
+                } else if self.screen == Screen::Workspace
+                    && !self.is_modal_open()
+                    && self.active_table_index().is_some()
+                {
+                    self.select_all_rows();
+                }
+            }
             MenuAction::LineComment => self.toggle_line_comment(),
             MenuAction::BlockComment => self.toggle_block_comment(),
             MenuAction::FontUp => self.bump_zoom(1.0),
             MenuAction::FontDown => self.bump_zoom(-1.0),
             MenuAction::Find => {
-                if self.active_query_index().is_some() {
-                    self.open_sql_find();
-                } else if self.active_table_index().is_some() {
-                    self.toggle_filters();
+                if let Some(idx) = self.active_table_index() {
+                    self.tabs[idx].quick_find_open = !self.tabs[idx].quick_find_open;
                 } else {
                     self.open_sql_find();
                 }
@@ -916,6 +1050,9 @@ impl TableXApp {
             MenuAction::UnsplitAll => self.unsplit_all(),
             MenuAction::Settings => {
                 self.settings_open = true;
+            }
+            MenuAction::Shortcuts => {
+                self.show_shortcuts = true;
             }
         }
     }
@@ -1929,5 +2066,45 @@ mod tests {
         assert!(!ctrl_s_writes_file(true, None));
         assert!(!ctrl_s_writes_file(true, Some("  ")));
         assert!(!ctrl_s_writes_file(false, Some("/tmp/o.sql")));
+    }
+
+    #[test]
+    fn paste_routes_to_text_field_when_focused() {
+        let mut app = crate::app::TableXApp::for_test(Context::default());
+        let edit_id = eframe::egui::Id::unique("test-edit-field");
+        app.ctx.memory_mut(|mem| mem.request_focus(edit_id));
+        assert!(app.is_text_focused());
+
+        // Triggering MenuAction::Paste while a text field has focus pushes Event::Paste
+        // instead of invoking table row paste.
+        crate::edit_keys::mock_clipboard(&app.ctx, "test-username");
+        app.apply_menu(super::MenuAction::Paste);
+
+        let paste_event = app.ctx.input(|i| {
+            i.events.iter().any(|e| matches!(e, eframe::egui::Event::Paste(_)))
+        });
+        assert!(paste_event, "Event::Paste should be queued for the focused text field");
+        // No toast should say "Pasted 1 row" or "Open a table"
+        assert!(
+            !app.toast.contains("Pasted 1 row"),
+            "table paste toast should not be shown when editing text: {}",
+            app.toast
+        );
+    }
+
+    #[test]
+    fn paste_does_not_affect_background_tables_on_welcome_screen() {
+        let mut app = crate::app::TableXApp::for_test(Context::default());
+        app.screen = crate::app::Screen::Welcome;
+        app.show_form = true;
+        assert!(app.is_modal_open());
+
+        // Pasting while connection form is open must not paste into any background table
+        app.apply_menu(super::MenuAction::Paste);
+        assert!(
+            !app.toast.contains("Pasted 1 row"),
+            "table paste must not trigger when modal/form is open: {}",
+            app.toast
+        );
     }
 }

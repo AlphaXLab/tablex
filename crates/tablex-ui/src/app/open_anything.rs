@@ -246,8 +246,8 @@ impl TableXApp {
                     for relation in relations {
                         let kind = match relation.kind {
                             RelationKind::View => OpenKind::View,
-                            RelationKind::Other => OpenKind::Function,
                             RelationKind::Table => OpenKind::Table,
+                            _ => OpenKind::Function,
                         };
                         entries.push(OpenEntry {
                             schema: schema.name.clone(),

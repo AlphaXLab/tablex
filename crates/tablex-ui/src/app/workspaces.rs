@@ -157,6 +157,7 @@ impl TableXApp {
                         TableMode::Data => "data",
                         TableMode::Structure => "structure",
                         TableMode::Index => "index",
+                        TableMode::Relation => "relation",
                     };
                     if tab.kind == TabKind::Table && tab.table.is_empty() {
                         return None;
@@ -284,6 +285,7 @@ impl TableXApp {
                 let mode = match tab.mode.as_str() {
                     "structure" => TableMode::Structure,
                     "index" => TableMode::Index,
+                    "relation" => TableMode::Relation,
                     _ => TableMode::Data,
                 };
                 self.open_table_mode(connection_id, &tab.schema, &tab.table, mode, true);

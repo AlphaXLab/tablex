@@ -8,7 +8,7 @@ description = "TableX native database client"
 build = "build.rs"
 
 [[bin]]
-name = "tablex"
+name = "TableX"
 path = "src/main.rs"
 
 [package.metadata.bundle]

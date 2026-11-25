@@ -78,6 +78,7 @@ pub enum ValueMenuEntry {
     JsonEditor,
     ManualInput,
     Copy,
+    Paste,
     OpenEditor,
     FollowForeignKey,
 }
@@ -133,6 +134,14 @@ pub fn copy_shortcut() -> &'static str {
     }
 }
 
+pub fn paste_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘V"
+    } else {
+        "Ctrl+V"
+    }
+}
+
 /// Menu model. Both the grid and the sidebar render this and nothing else.
 pub fn items(spec: &ValueMenuSpec<'_>) -> Vec<ValueMenuItem> {
     let kind = value_kind(spec.type_name);
@@ -181,6 +190,7 @@ pub fn items(spec: &ValueMenuSpec<'_>) -> Vec<ValueMenuItem> {
         rows.push(row(ValueMenuEntry::FollowForeignKey, "Go to Referenced Row ↗", "", true));
     }
     rows.push(row(ValueMenuEntry::Copy, "Copy", copy_shortcut(), true));
+    rows.push(row(ValueMenuEntry::Paste, "Paste", paste_shortcut(), write));
     rows.push(row(ValueMenuEntry::OpenEditor, "Open in Editor", "", true));
     rows
 }
@@ -205,6 +215,14 @@ pub fn show_value_menu(ui: &mut egui::Ui, items: &[ValueMenuItem]) -> Option<Val
                 .any(|item| item.entry == ValueMenuEntry::Copy && item.enabled)
         {
             picked = Some(ValueMenuEntry::Copy);
+        }
+        let paste = ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::V));
+        if paste
+            && items
+                .iter()
+                .any(|item| item.entry == ValueMenuEntry::Paste && item.enabled)
+        {
+            picked = Some(ValueMenuEntry::Paste);
         }
     }
     if picked.is_some() {
@@ -894,6 +912,7 @@ mod tests {
     #[test]
     fn timestamp_menu_matches_tableplus_keywords_and_editors() {
         let shortcut = copy_shortcut();
+        let p_shortcut = paste_shortcut();
         let nullable_default = describe(&items(&spec(
             "timestamp without time zone",
             true,
@@ -911,6 +930,7 @@ mod tests {
                 "Manual Input…|on|",
                 "---",
                 &format!("Copy|on|{shortcut}"),
+                &format!("Paste|on|{p_shortcut}"),
                 "Open in Editor|on|",
             ])
         );
@@ -928,6 +948,7 @@ mod tests {
                 "Manual Input…|on|",
                 "---",
                 &format!("Copy|on|{shortcut}"),
+                &format!("Paste|on|{p_shortcut}"),
                 "Open in Editor|on|",
             ])
         );
@@ -940,15 +961,20 @@ mod tests {
         assert!(read_only
             .iter()
             .any(|line| line == &format!("Copy|on|{shortcut}")));
+        assert!(read_only
+            .iter()
+            .any(|line| line == &format!("Paste|off|{p_shortcut}")));
         assert!(read_only.iter().any(|line| line == "Open in Editor|on|"));
     }
 
     #[test]
     fn text_bool_uuid_array_json_numeric_and_bytea_menus() {
         let shortcut = copy_shortcut();
+        let p_shortcut = paste_shortcut();
         let tail = [
             "---".to_string(),
             format!("Copy|on|{shortcut}"),
+            format!("Paste|on|{p_shortcut}"),
             "Open in Editor|on|".to_string(),
         ];
 
@@ -963,6 +989,7 @@ mod tests {
                 "Manual Input…|on|",
                 "---",
                 &format!("Copy|on|{shortcut}"),
+                &format!("Paste|on|{p_shortcut}"),
                 "Open in Editor|on|",
             ])
         );

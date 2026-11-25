@@ -24,6 +24,44 @@ pub struct SqliteSession {
     cancel_gen: Arc<AtomicU64>,
 }
 
+/// Create a self-contained SQLite backup via `VACUUM INTO`, capturing all committed
+/// WAL frames without requiring a manual checkpoint or risking a torn file copy.
+pub async fn backup_sqlite(from: &std::path::Path, to: &std::path::Path) -> Result<u64> {
+    if !from.exists() {
+        return Err(Error::msg(format!(
+            "SQLite file not found: {}",
+            from.display()
+        )));
+    }
+    if let Some(parent) = to.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if to.exists() {
+        std::fs::remove_file(to)?;
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(from)
+        .create_if_missing(false)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(options)
+        .await
+        .map_err(|err| exec::sql_err(err, ""))?;
+    let escaped = to.to_string_lossy().replace('\'', "''");
+    let sql = format!("VACUUM INTO '{escaped}'");
+    let res = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&pool)
+        .await
+        .map_err(|err| exec::sql_err(err, ""));
+    pool.close().await;
+    res?;
+    Ok(std::fs::metadata(to)?.len())
+}
+
 impl SqliteSession {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self> {
         let path = config.file_path.trim();
@@ -217,6 +255,33 @@ impl DatabaseSession for SqliteSession {
             handle.set_progress_handler(100, move || flag.load(Ordering::Relaxed) == generation);
         }
         exec::run_sql_on(&mut *conn, sql, max_rows.max(1), "", decode_row).await
+    }
+
+    async fn execute_read_only(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        exec::check_read_only_single_statement(EngineKind::Sqlite, sql)?;
+        let mut conn = self.pool.acquire().await.map_err(|err| exec::sql_err(err, ""))?;
+        let generation = self.cancel_gen.load(Ordering::SeqCst);
+        let flag = Arc::clone(&self.cancel_gen);
+        {
+            let mut handle = conn
+                .lock_handle()
+                .await
+                .map_err(|err| exec::sql_err(err, ""))?;
+            handle.set_progress_handler(100, move || flag.load(Ordering::Relaxed) == generation);
+        }
+        sqlx::raw_sql("PRAGMA query_only = ON")
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| exec::sql_err(err, ""))?;
+        let result = exec::run_sql_on(&mut *conn, sql, max_rows.max(1), "", decode_row).await;
+        if sqlx::raw_sql("PRAGMA query_only = OFF")
+            .execute(&mut *conn)
+            .await
+            .is_err()
+        {
+            let _ = conn.close().await;
+        }
+        result
     }
 
     async fn cancel(&self) -> Result<()> {
@@ -445,6 +510,110 @@ mod tests {
         assert!(
             text.contains("interrupt"),
             "expected an interrupt error, got {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_execute_read_only_blocks_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ro.db");
+        let mut config = ConnectionConfig::sqlite("ro", path.display().to_string());
+        config.create_if_missing = true;
+        let session = SqliteSession::connect(&config).await.unwrap();
+        session
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", 1)
+            .await
+            .unwrap();
+        session.execute("INSERT INTO t VALUES (1)", 1).await.unwrap();
+
+        let err = session
+            .execute_read_only("DELETE FROM t WHERE id = 1", 1)
+            .await
+            .expect_err("read-only must reject DELETE");
+        let err_lower = err.to_string().to_ascii_lowercase();
+        assert!(
+            err_lower.contains("readonly") || err_lower.contains("read-only"),
+            "expected readonly error, got {err}"
+        );
+
+        // Verify through `crate::connect` (OpenSession wrapper) so V3-1 cannot regress.
+        let wrapped = crate::connect(&config).await.unwrap();
+        let wrapped_err = wrapped
+            .execute_read_only("WITH x AS (SELECT 1) DELETE FROM t WHERE id = 1", 1)
+            .await
+            .expect_err("OpenSession must forward execute_read_only to SQLite PRAGMA query_only");
+        assert!(
+            wrapped_err.to_string().to_ascii_lowercase().contains("readonly"),
+            "expected SQLite readonly error via OpenSession, got {wrapped_err}"
+        );
+
+        // V3-9 defence-in-depth: multi-statement and PRAGMA query_only=OFF escapes must be rejected at driver level.
+        assert!(wrapped
+            .execute_read_only("PRAGMA query_only=OFF; DELETE FROM t WHERE id = 1", 1)
+            .await
+            .is_err());
+        assert!(wrapped
+            .execute_read_only("PRAGMA query_only = OFF", 1)
+            .await
+            .is_err());
+        assert!(wrapped
+            .execute_read_only("COMMIT; BEGIN; DELETE FROM t", 1)
+            .await
+            .is_err());
+        // V5-4: ATTACH must be blocked in read-only mode.
+        assert!(wrapped
+            .execute_read_only(&format!("ATTACH DATABASE '{}' AS x", path.display()), 1)
+            .await
+            .is_err());
+        // V5-2: bare `PRAGMA query_only` read is allowed, while mutating forms are rejected.
+        assert!(wrapped.execute_read_only("PRAGMA query_only", 10).await.is_ok());
+        assert!(wrapped.execute_read_only("PRAGMA query_only(0)", 1).await.is_err());
+        assert!(wrapped.execute_read_only("PRAGMA user_version(7)", 1).await.is_err());
+
+        // Reads still succeed and subsequent normal writes still work after query_only resets.
+        let count = session
+            .execute_read_only("SELECT COUNT(*) FROM t", 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            count.result.unwrap().rows,
+            vec![vec![CellValue::Text("1".into())]]
+        );
+        session.execute("INSERT INTO t VALUES (2)", 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_backup_captures_uncheckpointed_wal_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("live.db");
+        let dst = dir.path().join("backup.db");
+        let mut config = ConnectionConfig::sqlite("live", src.display().to_string());
+        config.create_if_missing = true;
+        let session = SqliteSession::connect(&config).await.unwrap();
+        session
+            .execute("CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT)", 1)
+            .await
+            .unwrap();
+        for i in 1..=5 {
+            session
+                .execute(&format!("INSERT INTO products VALUES ({i}, 'p{i}')"), 1)
+                .await
+                .unwrap();
+        }
+        // Keep `session` open so WAL is NOT checkpointed, then run backup_sqlite.
+        let bytes = backup_sqlite(&src, &dst).await.unwrap();
+        assert!(bytes > 0);
+
+        let mut backup_cfg = ConnectionConfig::sqlite("bak", dst.display().to_string());
+        backup_cfg.create_if_missing = false;
+        let bak_session = SqliteSession::connect(&backup_cfg).await.unwrap();
+        let count = bak_session
+            .execute("SELECT COUNT(*) FROM products", 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            count.result.unwrap().rows,
+            vec![vec![CellValue::Text("5".into())]]
         );
     }
 }

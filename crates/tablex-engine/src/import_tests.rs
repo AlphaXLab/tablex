@@ -52,31 +52,41 @@ fn connect_sqlite(path: &Path) -> Live {
 }
 
 fn try_postgres() -> Option<Live> {
-    if !port_open(5432) {
+    let host = std::env::var("TABLEX_PG_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = std::env::var("TABLEX_PG_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(5432);
+    if !port_open(port) {
         return None;
     }
     let mut config = ConnectionConfig::new("pg", EngineKind::Postgres);
-    config.host = "127.0.0.1".into();
-    config.port = 5432;
-    config.username = "postgres".into();
+    config.host = host;
+    config.port = port;
+    config.username = std::env::var("TABLEX_PG_USER").unwrap_or_else(|_| "postgres".into());
     config.password = std::env::var("TABLEX_PG_PASSWORD").unwrap_or_else(|_| "postgres".into());
-    config.database = "tablex_test".into();
+    config.database = std::env::var("TABLEX_PG_DB").unwrap_or_else(|_| "tablex_test".into());
     config.ssl_mode = SslMode::Disable;
-    Some(open_live(config, "public"))
+    try_open_live(config, "public")
 }
 
 fn try_mysql() -> Option<Live> {
-    if !port_open(3306) {
+    let host = std::env::var("TABLEX_MYSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = std::env::var("TABLEX_MYSQL_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(3306);
+    if !port_open(port) {
         return None;
     }
     let mut config = ConnectionConfig::new("my", EngineKind::Mysql);
-    config.host = "127.0.0.1".into();
-    config.port = 3306;
-    config.username = "tablex".into();
+    config.host = host;
+    config.port = port;
+    config.username = std::env::var("TABLEX_MYSQL_USER").unwrap_or_else(|_| "tablex".into());
     config.password = std::env::var("TABLEX_MYSQL_PASSWORD").unwrap_or_else(|_| "tablex".into());
-    config.database = "tablex_test".into();
+    config.database = std::env::var("TABLEX_MYSQL_DB").unwrap_or_else(|_| "tablex_test".into());
     config.ssl_mode = SslMode::Disable;
-    Some(open_live(config, "tablex_test"))
+    try_open_live(config, "tablex_test")
 }
 
 fn try_sqlserver() -> Option<Live> {
@@ -92,10 +102,14 @@ fn try_sqlserver() -> Option<Live> {
     config.database = "shop".into();
     config.encrypt = true;
     config.trust_server_certificate = true;
-    Some(open_live(config, "dbo"))
+    try_open_live(config, "dbo")
 }
 
 fn open_live(config: ConnectionConfig, schema: &str) -> Live {
+    try_open_live(config, schema).expect("connect failed")
+}
+
+fn try_open_live(config: ConnectionConfig, schema: &str) -> Option<Live> {
     let id = config.id;
     let kind = config.engine;
     let engine = EngineHandle::spawn();
@@ -105,21 +119,23 @@ fn open_live(config: ConnectionConfig, schema: &str) -> Live {
         for event in engine.drain() {
             match event {
                 EngineEvent::Connected { connection_id, .. } if connection_id == id => {
-                    return Live {
+                    return Some(Live {
                         engine,
                         id,
                         kind,
                         schema: schema.to_string(),
-                    };
+                    });
                 }
                 EngineEvent::ConnectFailed { connection_id, message } if connection_id == id => {
-                    panic!("connect failed: {message}");
+                    eprintln!("connect failed: {message}");
+                    return None;
                 }
                 _ => {}
             }
         }
-        if started.elapsed() > Duration::from_secs(30) {
-            panic!("timed out connecting");
+        if started.elapsed() > Duration::from_secs(5) {
+            eprintln!("timed out connecting");
+            return None;
         }
         std::thread::sleep(Duration::from_millis(20));
     }

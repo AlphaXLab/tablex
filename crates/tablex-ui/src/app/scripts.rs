@@ -44,10 +44,12 @@ pub(super) fn drop_script(
     cascade: bool,
 ) -> tablex_core::Result<String> {
     let qualified = qualified_name(engine, schema, name)?;
-    let word = if kind == RelationKind::View {
-        "VIEW"
-    } else {
-        "TABLE"
+    let word = match kind {
+        RelationKind::View => "VIEW",
+        RelationKind::Trigger => "TRIGGER",
+        RelationKind::Sequence => "SEQUENCE",
+        RelationKind::Function => "FUNCTION",
+        _ => "TABLE",
     };
     let cascade = if cascade && engine == EngineKind::Postgres {
         " CASCADE"
@@ -162,13 +164,15 @@ pub(super) fn column_catalog_sql(
         ),
         EngineKind::Postgres => format!(
             "SELECT c.column_name AS column_name, \
-             CASE \
-               WHEN c.data_type = 'character varying' AND c.character_maximum_length IS NOT NULL \
-                 THEN 'varchar(' || c.character_maximum_length || ')' \
-               WHEN c.data_type = 'numeric' AND c.numeric_precision IS NOT NULL \
-                 THEN 'numeric(' || c.numeric_precision || ',' || c.numeric_scale || ')' \
-               ELSE c.data_type \
-             END AS column_type, \
+             COALESCE(( \
+               SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) \
+               FROM pg_catalog.pg_attribute a \
+               JOIN pg_catalog.pg_class cls ON cls.oid = a.attrelid \
+               JOIN pg_catalog.pg_namespace ns ON ns.oid = cls.relnamespace \
+               WHERE ns.nspname = c.table_schema AND cls.relname = c.table_name \
+                 AND a.attname = c.column_name AND a.attnum > 0 AND NOT a.attisdropped \
+               LIMIT 1 \
+             ), c.data_type) AS column_type, \
              c.is_nullable AS is_nullable, \
              CASE WHEN t.constraint_type = 'PRIMARY KEY' THEN 'PRI' ELSE '' END AS column_key, \
              c.column_default AS column_default \
@@ -346,6 +350,20 @@ pub(super) fn clone_script(
     }
 }
 
+pub(super) fn is_rename_supported(engine: EngineKind, kind: RelationKind) -> bool {
+    match (engine, kind) {
+        (EngineKind::Redis, _) => false,
+        (EngineKind::Sqlite, RelationKind::Table) => true,
+        (EngineKind::Sqlite, _) => false,
+        (EngineKind::Mysql, RelationKind::Table | RelationKind::View) => true,
+        (EngineKind::Mysql, _) => false,
+        (EngineKind::Postgres, RelationKind::Table | RelationKind::View | RelationKind::Sequence) => true,
+        (EngineKind::Postgres, _) => false,
+        (EngineKind::SqlServer, RelationKind::Table | RelationKind::View) => true,
+        (EngineKind::SqlServer, _) => false,
+    }
+}
+
 pub(super) fn rename_relation_script(
     engine: EngineKind,
     schema: &str,
@@ -353,12 +371,24 @@ pub(super) fn rename_relation_script(
     new_name: &str,
     kind: RelationKind,
 ) -> tablex_core::Result<String> {
+    if !is_rename_supported(engine, kind) {
+        let kind_str = match kind {
+            RelationKind::View => "views",
+            RelationKind::Trigger => "triggers",
+            RelationKind::Sequence => "sequences",
+            RelationKind::Function => "functions",
+            _ => "objects",
+        };
+        return Err(tablex_core::Error::msg(format!(
+            "{engine:?} does not support renaming {kind_str} directly"
+        )));
+    }
     let old = qualified_name(engine, schema, name)?;
     let new_ident = quote_ident(engine, new_name)?;
-    let word = if kind == RelationKind::View {
-        "VIEW"
-    } else {
-        "TABLE"
+    let word = match kind {
+        RelationKind::View => "VIEW",
+        RelationKind::Sequence => "SEQUENCE",
+        _ => "TABLE",
     };
     let sql = match engine {
         EngineKind::Postgres => format!("ALTER {word} {old} RENAME TO {new_ident};"),
@@ -367,17 +397,13 @@ pub(super) fn rename_relation_script(
             format!("RENAME TABLE {old} TO {new_qualified};")
         }
         EngineKind::Sqlite => {
-            if kind == RelationKind::View {
-                return Err(tablex_core::Error::msg(
-                    "SQLite does not support renaming views directly",
-                ));
-            }
             format!("ALTER TABLE {old} RENAME TO {new_ident};")
         }
         EngineKind::SqlServer => {
-            let path = format!("{schema}.{name}").replace('\'', "''");
+            let escaped_schema = schema.replace(']', "]]").replace('\'', "''");
+            let escaped_name = name.replace(']', "]]").replace('\'', "''");
             let to_lit = new_name.replace('\'', "''");
-            format!("EXEC sp_rename N'{path}', N'{to_lit}';")
+            format!("EXEC sp_rename N'[{escaped_schema}].[{escaped_name}]', N'{to_lit}', N'OBJECT';")
         }
         EngineKind::Redis => {
             return Err(tablex_core::Error::msg(
@@ -578,12 +604,7 @@ pub(super) fn ddl_text(result: &ResultSet) -> String {
 }
 
 pub(super) fn split_sql(script: &str) -> Vec<String> {
-    script
-        .split(';')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(|part| format!("{part};"))
-        .collect()
+    tablex_core::split_statements(script)
 }
 
 fn column_at(result: &ResultSet, names: &[&str], fallback: usize) -> usize {

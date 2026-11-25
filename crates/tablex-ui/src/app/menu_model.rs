@@ -100,6 +100,11 @@ pub(super) fn workspace_menu(
                 MenuNode::System(SystemItem::About),
                 MenuNode::Separator,
                 item("Settings…", Some(cmd(Key::Comma)), MenuAction::Settings),
+                item(
+                    "Keyboard Shortcuts…",
+                    Some(cmd_shift(Key::Slash)),
+                    MenuAction::Shortcuts,
+                ),
                 MenuNode::Separator,
                 MenuNode::System(SystemItem::Services),
                 MenuNode::Separator,
@@ -281,6 +286,11 @@ pub(super) fn workspace_menu(
                 ),
                 MenuNode::Separator,
                 item("Settings…", Some(cmd(Key::Comma)), MenuAction::Settings),
+                item(
+                    "Keyboard Shortcuts…",
+                    Some(cmd_shift(Key::Slash)),
+                    MenuAction::Shortcuts,
+                ),
                 item(
                     "Enter Full Screen",
                     Some(fullscreen_shortcut()),

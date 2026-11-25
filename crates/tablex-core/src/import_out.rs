@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::EngineKind;
 use crate::import_plan::{insert_sql, text_fallback, ColumnMapEntry, ImportAction, SourceRef};
+use crate::result::CellValue;
 use crate::{Error, Result, SourceKind};
 
 /// Formats a file target can create.
@@ -296,6 +297,46 @@ impl FileSink {
     }
 }
 
+pub fn excel_export(columns: &[String], rows: &[Vec<CellValue>]) -> Result<Vec<u8>> {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let sheet = book
+        .add_worksheet()
+        .set_name("data")
+        .map_err(|err| Error::msg(err.to_string()))?;
+    for (col_idx, name) in columns.iter().enumerate() {
+        sheet
+            .write_string(0, col_idx as u16, name)
+            .map_err(|err| Error::msg(err.to_string()))?;
+    }
+    for (row_idx, row) in rows.iter().enumerate() {
+        let r = (row_idx + 1) as u32;
+        for (col_idx, cell) in row.iter().enumerate() {
+            if col_idx >= columns.len() {
+                continue;
+            }
+            let c = col_idx as u16;
+            match cell {
+                CellValue::Text(text) => {
+                    let trimmed = text.trim();
+                    if let Ok(num) = trimmed.parse::<f64>() {
+                        if !trimmed.starts_with('0') || trimmed.len() == 1 || trimmed.starts_with("0.") {
+                            sheet
+                                .write_number(r, c, num)
+                                .map_err(|err| Error::msg(err.to_string()))?;
+                            continue;
+                        }
+                    }
+                    sheet
+                        .write_string(r, c, text)
+                        .map_err(|err| Error::msg(err.to_string()))?;
+                }
+                CellValue::Null => {}
+            }
+        }
+    }
+    book.save_to_buffer().map_err(|err| Error::msg(err.to_string()))
+}
+
 fn json_object(columns: &[String], row: &[Option<String>]) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     for (index, column) in columns.iter().enumerate() {
@@ -497,5 +538,25 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value.as_array().unwrap().len(), 2);
         assert!(value[1]["name"].is_null());
+    }
+
+    #[test]
+    fn test_excel_export_bytes() {
+        let cols = vec!["name".to_string(), "age".to_string(), "zip".to_string()];
+        let rows = vec![
+            vec![
+                CellValue::Text("Alice".into()),
+                CellValue::Text("30".into()),
+                CellValue::Text("01234".into()),
+            ],
+            vec![
+                CellValue::Text("Bob".into()),
+                CellValue::Null,
+                CellValue::Text("90210".into()),
+            ],
+        ];
+        let bytes = excel_export(&cols, &rows).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        assert!(bytes.len() > 100);
     }
 }

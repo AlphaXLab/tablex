@@ -7,18 +7,49 @@ cd "$ROOT"
 VERSION="${VERSION:?VERSION is required}"
 OUT_DIR="${OUT_DIR:-dist}"
 TARGET_DIR="${TARGET_DIR:-target}"
+CARGO_BIN_NAME="TableX"
 BIN_NAME="tablex"
 ARCH="x64"
 
 mkdir -p "$OUT_DIR"
-echo "==> building x86_64-unknown-linux-gnu"
-cargo build --release -p tablex --target x86_64-unknown-linux-gnu
+
+if [[ "$(uname)" != "Linux" ]] && command -v docker &>/dev/null; then
+  echo "==> Building Linux x86_64 binary via Docker..."
+  IMAGE_NAME="tablex-linux-build:temp"
+  CONTAINER_NAME="tablex-linux-runner-$$"
+
+  cleanup_docker() {
+    echo "==> Cleaning up Docker container and image..."
+    docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
+    docker rmi -f "$IMAGE_NAME" 2>/dev/null || true
+  }
+  trap cleanup_docker EXIT
+
+  docker build -t "$IMAGE_NAME" -f - . <<'EOF'
+FROM rust:bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libssl-dev libx11-dev libasound2-dev libudev-dev
+WORKDIR /build
+EOF
+
+  docker run --name "$CONTAINER_NAME" \
+    -v "$ROOT:/build" \
+    -e CARGO_TARGET_DIR=/build/target/docker-linux \
+    "$IMAGE_NAME" \
+    cargo build --release -p tablex
+
+  mkdir -p "$TARGET_DIR/x86_64-unknown-linux-gnu/release"
+  cp "$ROOT/target/docker-linux/release/$CARGO_BIN_NAME" "$TARGET_DIR/x86_64-unknown-linux-gnu/release/$CARGO_BIN_NAME"
+else
+  echo "==> building x86_64-unknown-linux-gnu"
+  cargo build --release -p tablex --target x86_64-unknown-linux-gnu
+fi
 
 STAGE="$OUT_DIR/TableX-${VERSION}-linux-${ARCH}"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/icons/hicolor"
 
-cp "$TARGET_DIR/x86_64-unknown-linux-gnu/release/$BIN_NAME" "$STAGE/bin/$BIN_NAME"
+cp "$TARGET_DIR/x86_64-unknown-linux-gnu/release/$CARGO_BIN_NAME" "$STAGE/bin/$BIN_NAME"
 chmod +x "$STAGE/bin/$BIN_NAME"
 
 # Desktop file with an absolute-friendly Exec name; packagers can rewrite Icon=.

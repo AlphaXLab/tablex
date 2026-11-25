@@ -53,6 +53,11 @@ pub trait DatabaseSession: Send + Sync {
     /// Run ad-hoc SQL. Row-producing statements are capped at `max_rows`.
     async fn execute(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome>;
 
+    /// Run ad-hoc SQL with session-level read-only enforcement where the engine supports it.
+    async fn execute_read_only(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        self.execute(sql, max_rows).await
+    }
+
     /// Ask the server to stop statements this session is running.
     ///
     /// Postgres cancels other `tablex` backends. MySQL issues `KILL QUERY`.

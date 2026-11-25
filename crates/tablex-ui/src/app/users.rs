@@ -832,13 +832,14 @@ impl TableXApp {
         self.start_script(
             super::ScriptBatch {
                 connection_id,
-                left: 0,
+                remaining: Default::default(),
                 failed: false,
                 message: String::new(),
                 schemas: Vec::new(),
                 toast: toast.into(),
                 deleted: Vec::new(),
                 refresh: Vec::new(),
+                rename_tabs: Vec::new(),
                 user_admin: true,
             },
             statements,

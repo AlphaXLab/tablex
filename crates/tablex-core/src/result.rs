@@ -61,6 +61,9 @@ impl StatementOutcome {
 pub enum RelationKind {
     Table,
     View,
+    Function,
+    Trigger,
+    Sequence,
     Other,
 }
 
@@ -71,6 +74,12 @@ impl RelationKind {
             Self::View
         } else if kind.contains("table") || kind == "r" || kind == "p" {
             Self::Table
+        } else if kind.contains("trigger") {
+            Self::Trigger
+        } else if kind.contains("sequence") || kind == "s" {
+            Self::Sequence
+        } else if kind.contains("function") || kind.contains("procedure") {
+            Self::Function
         } else {
             Self::Other
         }
@@ -80,6 +89,9 @@ impl RelationKind {
         match self {
             Self::Table => "table",
             Self::View => "view",
+            Self::Function => "function",
+            Self::Trigger => "trigger",
+            Self::Sequence => "sequence",
             Self::Other => "object",
         }
     }
@@ -121,5 +133,8 @@ mod tests {
         assert_eq!(RelationKind::parse("BASE TABLE"), RelationKind::Table);
         assert_eq!(RelationKind::parse("VIEW"), RelationKind::View);
         assert_eq!(RelationKind::parse("materialized view"), RelationKind::View);
+        assert_eq!(RelationKind::parse("trigger"), RelationKind::Trigger);
+        assert_eq!(RelationKind::parse("sequence"), RelationKind::Sequence);
+        assert_eq!(RelationKind::parse("function"), RelationKind::Function);
     }
 }

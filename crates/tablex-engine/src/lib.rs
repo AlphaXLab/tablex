@@ -142,6 +142,12 @@ enum Job {
         connection_id: Uuid,
         sql: String,
         max_rows: u64,
+        read_only: bool,
+    },
+    ExecuteTransaction {
+        request_id: u64,
+        connection_id: Uuid,
+        statements: Vec<String>,
     },
     PreviewCsv {
         request_id: u64,
@@ -285,6 +291,38 @@ impl EngineHandle {
             connection_id,
             sql: sql.into(),
             max_rows,
+            read_only: false,
+        });
+    }
+
+    pub fn execute_read_only(
+        &self,
+        request_id: u64,
+        connection_id: Uuid,
+        sql: impl Into<String>,
+        max_rows: u64,
+    ) {
+        self.send(Job::Execute {
+            request_id,
+            connection_id,
+            sql: sql.into(),
+            max_rows,
+            read_only: true,
+        });
+    }
+
+    /// Run `statements` sequentially inside a single database transaction.
+    /// Rolls back immediately on the first error; commits only if every statement succeeds.
+    pub fn execute_transaction(
+        &self,
+        request_id: u64,
+        connection_id: Uuid,
+        statements: Vec<String>,
+    ) {
+        self.send(Job::ExecuteTransaction {
+            request_id,
+            connection_id,
+            statements,
         });
     }
 
@@ -483,16 +521,62 @@ fn worker(
     let transactions: Arc<Mutex<HashMap<Uuid, Box<dyn ImportTxn>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     runtime.block_on(async move {
+        let mut conn_queues: HashMap<Uuid, UnboundedSender<Job>> = HashMap::new();
         while let Some(job) = rx.recv().await {
-            let sessions = Arc::clone(&sessions);
-            let events = Arc::clone(&events);
-            let cancels = Arc::clone(&cancels);
-            let transactions = Arc::clone(&transactions);
-            tokio::spawn(async move {
-                dispatch(job, sessions, events, cancels, transactions).await;
-            });
+            let serialized_conn = match &job {
+                Job::Execute { connection_id, .. }
+                | Job::ExecuteTransaction { connection_id, .. }
+                | Job::SetSchema { connection_id, .. }
+                | Job::Disconnect { connection_id } => Some(*connection_id),
+                _ => None,
+            };
+            let is_disconnect = matches!(job, Job::Disconnect { .. });
+
+            if let Some(conn_id) = serialized_conn {
+                let tx = conn_queues.entry(conn_id).or_insert_with(|| {
+                    let (q_tx, mut q_rx) = unbounded_channel::<Job>();
+                    let sessions = Arc::clone(&sessions);
+                    let events = Arc::clone(&events);
+                    let cancels = Arc::clone(&cancels);
+                    let transactions = Arc::clone(&transactions);
+                    tokio::spawn(async move {
+                        while let Some(queued_job) = q_rx.recv().await {
+                            dispatch(
+                                queued_job,
+                                Arc::clone(&sessions),
+                                Arc::clone(&events),
+                                Arc::clone(&cancels),
+                                Arc::clone(&transactions),
+                            )
+                            .await;
+                        }
+                    });
+                    q_tx
+                });
+                let _ = tx.send(job);
+                if is_disconnect {
+                    conn_queues.remove(&conn_id);
+                }
+            } else {
+                let sessions = Arc::clone(&sessions);
+                let events = Arc::clone(&events);
+                let cancels = Arc::clone(&cancels);
+                let transactions = Arc::clone(&transactions);
+                tokio::spawn(async move {
+                    dispatch(job, sessions, events, cancels, transactions).await;
+                });
+            }
         }
     });
+}
+
+/// Create a self-contained SQLite backup via `VACUUM INTO`, capturing all committed WAL frames.
+pub fn backup_sqlite_file(from: &std::path::Path, to: &std::path::Path) -> tablex_core::Result<u64> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| tablex_core::Error::msg(format!("runtime init failed: {err}")))?;
+    runtime.block_on(tablex_drivers::backup_sqlite(from, to))
 }
 
 pub fn schema_list_sql(engine: EngineKind) -> &'static str {
@@ -787,12 +871,37 @@ async fn dispatch(
             connection_id,
             sql,
             max_rows,
+            read_only,
         } => {
             let started = Instant::now();
             match lookup(&sessions, connection_id).await {
                 Ok(session) => {
-                    match run_execute(&transactions, session, connection_id, &sql, max_rows).await
+                    match run_execute(
+                        &transactions,
+                        session,
+                        connection_id,
+                        &sql,
+                        max_rows,
+                        read_only,
+                    )
+                    .await
                     {
+                        Ok(outcome) => push_query(&events, request_id, outcome, started),
+                        Err(err) => push_query_error(&events, request_id, err.to_string()),
+                    }
+                }
+                Err(message) => push_query_error(&events, request_id, message),
+            }
+        }
+        Job::ExecuteTransaction {
+            request_id,
+            connection_id,
+            statements,
+        } => {
+            let started = Instant::now();
+            match lookup(&sessions, connection_id).await {
+                Ok(session) => {
+                    match run_execute_transaction(session, &statements).await {
                         Ok(outcome) => push_query(&events, request_id, outcome, started),
                         Err(err) => push_query_error(&events, request_id, err.to_string()),
                     }
@@ -945,13 +1054,114 @@ async fn dispatch(
             }
             match lookup(&sessions, connection_id).await {
                 Ok(session) => {
+                    let mut txn: Option<Box<dyn ImportTxn>> = None;
                     for (index, statement) in statements.iter().enumerate() {
-                        if let Err(err) = session.execute(statement, 1).await {
-                            push_import_error(
-                                &events,
-                                request_id,
-                                format!("Statement {} failed: {err}", index + 1),
-                            );
+                        let uncommented = strip_sql_comments(statement);
+                        let first_word = uncommented
+                            .trim_start()
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .find(|w| !w.is_empty())
+                            .unwrap_or("");
+                        if first_word.eq_ignore_ascii_case("vacuum") {
+                            if let Some(mut open) = txn.take() {
+                                if let Err(err) = open.commit().await {
+                                    push_import_error(
+                                        &events,
+                                        request_id,
+                                        format!("Statement {} failed: {err}", index + 1),
+                                    );
+                                    return;
+                                }
+                            }
+                            if let Err(err) = session.execute(statement, 1).await {
+                                push_import_error(
+                                    &events,
+                                    request_id,
+                                    format!("Statement {} failed: {err}", index + 1),
+                                );
+                                return;
+                            }
+                            continue;
+                        }
+                        match transaction_op(statement) {
+                            Some(TxOp::Begin) => {
+                                if txn.is_none() {
+                                    let mut opened = match session.begin().await {
+                                        Ok(t) => t,
+                                        Err(err) => {
+                                            push_import_error(&events, request_id, err.to_string());
+                                            return;
+                                        }
+                                    };
+                                    if let Some(prelude) = session.connection_prelude() {
+                                        if let Err(err) = opened.execute(&prelude, 1).await {
+                                            let _ = opened.rollback().await;
+                                            push_import_error(&events, request_id, err.to_string());
+                                            return;
+                                        }
+                                    }
+                                    txn = Some(opened);
+                                }
+                            }
+                            Some(TxOp::Commit) => {
+                                if let Some(mut open) = txn.take() {
+                                    if let Err(err) = open.commit().await {
+                                        push_import_error(
+                                            &events,
+                                            request_id,
+                                            format!("Statement {} failed: {err}", index + 1),
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            Some(TxOp::Rollback) => {
+                                if let Some(mut open) = txn.take() {
+                                    if let Err(err) = open.rollback().await {
+                                        push_import_error(
+                                            &events,
+                                            request_id,
+                                            format!("Statement {} failed: {err}", index + 1),
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            None => {
+                                if txn.is_none() {
+                                    let mut opened = match session.begin().await {
+                                        Ok(t) => t,
+                                        Err(err) => {
+                                            push_import_error(&events, request_id, err.to_string());
+                                            return;
+                                        }
+                                    };
+                                    if let Some(prelude) = session.connection_prelude() {
+                                        if let Err(err) = opened.execute(&prelude, 1).await {
+                                            let _ = opened.rollback().await;
+                                            push_import_error(&events, request_id, err.to_string());
+                                            return;
+                                        }
+                                    }
+                                    txn = Some(opened);
+                                }
+                                if let Err(err) = txn.as_mut().unwrap().execute(statement, 1).await {
+                                    if let Some(mut open) = txn.take() {
+                                        let _ = open.rollback().await;
+                                    }
+                                    push_import_error(
+                                        &events,
+                                        request_id,
+                                        format!("Statement {} failed: {err}", index + 1),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(mut open) = txn.take() {
+                        if let Err(err) = open.commit().await {
+                            push_import_error(&events, request_id, err.to_string());
                             return;
                         }
                     }
@@ -1063,9 +1273,67 @@ enum TxOp {
     Rollback,
 }
 
+/// Strip `--` line comments and `/* ... */` block comments outside quotes.
+fn strip_sql_comments(sql: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    let mut out = String::with_capacity(sql.len());
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\'' || ch == '"' || ch == '`' {
+            let quote = ch;
+            out.push(ch);
+            i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                out.push(c);
+                i += 1;
+                if c == quote {
+                    if chars.get(i) == Some(&quote) {
+                        out.push(quote);
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '-' && chars.get(i + 1) == Some(&'-') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            let mut depth = 1;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
 /// A statement that only controls a transaction, such as `BEGIN` or `COMMIT`.
 fn transaction_op(sql: &str) -> Option<TxOp> {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let cleaned = strip_sql_comments(sql);
+    let trimmed = cleaned.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() || trimmed.contains(';') {
         return None;
     }
@@ -1090,6 +1358,36 @@ fn transaction_op(sql: &str) -> Option<TxOp> {
     }
 }
 
+async fn run_execute_transaction(
+    session: Arc<dyn DatabaseSession>,
+    statements: &[String],
+) -> tablex_core::Result<StatementOutcome> {
+    if statements.is_empty() {
+        return Ok(StatementOutcome::from_parts(None, 0));
+    }
+    let mut txn = session.begin().await?;
+    if let Some(prelude) = session.connection_prelude() {
+        if let Err(err) = txn.execute(&prelude, 1).await {
+            let _ = txn.rollback().await;
+            return Err(err);
+        }
+    }
+    let mut total_rows: u64 = 0;
+    for sql in statements {
+        match txn.execute(sql, 1).await {
+            Ok(outcome) => {
+                total_rows = total_rows.saturating_add(outcome.rows_affected);
+            }
+            Err(err) => {
+                let _ = txn.rollback().await;
+                return Err(err);
+            }
+        }
+    }
+    txn.commit().await?;
+    Ok(StatementOutcome::from_parts(None, total_rows))
+}
+
 /// Run one statement. Transaction control stays on the connection `begin` opened
 /// so a later `COMMIT` applies to the statements in between.
 async fn run_execute(
@@ -1098,7 +1396,11 @@ async fn run_execute(
     connection_id: Uuid,
     sql: &str,
     max_rows: u64,
+    read_only: bool,
 ) -> tablex_core::Result<StatementOutcome> {
+    if read_only {
+        return session.execute_read_only(sql, max_rows).await;
+    }
     match transaction_op(sql) {
         Some(TxOp::Begin) => {
             let already = transactions
@@ -1388,6 +1690,156 @@ mod tests {
             outcome.result.unwrap().rows,
             vec![vec![CellValue::Text("from-sql".into())]]
         );
+    }
+
+    #[test]
+    fn concurrent_begin_dml_commit_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            ConnectionConfig::sqlite("tx-burst", dir.path().join("burst.db").display().to_string());
+        config.create_if_missing = true;
+        let id = config.id;
+        let engine = EngineHandle::spawn();
+        engine.connect(config);
+        let _ = wait_until(
+            &engine,
+            Duration::from_secs(20),
+            |event| matches!(event, EngineEvent::Connected { connection_id, .. } if *connection_id == id),
+        );
+
+        engine.execute(1, id, "CREATE TABLE burst (id INTEGER PRIMARY KEY, v TEXT)", 1);
+        let _ = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::QueryFinished { request_id: 1, .. }),
+        );
+
+        // Fire BEGIN, 10 INSERTs, and COMMIT back-to-back WITHOUT waiting between them.
+        engine.execute(10, id, "BEGIN", 1);
+        for i in 1..=10u64 {
+            engine.execute(
+                10 + i,
+                id,
+                format!("INSERT INTO burst (id, v) VALUES ({i}, 'row-{i}')"),
+                1,
+            );
+        }
+        engine.execute(21, id, "COMMIT", 1);
+        let _ = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::QueryFinished { request_id: 21, .. }),
+        );
+
+        engine.execute(22, id, "SELECT COUNT(*) FROM burst", 10);
+        let finished = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::QueryFinished { request_id: 22, .. }),
+        );
+        let EngineEvent::QueryFinished { outcome, .. } = finished else {
+            unreachable!();
+        };
+        assert_eq!(
+            outcome.result.unwrap().rows,
+            vec![vec![CellValue::Text("10".into())]]
+        );
+    }
+
+    #[test]
+    fn execute_transaction_is_atomic_and_rolls_back_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            ConnectionConfig::sqlite("tx-atomic", dir.path().join("atomic.db").display().to_string());
+        config.create_if_missing = true;
+        let id = config.id;
+        let engine = EngineHandle::spawn();
+        engine.connect(config);
+        let _ = wait_until(
+            &engine,
+            Duration::from_secs(20),
+            |event| matches!(event, EngineEvent::Connected { connection_id, .. } if *connection_id == id),
+        );
+
+        engine.execute(1, id, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)", 1);
+        let _ = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::QueryFinished { request_id: 1, .. }),
+        );
+
+        // Second statement violates PRIMARY KEY -> entire batch must roll back.
+        engine.execute_transaction(
+            2,
+            id,
+            vec![
+                "INSERT INTO items (id, name) VALUES (1, 'first')".into(),
+                "INSERT INTO items (id, name) VALUES (1, 'duplicate')".into(),
+                "INSERT INTO items (id, name) VALUES (2, 'third')".into(),
+            ],
+        );
+        let _ = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::QueryFailed { request_id: 2, .. }),
+        );
+
+        engine.execute(3, id, "SELECT COUNT(*) FROM items", 10);
+        let finished = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::QueryFinished { request_id: 3, .. }),
+        );
+        let EngineEvent::QueryFinished { outcome, .. } = finished else {
+            unreachable!();
+        };
+        assert_eq!(
+            outcome.result.unwrap().rows,
+            vec![vec![CellValue::Text("0".into())]]
+        );
+
+        // Valid batch commits all rows atomically.
+        engine.execute_transaction(
+            4,
+            id,
+            vec![
+                "INSERT INTO items (id, name) VALUES (1, 'a')".into(),
+                "INSERT INTO items (id, name) VALUES (2, 'b')".into(),
+            ],
+        );
+        let _ = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::QueryFinished { request_id: 4, .. }),
+        );
+
+        engine.execute(5, id, "SELECT COUNT(*) FROM items", 10);
+        let finished = wait_until(
+            &engine,
+            Duration::from_secs(10),
+            |event| matches!(event, EngineEvent::QueryFinished { request_id: 5, .. }),
+        );
+        let EngineEvent::QueryFinished { outcome, .. } = finished else {
+            unreachable!();
+        };
+        assert_eq!(
+            outcome.result.unwrap().rows,
+            vec![vec![CellValue::Text("2".into())]]
+        );
+    }
+
+    #[test]
+    fn strip_sql_comments_and_transaction_op_ignore_leading_comments() {
+        assert!(matches!(transaction_op("/* c */ COMMIT"), Some(TxOp::Commit)));
+        assert!(matches!(transaction_op("-- note\nBEGIN;"), Some(TxOp::Begin)));
+        assert!(matches!(transaction_op("/* a */ ROLLBACK /* b */"), Some(TxOp::Rollback)));
+        let uncommented = strip_sql_comments("-- vacuum\nINSERT INTO t VALUES (1)");
+        let first = uncommented
+            .trim_start()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .find(|w| !w.is_empty())
+            .unwrap_or("");
+        assert_eq!(first, "INSERT");
     }
 
     #[test]

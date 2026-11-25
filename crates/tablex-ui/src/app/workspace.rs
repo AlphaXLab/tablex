@@ -491,6 +491,8 @@ impl TableXApp {
         let mut kind_tables = self.kind_tables;
         let mut kind_views = self.kind_views;
         let mut kind_functions = self.kind_functions;
+        let mut kind_triggers = self.kind_triggers;
+        let mut kind_sequences = self.kind_sequences;
         let mut nav_up = false;
         let mut nav_down = false;
         let mut nav_enter = false;
@@ -534,11 +536,15 @@ impl TableXApp {
                     ui.checkbox(&mut kind_tables, "Tables");
                     ui.checkbox(&mut kind_views, "Views");
                     ui.checkbox(&mut kind_functions, "Functions");
+                    ui.checkbox(&mut kind_triggers, "Triggers");
+                    ui.checkbox(&mut kind_sequences, "Sequences");
                 });
         });
         self.kind_tables = kind_tables;
         self.kind_views = kind_views;
         self.kind_functions = kind_functions;
+        self.kind_triggers = kind_triggers;
+        self.kind_sequences = kind_sequences;
         let mut searching = search_response
             .as_ref()
             .is_some_and(|response| grab_search || response.has_focus());
@@ -596,6 +602,8 @@ impl TableXApp {
         let mut tables_open = self.show_tables;
         let mut views_open = self.show_views;
         let mut functions_open = self.show_functions;
+        let mut triggers_open = self.show_triggers;
+        let mut sequences_open = self.show_sequences;
         let mut collapsed = self.collapsed_item_groups.clone();
         let read_only = self.read_only;
         let mut menu_action = ItemAction::None;
@@ -645,6 +653,8 @@ impl TableXApp {
                     let show_system = self.show_system_schemas;
                     let mut tables = Vec::new();
                     let mut views = Vec::new();
+                    let mut triggers = Vec::new();
+                    let mut sequences = Vec::new();
                     let mut shown_schemas = std::collections::HashSet::new();
                     for schema in &snapshot {
                         if !schema_row_visible(engine, &schema.name, show_system, focus.as_deref())
@@ -667,10 +677,11 @@ impl TableXApp {
                                     }
                                     shown_schemas.insert(schema.name.clone());
                                     let row = (schema.name.clone(), relation.name.clone());
-                                    if relation.kind == RelationKind::View {
-                                        views.push(row);
-                                    } else {
-                                        tables.push(row);
+                                    match relation.kind {
+                                        RelationKind::View => views.push(row),
+                                        RelationKind::Trigger => triggers.push(row),
+                                        RelationKind::Sequence => sequences.push(row),
+                                        _ => tables.push(row),
                                     }
                                 }
                             }
@@ -697,6 +708,12 @@ impl TableXApp {
                     views.sort_by_key(|(schema, name)| {
                         super::scripts::pin_order(schema, name, &pins)
                     });
+                    triggers.sort_by_key(|(schema, name)| {
+                        super::scripts::pin_order(schema, name, &pins)
+                    });
+                    sequences.sort_by_key(|(schema, name)| {
+                        super::scripts::pin_order(schema, name, &pins)
+                    });
                     let tables: Vec<_> = tables
                         .into_iter()
                         .map(|(schema, name)| {
@@ -705,6 +722,20 @@ impl TableXApp {
                         })
                         .collect();
                     let views: Vec<_> = views
+                        .into_iter()
+                        .map(|(schema, name)| {
+                            let label = relation_label(&schema, &name, qualify);
+                            (schema, name, label)
+                        })
+                        .collect();
+                    let triggers: Vec<_> = triggers
+                        .into_iter()
+                        .map(|(schema, name)| {
+                            let label = relation_label(&schema, &name, qualify);
+                            (schema, name, label)
+                        })
+                        .collect();
+                    let sequences: Vec<_> = sequences
                         .into_iter()
                         .map(|(schema, name)| {
                             let label = relation_label(&schema, &name, qualify);
@@ -724,6 +755,20 @@ impl TableXApp {
                             schema: schema.clone(),
                             name: name.clone(),
                             kind: RelationKind::View,
+                        });
+                    }
+                    for (schema, name, _) in &triggers {
+                        order.push(super::SidebarItem {
+                            schema: schema.clone(),
+                            name: name.clone(),
+                            kind: RelationKind::Trigger,
+                        });
+                    }
+                    for (schema, name, _) in &sequences {
+                        order.push(super::SidebarItem {
+                            schema: schema.clone(),
+                            name: name.clone(),
+                            kind: RelationKind::Sequence,
                         });
                     }
                     // The highlighted row follows the active table tab. A multi-select
@@ -763,6 +808,8 @@ impl TableXApp {
                     let show_functions = self.kind_functions;
                     let show_tables = self.kind_tables;
                     let show_views = self.kind_views;
+                    let show_triggers = self.kind_triggers;
+                    let show_sequences = self.kind_sequences;
                     egui::ScrollArea::vertical()
                         .id_salt(("items", *connection_id))
                         .auto_shrink([false, false])
@@ -882,6 +929,86 @@ impl TableXApp {
                                     }
                                 }
                             }
+                            if show_triggers {
+                                triggers_open = widgets::section_header(
+                                    ui,
+                                    ui.scope_id().with("triggers"),
+                                    "Triggers",
+                                    Icon::Play,
+                                    triggers_open,
+                                );
+                                if triggers_open {
+                                    if triggers.is_empty() {
+                                        tree_child_faint(ui, "No triggers", pal, 1);
+                                    }
+                                    for (schema, name, label) in &triggers {
+                                        let keyboard_on =
+                                            searching && nav_rows.len() == self.item_nav;
+                                        paint_relation(
+                                            ui,
+                                            schema,
+                                            name,
+                                            label,
+                                            RelationKind::Trigger,
+                                            Icon::Play,
+                                            &active,
+                                            &pins,
+                                            &order,
+                                            engine,
+                                            read_only,
+                                            &mut selection,
+                                            &mut anchor,
+                                            &mut open_relation,
+                                            &mut menu_action,
+                                            1,
+                                            searching,
+                                            keyboard_on,
+                                            keyboard_on && self.item_nav_follow,
+                                        );
+                                        nav_rows.push((schema.clone(), name.clone()));
+                                    }
+                                }
+                            }
+                            if show_sequences {
+                                sequences_open = widgets::section_header(
+                                    ui,
+                                    ui.scope_id().with("sequences"),
+                                    "Sequences",
+                                    Icon::ListArrow,
+                                    sequences_open,
+                                );
+                                if sequences_open {
+                                    if sequences.is_empty() {
+                                        tree_child_faint(ui, "No sequences", pal, 1);
+                                    }
+                                    for (schema, name, label) in &sequences {
+                                        let keyboard_on =
+                                            searching && nav_rows.len() == self.item_nav;
+                                        paint_relation(
+                                            ui,
+                                            schema,
+                                            name,
+                                            label,
+                                            RelationKind::Sequence,
+                                            Icon::ListArrow,
+                                            &active,
+                                            &pins,
+                                            &order,
+                                            engine,
+                                            read_only,
+                                            &mut selection,
+                                            &mut anchor,
+                                            &mut open_relation,
+                                            &mut menu_action,
+                                            1,
+                                            searching,
+                                            keyboard_on,
+                                            keyboard_on && self.item_nav_follow,
+                                        );
+                                        nav_rows.push((schema.clone(), name.clone()));
+                                    }
+                                }
+                            }
                             for schema in &snapshot {
                                 if !schema_row_visible(
                                     engine,
@@ -980,6 +1107,8 @@ impl TableXApp {
         self.show_tables = tables_open;
         self.show_views = views_open;
         self.show_functions = functions_open;
+        self.show_triggers = triggers_open;
+        self.show_sequences = sequences_open;
         self.collapsed_item_groups = collapsed;
         if matches!(live, Some(ItemLive::Connected)) {
             self.sidebar_selected = selection;
@@ -993,8 +1122,27 @@ impl TableXApp {
             for schema in load {
                 self.load_schema(id, &schema);
             }
-            if let Some((schema, table)) = open_relation {
-                self.open_table(id, &schema, &table);
+            if let Some((schema, name)) = open_relation {
+                let kind = self.sidebar_selected.first().map(|i| i.kind).unwrap_or(RelationKind::Table);
+                match kind {
+                    RelationKind::Trigger => {
+                        if let Some(engine) = engine {
+                            let sql = table_sql::trigger_def_sql(engine, &schema, &name).unwrap_or_else(|| {
+                                format!("-- Trigger {schema}.{name}")
+                            });
+                            self.open_query(id, &format!("Trigger {name}"), &sql);
+                        }
+                    }
+                    RelationKind::Sequence => {
+                        if let Some(engine) = engine {
+                            let sql = table_sql::sequence_list_sql(engine, &schema).unwrap_or_else(|| {
+                                format!("-- Sequence {schema}.{name}")
+                            });
+                            self.open_query(id, &format!("Sequence {name}"), &sql);
+                        }
+                    }
+                    _ => self.open_table(id, &schema, &name),
+                }
             }
             self.apply_item_action(id, menu_action);
         }
@@ -1028,6 +1176,8 @@ impl TableXApp {
             CreateKind::Table => "New Table",
             CreateKind::View => "New View",
             CreateKind::Function => "New Function",
+            CreateKind::Database => "New Database",
+            CreateKind::Schema => "New Schema",
         };
         self.open_query(id, title, &sql);
     }
@@ -1157,6 +1307,12 @@ impl TableXApp {
                                         picked = Some(name.clone());
                                     }
                                 }
+                                if engine.is_some_and(|e| e.is_sql() && e != EngineKind::Sqlite) {
+                                    overflow_separator(ui);
+                                    if menu_row(ui, "+ New Schema / Database…", true) {
+                                        new_item = NewItem::Schema;
+                                    }
+                                }
                             });
                         if show_system_toggle {
                             overflow_separator(ui);
@@ -1189,6 +1345,15 @@ impl TableXApp {
                     }
                     if menu_row(ui, "Function/Procedure", functions_on) {
                         new_item = NewItem::Function;
+                    }
+                    if engine.is_some_and(|e| e.is_sql() && e != EngineKind::Sqlite) {
+                        overflow_separator(ui);
+                        if menu_row(ui, "Database", true) {
+                            new_item = NewItem::Database;
+                        }
+                        if menu_row(ui, "Schema", true) {
+                            new_item = NewItem::Schema;
+                        }
                     }
                     overflow_separator(ui);
                     if menu_row(ui, "New Group", true) {
@@ -1227,6 +1392,8 @@ impl TableXApp {
             NewItem::Table => self.open_create(CreateKind::Table),
             NewItem::View => self.open_create(CreateKind::View),
             NewItem::Function => self.open_create(CreateKind::Function),
+            NewItem::Database => self.open_create(CreateKind::Database),
+            NewItem::Schema => self.open_create(CreateKind::Schema),
         }
     }
 
@@ -1396,17 +1563,31 @@ impl TableXApp {
     fn queries_tab(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.visuals().dark_mode);
         let mut create = false;
-        if ui
-            .add(egui::Button::new(
-                egui::RichText::new("New query").size(12.5),
-            ))
-            .clicked()
-        {
-            create = true;
-        }
+        let mut save_snippet = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(
+                    egui::RichText::new("New query").size(12.5),
+                ))
+                .clicked()
+            {
+                create = true;
+            }
+            if ui
+                .add(egui::Button::new(
+                    egui::RichText::new("+ Save snippet").size(12.5),
+                ))
+                .clicked()
+            {
+                save_snippet = true;
+            }
+        });
         ui.add_space(6.0);
         let mut focus = None;
         let mut close = None;
+        let mut open_snippet = None;
+        let mut delete_snippet = None;
+
         egui::ScrollArea::vertical()
             .id_salt("query-tabs")
             .auto_shrink([false, false])
@@ -1418,6 +1599,8 @@ impl TableXApp {
                     .filter(|(_, tab)| tab.kind == TabKind::Query)
                     .map(|(index, tab)| (index, tab.title.clone(), tab.loading))
                     .collect();
+
+                ui.label(widgets::faint("OPEN TABS", pal));
                 if queries.is_empty() {
                     ui.label(widgets::faint("No query tabs yet.", pal));
                 }
@@ -1458,9 +1641,84 @@ impl TableXApp {
                         }
                     });
                 }
+
+                ui.add_space(10.0);
+                ui.label(widgets::faint("SAVED SNIPPETS", pal));
+                let snippets = self.store.saved_queries().to_vec();
+                if snippets.is_empty() {
+                    ui.label(widgets::faint("No saved snippets yet.", pal));
+                }
+                for snippet in snippets {
+                    let snippet_id = snippet.id;
+                    let snippet_title = snippet.title.clone();
+                    let snippet_sql = snippet.sql.clone();
+                    ui.horizontal(|ui| {
+                        let text_w = (ui.available_width() - 22.0).max(40.0);
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(text_w, 22.0), Sense::click());
+                        if response.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::ZERO, pal.hover);
+                        }
+                        let mut painter = ui.painter().clone();
+                        painter.shrink_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0)));
+                        painter.text(
+                            rect.left_center() + egui::vec2(4.0, 0.0),
+                            Align2::LEFT_CENTER,
+                            &snippet_title,
+                            theme::ui(12.5),
+                            pal.text,
+                        );
+                        if response.clicked() {
+                            open_snippet = Some((snippet_title.clone(), snippet_sql));
+                        }
+                        if widgets::icon_button(ui, Icon::Close, "Delete snippet", false, 18.0)
+                            .clicked()
+                        {
+                            delete_snippet = Some(snippet_id);
+                        }
+                    });
+                }
             });
+
         if create {
             self.new_query();
+        }
+        if save_snippet {
+            let (title, sql) = if let Some(tab) = self.tabs.get(self.active_tab) {
+                if !tab.sql.trim().is_empty() {
+                    let first = tab
+                        .sql
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("Query");
+                    let truncated: String = first.chars().take(30).collect();
+                    (truncated, tab.sql.clone())
+                } else {
+                    ("New Snippet".to_string(), "-- Write SQL here\n".to_string())
+                }
+            } else {
+                ("New Snippet".to_string(), "-- Write SQL here\n".to_string())
+            };
+            self.store.add_saved_query(title, sql);
+            let _ = self.store.save();
+            self.push_toast("Saved query snippet.");
+        }
+        if let Some((title, sql)) = open_snippet {
+            if let Some(id) = self.focus_id().filter(|id| self.is_connected(*id)) {
+                self.open_query(id, &title, &sql);
+            } else {
+                self.new_query();
+                if let Some(tab) = self.tabs.last_mut() {
+                    tab.sql = sql;
+                    tab.title = title;
+                }
+            }
+        }
+        if let Some(id) = delete_snippet {
+            self.store.remove_saved_query(id);
+            let _ = self.store.save();
+            self.push_toast("Deleted query snippet.");
         }
         if let Some(index) = focus {
             self.active_tab = index;
@@ -1481,6 +1739,19 @@ impl TableXApp {
             .rev()
             .map(|entry| (entry.at.clone(), entry.sql.clone(), entry.failed))
             .collect();
+        let mut clear_history = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !entries.is_empty(),
+                    egui::Button::new(egui::RichText::new("Clear history").size(12.5)),
+                )
+                .clicked()
+            {
+                clear_history = true;
+            }
+        });
+        ui.add_space(4.0);
         let mut open_sql = None;
         egui::ScrollArea::vertical()
             .id_salt("history")
@@ -1515,6 +1786,12 @@ impl TableXApp {
                     response.on_hover_text(first);
                 }
             });
+        if clear_history {
+            self.console.clear();
+            self.store.clear_history();
+            let _ = self.store.save();
+            self.push_toast("Query history cleared.");
+        }
         if let Some(sql) = open_sql {
             if let Some(id) = self.focus_id().filter(|id| self.is_connected(*id)) {
                 self.open_query(id, "History", &sql);
@@ -2021,11 +2298,26 @@ impl TableXApp {
                     column: action.name,
                     text: action.draft,
                     json_editor: true,
+                    hex_view: false,
                 });
             }
             ValueMenuEntry::Copy => {
                 ui.ctx().copy_text(action.copy);
                 self.push_toast("Copied.");
+            }
+            ValueMenuEntry::Paste => {
+                let clipboard_text = super::edit_actions::read_clipboard(ui.ctx());
+                if let Some(text) = clipboard_text {
+                    let clean = if text.ends_with('\n') && !text[..text.len() - 1].contains('\n') {
+                        text.trim_end_matches('\r').trim_end_matches('\n').to_string()
+                    } else {
+                        text
+                    };
+                    self.write_rows(index, rows, &action.name, table_sql::PendingValue::Text(clean));
+                    self.push_toast("Pasted into cell.");
+                } else {
+                    self.push_toast("Clipboard is empty.");
+                }
             }
             ValueMenuEntry::OpenEditor => {
                 self.field_editor = Some(super::FieldEditor {
@@ -2034,6 +2326,7 @@ impl TableXApp {
                     column: action.name,
                     text: action.draft,
                     json_editor: false,
+                    hex_view: false,
                 });
             }
             ValueMenuEntry::FollowForeignKey => {}
@@ -2098,6 +2391,7 @@ impl TableXApp {
                         column,
                         text: action.text,
                         json_editor,
+                        hex_view: false,
                     });
                 }
             }
@@ -2105,15 +2399,32 @@ impl TableXApp {
                 ui.ctx().copy_text(action.copy_text);
                 self.push_toast("Copied.");
             }
+            ValueMenuEntry::Paste => {
+                let clipboard_text = super::edit_actions::read_clipboard(ui.ctx());
+                if let Some(text) = clipboard_text {
+                    let clean = if text.ends_with('\n') && !text[..text.len() - 1].contains('\n') {
+                        text.trim_end_matches('\r').trim_end_matches('\n').to_string()
+                    } else {
+                        text
+                    };
+                    self.write_cell(tab_id, action.row, action.column, table_sql::PendingValue::Text(clean));
+                    self.push_toast("Pasted into cell.");
+                } else {
+                    self.push_toast("Clipboard is empty.");
+                }
+            }
             ValueMenuEntry::FollowForeignKey => {
                 let tab_info = self.tabs.iter().find(|t| t.id == tab_id).map(|t| {
-                    (
-                        t.connection_id,
-                        t.schema.clone(),
-                        t.column_meta
-                            .values()
-                            .find_map(|m| m.foreign_key.clone()),
-                    )
+                    let col_name = t
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.columns.get(action.column))
+                        .map(|c| c.name.as_str());
+                    let fk = col_name
+                        .and_then(|name| t.column_meta.get(name))
+                        .and_then(|m| m.foreign_key.clone())
+                        .or_else(|| t.column_meta.values().find_map(|m| m.foreign_key.clone()));
+                    (t.connection_id, t.schema.clone(), fk)
                 });
                 if let Some((Some(conn_id), schema, Some(fk_str))) = tab_info {
                     // fk_str is e.g. "users(id)" or "other_schema.users(id)"
@@ -2130,7 +2441,7 @@ impl TableXApp {
                             self.open_table(conn_id, &target_schema, &target_table);
                             // Apply filter on the opened table tab
                             if let Some(active_idx) = self.active_table_index() {
-                                self.tabs[active_idx].filters = vec![
+                                let fk_filters = vec![
                                     table_sql::RowFilter {
                                         on: true,
                                         column: target_col.to_string(),
@@ -2138,6 +2449,9 @@ impl TableXApp {
                                         value: cell_val.to_string(),
                                     }
                                 ];
+                                self.tabs[active_idx].filters = fk_filters.clone();
+                                self.tabs[active_idx].applied_filters = fk_filters;
+                                self.tabs[active_idx].offset = 0;
                                 self.tabs[active_idx].filters_open = true;
                                 self.reload_table(active_idx);
                                 self.push_toast(format!("Jumped to {target_table} where {target_col} = {cell_val}"));
@@ -2439,37 +2753,131 @@ impl TableXApp {
         let Some(editor) = self.field_editor.clone() else {
             return;
         };
+        let pal = theme::palette(ctx.theme() == egui::Theme::Dark);
         let mut text = editor.text.clone();
         let editor_key = (editor.tab_id, editor.column.clone());
         let mut apply = false;
         let mut close = false;
         let editable = !self.read_only;
         let title = if editor.json_editor {
-            format!("JSON {}", editor.column)
+            format!("JSON Viewer & Editor — {}", editor.column)
         } else {
-            format!("Edit {}", editor.column)
+            format!("Content Viewer & Editor — {}", editor.column)
         };
         egui::Window::new(title)
             .id(egui::Id::unique("field-editor"))
             .collapsible(false)
             .resizable(true)
-            .default_width(440.0)
-            .min_width(360.0)
-            .max_width(720.0)
+            .default_width(580.0)
+            .min_width(400.0)
+            .max_width(960.0)
+            .default_height(440.0)
+            .min_height(320.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
             .title_frame(theme::sheet_title_frame(ctx))
             .show(ctx, |ui| {
-                let id = ui.make_persistent_id(("field-editor-body", editor_key.0, &editor_key.1));
-                let punched = crate::edit_keys::punch(ui.ctx(), id, &mut text);
-                let response = ui.add(
-                    egui::TextEdit::multiline(&mut text)
-                        .id(id)
-                        .desired_rows(12)
-                        .desired_width(420.0)
-                        .font(theme::mono(13.0))
-                        .interactive(editable),
-                );
-                crate::edit_keys::finish(ui.ctx(), id, response.has_focus(), punched);
+                let mut switch_hex = None;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui.selectable_label(!editor.hex_view, "Text / JSON").clicked() {
+                        switch_hex = Some(false);
+                    }
+                    if ui.selectable_label(editor.hex_view, "Hex Dump").clicked() {
+                        switch_hex = Some(true);
+                    }
+                    ui.separator();
+                    if !editor.hex_view {
+                        if ui.button("Format JSON").clicked() {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                                if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                                    text = pretty;
+                                }
+                            }
+                        }
+                        if ui.button("Minify JSON").clicked() {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                                if let Ok(compact) = serde_json::to_string(&val) {
+                                    text = compact;
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Copy").clicked() {
+                        if editor.hex_view {
+                            let raw = decode_hex_dump_bytes(&text);
+                            ui.ctx().copy_text(format_hex_dump(&raw));
+                        } else {
+                            ui.ctx().copy_text(text.clone());
+                        }
+                    }
+                    if !editor.hex_view {
+                        let is_json = serde_json::from_str::<serde_json::Value>(&text).is_ok();
+                        if is_json && !text.trim().is_empty() {
+                            ui.label(
+                                egui::RichText::new("✓ Valid JSON")
+                                    .color(theme::hex(0x2e7d32))
+                                    .size(11.5),
+                            );
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} chars · {} bytes",
+                                text.chars().count(),
+                                text.len()
+                            ))
+                            .color(pal.text_muted)
+                            .size(11.5),
+                        );
+                    });
+                });
+                if let Some(h) = switch_hex {
+                    if let Some(slot) = &mut self.field_editor {
+                        slot.hex_view = h;
+                    }
+                }
+                ui.add_space(4.0);
+
+                if editor.hex_view {
+                    let raw = decode_hex_dump_bytes(&text);
+                    let hex_string = format_hex_dump(&raw);
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut hex_string.as_str())
+                                    .desired_width(ui.available_width())
+                                    .font(theme::mono(12.5))
+                                    .interactive(false),
+                            );
+                        });
+                } else {
+                    let is_image = text.starts_with("data:image/")
+                        || (text.starts_with("http")
+                            && (text.ends_with(".png")
+                                || text.ends_with(".jpg")
+                                || text.ends_with(".svg")
+                                || text.ends_with(".webp")));
+                    if is_image {
+                        ui.collapsing("🖼 Image Preview", |ui| {
+                            ui.add(egui::Image::new(&text).max_height(200.0));
+                        });
+                        ui.add_space(4.0);
+                    }
+
+                    let id = ui.make_persistent_id(("field-editor-body", editor_key.0, &editor_key.1));
+                    let punched = crate::edit_keys::punch(ui.ctx(), id, &mut text);
+                    let response = ui.add(
+                        egui::TextEdit::multiline(&mut text)
+                            .id(id)
+                            .desired_rows(16)
+                            .desired_width(ui.available_width())
+                            .font(theme::mono(13.0))
+                            .interactive(editable),
+                    );
+                    crate::edit_keys::finish(ui.ctx(), id, response.has_focus(), punched);
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
@@ -2641,8 +3049,15 @@ impl TableXApp {
             let tab_w = tabs_w / count;
             for index in 0..self.tabs.len() {
                 let selected = index == self.active_tab;
+                let env = self.tabs[index]
+                    .connection_id
+                    .and_then(|id| self.store.get(id))
+                    .map(|c| c.environment)
+                    .unwrap_or(tablex_core::Environment::Local);
                 let title = if self.tabs[index].loading {
                     format!("{} …", self.tabs[index].title)
+                } else if env == tablex_core::Environment::Production {
+                    format!("[PROD] {}", self.tabs[index].title)
                 } else {
                     self.tabs[index].title.clone()
                 };
@@ -2651,11 +3066,26 @@ impl TableXApp {
                 let fill = if selected { pal.canvas } else { pal.chrome };
                 ui.painter()
                     .rect_filled(tab_rect, CornerRadius::ZERO, fill);
+
+                if env != tablex_core::Environment::Local {
+                    let env_color = theme::environment_color(env, ui.visuals().dark_mode);
+                    ui.painter().hline(
+                        tab_rect.x_range(),
+                        tab_rect.top(),
+                        Stroke::new(2.0, env_color),
+                    );
+                }
+
                 if selected {
+                    let stroke_color = if env == tablex_core::Environment::Production {
+                        theme::hex(0xff5d5d)
+                    } else {
+                        pal.accent
+                    };
                     ui.painter().hline(
                         tab_rect.x_range().shrink(8.0),
                         tab_rect.bottom(),
-                        Stroke::new(2.0, pal.accent),
+                        Stroke::new(2.0, stroke_color),
                     );
                 }
                 let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -2766,17 +3196,23 @@ impl TableXApp {
         } else {
             0.0
         };
+        let sql_params = super::query_pages::extract_sql_parameters(&self.tabs[index].sql);
+        let params_h = if !sql_params.is_empty() { 32.0 } else { 0.0 };
         let split_h = 5.0;
         let ratio = self.editor_ratio;
-        let editor_h =
-            (avail.height() * ratio).clamp(160.0, (avail.height() - strip_h - 140.0).max(160.0));
+        let editor_h = (avail.height() * ratio)
+            .clamp(160.0, (avail.height() - strip_h - params_h - 140.0).max(160.0));
         let editor_rect = Rect::from_min_size(avail.min, egui::vec2(avail.width(), editor_h));
         let splitter = Rect::from_min_size(
             egui::pos2(avail.min.x, editor_rect.max.y),
             egui::vec2(avail.width(), split_h),
         );
-        let strip = Rect::from_min_size(
+        let params_rect = Rect::from_min_size(
             egui::pos2(avail.min.x, splitter.max.y),
+            egui::vec2(avail.width(), params_h),
+        );
+        let strip = Rect::from_min_size(
+            egui::pos2(avail.min.x, params_rect.max.y),
             egui::vec2(avail.width(), strip_h),
         );
         let pages = Rect::from_min_size(
@@ -2803,6 +3239,44 @@ impl TableXApp {
         if split_response.dragged() && avail.height() > 1.0 {
             self.editor_ratio =
                 ((editor_h + split_response.drag_delta().y) / avail.height()).clamp(0.22, 0.72);
+        }
+
+        if params_h > 0.0 {
+            let mut child = ui.new_child(UiBuilder::new().max_rect(params_rect));
+            let r = child.max_rect();
+            child
+                .painter()
+                .rect_filled(r, CornerRadius::ZERO, pal.chrome);
+            child
+                .painter()
+                .hline(r.x_range(), r.bottom(), Stroke::new(1.0, pal.separator));
+            egui::ScrollArea::horizontal()
+                .id_salt(("query-params-scroll", tab_id))
+                .auto_shrink([false, false])
+                .show(&mut child, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            egui::RichText::new("PARAMS:")
+                                .color(pal.text_muted)
+                                .size(11.0)
+                                .strong(),
+                        );
+                        for param in &sql_params {
+                            ui.label(
+                                egui::RichText::new(format!(":{param}"))
+                                .color(pal.accent)
+                                .size(12.0)
+                                .monospace(),
+                            );
+                            let val = self.tabs[index]
+                                .query_params
+                                .entry(param.clone())
+                                .or_default();
+                            ui.add(egui::TextEdit::singleline(val).desired_width(110.0));
+                        }
+                    });
+                });
         }
 
         {
@@ -2941,13 +3415,41 @@ impl TableXApp {
 
         let (line, column, location) =
             super::cursor_status(&self.tabs[index].sql, self.tabs[index].cursor);
-        let status = format!("line {line}, column {column}, location {location}");
+        let tab_id = self.tabs[index].id;
+        let selected_rows = self.selected_rows.get(&tab_id).cloned().unwrap_or_default();
+        let focused_col = self
+            .encoding_focus
+            .and_then(|(id, _, col)| (id == tab_id).then_some(col));
+        let agg_str = if !selected_rows.is_empty() {
+            calculate_selection_aggregates(self.tabs[index].result.as_ref(), &selected_rows, focused_col)
+                .map(|a| {
+                    format!(
+                        " · {} rows · Sum: {} · Avg: {} · Min: {} · Max: {}",
+                        selected_rows.len(),
+                        format_aggregate_num(a.sum),
+                        format_aggregate_num(a.avg),
+                        format_aggregate_num(a.min),
+                        format_aggregate_num(a.max),
+                    )
+                })
+                .unwrap_or_else(|| format!(" · {} rows selected", selected_rows.len()))
+        } else {
+            String::new()
+        };
+        let status = format!("line {line}, column {column}, location {location}{agg_str}");
         let mut run = false;
         let mut stop = false;
         let mut beautify = false;
+        let mut explain = false;
+        let mut explain_analyze = false;
+        let mut export_fmt: Option<&'static str> = None;
+        let mut copy_fmt: Option<&'static str> = None;
         let mut limit = self.tabs[index].row_limit;
-        let tab_id = self.tabs[index].id;
         let loading = self.tabs[index].loading;
+        let has_rows = self.tabs[index]
+            .result
+            .as_ref()
+            .is_some_and(|set| !set.columns.is_empty());
 
         let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 4.0))));
         child.horizontal(|ui| {
@@ -2965,6 +3467,49 @@ impl TableXApp {
                 }
                 if strip_button(ui, "Beautify", false).clicked() {
                     beautify = true;
+                }
+                ui.menu_button("Explain", |ui| {
+                    if ui.button("Explain Plan").clicked() {
+                        explain = true;
+                        ui.close();
+                    }
+                    if ui.button("Explain Analyze").clicked() {
+                        explain_analyze = true;
+                        ui.close();
+                    }
+                });
+                if has_rows {
+                    ui.menu_button("Export", |ui| {
+                        if ui.button("Export to CSV...").clicked() {
+                            export_fmt = Some("csv");
+                            ui.close();
+                        }
+                        if ui.button("Export to TSV...").clicked() {
+                            export_fmt = Some("tsv");
+                            ui.close();
+                        }
+                        if ui.button("Export to JSON...").clicked() {
+                            export_fmt = Some("json");
+                            ui.close();
+                        }
+                        if ui.button("Export to Excel (.xlsx)...").clicked() {
+                            export_fmt = Some("xlsx");
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Copy as CSV").clicked() {
+                            copy_fmt = Some("csv");
+                            ui.close();
+                        }
+                        if ui.button("Copy as TSV").clicked() {
+                            copy_fmt = Some("tsv");
+                            ui.close();
+                        }
+                        if ui.button("Copy as JSON").clicked() {
+                            copy_fmt = Some("json");
+                            ui.close();
+                        }
+                    });
                 }
                 let label = match limit {
                     None => "No limit".to_string(),
@@ -3000,6 +3545,18 @@ impl TableXApp {
         if stop {
             self.cancel_running_queries();
         }
+        if explain {
+            self.explain_query(index, false);
+        }
+        if explain_analyze {
+            self.explain_query(index, true);
+        }
+        if let Some(fmt) = export_fmt {
+            self.export_query_results_to_file(index, fmt);
+        }
+        if let Some(fmt) = copy_fmt {
+            self.copy_query_results_to_clipboard(index, fmt);
+        }
     }
 
     fn query_page_strip(&mut self, ui: &mut egui::Ui, index: usize) {
@@ -3013,11 +3570,15 @@ impl TableXApp {
             .enumerate()
             .map(|(page_index, page)| {
                 let mark = if page.loading {
-                    " …"
+                    " …".to_string()
                 } else if page.error.is_some() {
-                    " !"
+                    " ⚠️".to_string()
+                } else if let Some(res) = &page.result {
+                    format!(" ({} rows)", res.rows.len())
+                } else if !page.message.is_empty() {
+                    format!(" ({})", page.message)
                 } else {
-                    ""
+                    String::new()
                 };
                 (
                     format!("Result {}{mark}", page_index + 1),
@@ -3134,13 +3695,20 @@ impl TableXApp {
                 let mut accept_complete = false;
                 let mut close_complete = false;
                 let mut nudge_complete = 0i32;
+                let popup = self.complete_open && self.complete_for == tab_id;
+                if popup {
+                    ui.input_mut(|input| {
+                        if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                            close_complete = true;
+                        }
+                    });
+                }
                 if focused {
-                    let popup = self.complete_open && self.complete_for == tab_id;
                     ui.input_mut(|input| {
                         if input.consume_key(egui::Modifiers::COMMAND, egui::Key::Space) {
                             force_complete = true;
                         }
-                        if popup {
+                        if popup && !close_complete {
                             if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
                                 nudge_complete = 1;
                             }
@@ -3149,9 +3717,6 @@ impl TableXApp {
                             }
                             if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
                                 accept_complete = true;
-                            }
-                            if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
-                                close_complete = true;
                             }
                         }
                     });
@@ -3192,14 +3757,20 @@ impl TableXApp {
                 let editor_focus = edited.response.has_focus();
                 if accept_complete {
                     self.accept_completion(index);
+                    ui.ctx().request_repaint();
                 } else if close_complete {
                     self.complete_open = false;
                     self.complete_dismissed = true;
+                    ui.ctx().request_repaint();
                 } else if editor_focus || force_complete {
                     self.refresh_completion(index, force_complete);
                     if nudge_complete != 0 {
                         self.nudge_completion(nudge_complete);
+                        ui.ctx().request_repaint();
                     }
+                } else if self.complete_open && self.complete_for == tab_id && !ui.input(|i| i.pointer.any_down() || i.pointer.primary_clicked()) {
+                    self.complete_open = false;
+                    ui.ctx().request_repaint();
                 }
             });
         ui.data_mut(|data| data.insert_temp(scroll_id, output.state.clamped_offset().y));
@@ -3289,6 +3860,8 @@ impl TableXApp {
         let mode = self.tabs[index].mode;
         let mut filters_open = self.tabs[index].filters_open;
         let mut columns_open = self.tabs[index].columns_open;
+        let mut quick_find_open = self.tabs[index].quick_find_open;
+        let mut quick_find = self.tabs[index].quick_find.clone();
         let mut limit_open = self.tabs[index].limit_open;
         let mut limit_draft = self.tabs[index].limit_draft.clone();
         let mut offset_draft = self.tabs[index].offset_draft.clone();
@@ -3314,8 +3887,9 @@ impl TableXApp {
         }
 
         let footer_h = 36.0;
+        let quick_find_h = if quick_find_open { 34.0 } else { 0.0 };
         let filters_h = if filters_open {
-            (58.0 + filters.len().max(1) as f32 * 34.0).clamp(100.0, 210.0)
+            filter_panel_height(filters.len())
         } else {
             0.0
         };
@@ -3328,8 +3902,13 @@ impl TableXApp {
         let footer_top = avail.max.y - footer_h;
         let filters_top = footer_top - filters_h;
         let columns_top = filters_top - columns_h;
+        let quick_find_top = columns_top - quick_find_h;
         let grid_rect = Rect::from_min_max(
             egui::pos2(avail.min.x, avail.min.y + banner_h),
+            egui::pos2(avail.max.x, quick_find_top),
+        );
+        let quick_find_rect = Rect::from_min_max(
+            egui::pos2(avail.min.x, quick_find_top),
             egui::pos2(avail.max.x, columns_top),
         );
         let columns_rect = Rect::from_min_max(
@@ -3405,7 +3984,7 @@ impl TableXApp {
                     .collect()
             })
             .unwrap_or_default();
-        let is_structure = mode == TableMode::Structure || mode == TableMode::Index;
+        let is_structure = mode == TableMode::Structure || mode == TableMode::Index || mode == TableMode::Relation;
         let is_data = mode == TableMode::Data;
         let can_edit_grid = (is_data || is_structure) && !self.read_only;
         let edit_for_tab = grid_edit
@@ -3493,22 +4072,56 @@ impl TableXApp {
                     pal,
                 ));
             }
+            let mut move_col = None;
             ScrollArea::vertical()
                 .id_salt(("columns-panel", self.panes.active_id(), tab_id))
                 .max_height((columns_h - 64.0).max(36.0))
                 .auto_shrink([false, false])
                 .show(&mut panel, |ui| {
-                    for name in &known {
-                        let mut visible = !column_draft.iter().any(|hidden| hidden == name);
-                        if ui.checkbox(&mut visible, name).changed() {
-                            if visible {
-                                column_draft.retain(|hidden| hidden != name);
-                            } else if !column_draft.iter().any(|hidden| hidden == name) {
-                                column_draft.push(name.clone());
+                    for (i, name) in known.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let mut visible = !column_draft.iter().any(|hidden| hidden == name);
+                            if ui.checkbox(&mut visible, name).changed() {
+                                if visible {
+                                    column_draft.retain(|hidden| hidden != name);
+                                } else if !column_draft.iter().any(|hidden| hidden == name) {
+                                    column_draft.push(name.clone());
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                if i + 1 < known.len()
+                                    && ui
+                                        .small_button("▼")
+                                        .on_hover_text("Move column down")
+                                        .clicked()
+                                {
+                                    move_col = Some((i, i + 1));
+                                }
+                                if i > 0
+                                    && ui
+                                        .small_button("▲")
+                                        .on_hover_text("Move column up")
+                                        .clicked()
+                                {
+                                    move_col = Some((i, i - 1));
+                                }
+                            });
+                        });
+                    }
+                });
+            if let Some((from, to)) = move_col {
+                self.tabs[index].known_columns.swap(from, to);
+                if let Some(res) = self.tabs[index].result.as_mut() {
+                    if from < res.columns.len() && to < res.columns.len() {
+                        res.columns.swap(from, to);
+                        for row in &mut res.rows {
+                            if from < row.len() && to < row.len() {
+                                row.swap(from, to);
                             }
                         }
                     }
-                });
+                }
+            }
             panel.horizontal(|ui| {
                 if footer_button(ui, "Clear", false).clicked() {
                     clear_columns = true;
@@ -3524,18 +4137,29 @@ impl TableXApp {
         let mut add_filter = None;
         let mut remove_filter = None;
         if filters_open {
-            let mut panel =
-                ui.new_child(UiBuilder::new().max_rect(filters_rect.shrink2(egui::vec2(8.0, 4.0))));
+            let mut panel = ui.new_child(
+                UiBuilder::new().max_rect(
+                    filters_rect.shrink2(egui::vec2(FILTER_PANEL_PAD_X, FILTER_PANEL_PAD_Y)),
+                ),
+            );
+            panel.spacing_mut().item_spacing = egui::vec2(8.0, FILTER_ACTIONS_GAP);
             panel.painter().hline(
                 filters_rect.x_range(),
                 filters_rect.top(),
                 Stroke::new(1.0, pal.separator),
             );
+            let scroll_max_h = (filters_h
+                - (FILTER_PANEL_PAD_Y * 2.0 + FILTER_ACTIONS_GAP + FILTER_ACTIONS_H))
+                .max(FILTER_ROW_H);
             ScrollArea::vertical()
                 .id_salt(("filters-panel", self.panes.active_id(), tab_id))
-                .max_height((filters_h - 44.0).max(40.0))
-                .auto_shrink([false, false])
+                .max_height(scroll_max_h)
+                .auto_shrink([false, true])
                 .show(&mut panel, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, FILTER_ROW_GAP);
+                    let row_w = ui.max_rect().width();
+                    let col_w = (row_w * 0.22).clamp(150.0, 220.0);
+                    let op_w = 124.0;
                     let names = if known.is_empty() {
                         filters
                             .iter()
@@ -3546,78 +4170,128 @@ impl TableXApp {
                         known.clone()
                     };
                     for (row_index, filter) in filters.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut filter.on, "");
-                            let column_label = if filter.column.is_empty() {
-                                "Column".to_string()
-                            } else {
-                                filter.column.clone()
-                            };
-                            egui::ComboBox::from_id_salt((
-                                "filter-col",
-                                self.panes.active_id(),
-                                tab_id,
-                                row_index,
-                            ))
-                            .selected_text(column_label)
-                            .width(140.0)
-                            .show_ui(ui, |ui| {
-                                for name in &names {
-                                    crate::widgets::combo_select(
-                                        ui,
-                                        &mut filter.column,
-                                        name.clone(),
-                                        name,
-                                    );
-                                }
-                            });
-                            egui::ComboBox::from_id_salt((
-                                "filter-op",
-                                self.panes.active_id(),
-                                tab_id,
-                                row_index,
-                            ))
-                            .selected_text(filter.op.label())
-                            .width(110.0)
-                            // Default combo height clips the last operator (Raw SQL).
-                            .height(360.0)
-                            .show_ui(ui, |ui| {
-                                for op in FilterOp::ALL {
-                                    crate::widgets::combo_select(
-                                        ui,
-                                        &mut filter.op,
-                                        op,
-                                        op.label(),
-                                    );
-                                }
-                            });
-                            if filter.op.needs_value() {
-                                let value_id = ui.make_persistent_id((
-                                    "filter-value",
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(row_w, FILTER_ROW_H),
+                            Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.checkbox(&mut filter.on, "");
+                                let column_label = if filter.column.is_empty() {
+                                    "Column".to_string()
+                                } else {
+                                    filter.column.clone()
+                                };
+                                egui::ComboBox::from_id_salt((
+                                    "filter-col",
                                     self.panes.active_id(),
                                     tab_id,
                                     row_index,
-                                ));
-                                if filter_value_editor(ui, value_id, &mut filter.value) {
-                                    apply_filters = true;
+                                ))
+                                .selected_text(column_label)
+                                .width(col_w)
+                                .show_ui(ui, |ui| {
+                                    for name in &names {
+                                        crate::widgets::combo_select(
+                                            ui,
+                                            &mut filter.column,
+                                            name.clone(),
+                                            name,
+                                        );
+                                    }
+                                });
+                                egui::ComboBox::from_id_salt((
+                                    "filter-op",
+                                    self.panes.active_id(),
+                                    tab_id,
+                                    row_index,
+                                ))
+                                .selected_text(filter.op.label())
+                                .width(op_w)
+                                // Default combo height clips the last operator (Raw SQL).
+                                .height(360.0)
+                                .show_ui(ui, |ui| {
+                                    for op in FilterOp::ALL {
+                                        crate::widgets::combo_select(
+                                            ui,
+                                            &mut filter.op,
+                                            op,
+                                            op.label(),
+                                        );
+                                    }
+                                });
+                                if filter.op.needs_value() {
+                                    let value_id = ui.make_persistent_id((
+                                        "filter-value",
+                                        self.panes.active_id(),
+                                        tab_id,
+                                        row_index,
+                                    ));
+                                    if filter_value_editor(ui, value_id, &mut filter.value) {
+                                        apply_filters = true;
+                                    }
                                 }
-                            }
-                            if small_mark(ui, "+").clicked() {
-                                add_filter = Some(row_index);
-                            }
-                            if small_mark(ui, "−").clicked() {
-                                remove_filter = Some(row_index);
-                            }
-                        });
+                                if small_mark(ui, "+").clicked() {
+                                    add_filter = Some(row_index);
+                                }
+                                if small_mark(ui, "−").clicked() {
+                                    remove_filter = Some(row_index);
+                                }
+                            },
+                        );
                     }
                 });
             panel.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if footer_button(ui, "Apply", true).clicked() {
                     apply_filters = true;
                 }
                 if footer_button(ui, "Clear", false).clicked() {
                     clear_filters = true;
                 }
+            });
+        }
+
+        if quick_find_open {
+            let mut panel =
+                ui.new_child(UiBuilder::new().max_rect(quick_find_rect.shrink2(egui::vec2(8.0, 4.0))));
+            panel.painter().rect_filled(quick_find_rect, CornerRadius::ZERO, pal.chrome);
+            panel.painter().hline(
+                quick_find_rect.x_range(),
+                quick_find_rect.top(),
+                Stroke::new(1.0, pal.separator),
+            );
+            panel.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                icons::paint(ui.painter(), icon_rect, Icon::Search, pal.text_faint);
+                ui.label(egui::RichText::new("Quick Find:").color(pal.text_muted).size(12.0));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut quick_find)
+                        .hint_text("Find in loaded rows...")
+                        .desired_width(180.0)
+                        .font(theme::mono(12.5)),
+                );
+                let (matches, first_match) = find_row_matches(self.tabs[index].result.as_ref(), &quick_find);
+                if !quick_find.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("{matches} match{}", if matches == 1 { "" } else { "es" }))
+                            .color(pal.accent)
+                            .size(12.0),
+                    );
+                    if let Some(r) = first_match {
+                        if ui.button("Jump").clicked()
+                            || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
+                            new_sel = vec![r];
+                        }
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::icon_button(ui, Icon::Close, "Close Find", false, 18.0).clicked() {
+                        quick_find_open = false;
+                        quick_find.clear();
+                    }
+                });
             });
         }
 
@@ -3648,12 +4322,31 @@ impl TableXApp {
         let mut add_clicked = false;
         let mut commit_clicked = false;
         let mut discard_clicked = false;
-        let count = footer_status(
+        let focused_col = self
+            .encoding_focus
+            .and_then(|(id, _, col)| (id == tab_id).then_some(col));
+        let base_count = footer_status(
             if data_page { new_sel.len() } else { 0 },
             page_offset,
             row_count,
             page_total,
         );
+        let agg_str = if data_page && !new_sel.is_empty() {
+            calculate_selection_aggregates(self.tabs[index].result.as_ref(), &new_sel, focused_col)
+                .map(|a| {
+                    format!(
+                        " · Sum: {} · Avg: {} · Min: {} · Max: {}",
+                        format_aggregate_num(a.sum),
+                        format_aggregate_num(a.avg),
+                        format_aggregate_num(a.min),
+                        format_aggregate_num(a.max),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let count = format!("{base_count}{agg_str}");
         {
             ui.painter()
                 .rect_filled(footer, CornerRadius::ZERO, pal.chrome);
@@ -3677,6 +4370,7 @@ impl TableXApp {
                 }
                 TableMode::Structure => "Column",
                 TableMode::Index => "Index",
+                TableMode::Relation => "Constraint",
             };
             let pane_id = self.panes.active_id();
             let budget = footer_budget(
@@ -3696,6 +4390,31 @@ impl TableXApp {
                     mode_pick = mode_control(ui, mode, allow_structure, pane_id, tab_id);
                     if allow_structure && plus_button(ui, add_label).clicked() {
                         add_clicked = true;
+                    }
+                    if allow_structure && mode == TableMode::Data && !is_redis {
+                        let mut generate_count = None;
+                        ui.menu_button("⚡ Mock Data", |ui| {
+                            ui.set_min_width(140.0);
+                            if ui.button("Generate 5 Rows").clicked() {
+                                generate_count = Some(5);
+                                ui.close();
+                            }
+                            if ui.button("Generate 10 Rows").clicked() {
+                                generate_count = Some(10);
+                                ui.close();
+                            }
+                            if ui.button("Generate 25 Rows").clicked() {
+                                generate_count = Some(25);
+                                ui.close();
+                            }
+                            if ui.button("Generate 50 Rows").clicked() {
+                                generate_count = Some(50);
+                                ui.close();
+                            }
+                        });
+                        if let Some(c) = generate_count {
+                            self.generate_mock_rows(index, c);
+                        }
                     }
                     if dirty_count > 0 && mode == TableMode::Data {
                         if footer_button(ui, "Commit", true).clicked() {
@@ -3777,6 +4496,9 @@ impl TableXApp {
                         }
                         if filters_button(ui, filters_open).clicked() {
                             filters_clicked = true;
+                        }
+                        if footer_button(ui, "Find", quick_find_open).clicked() {
+                            quick_find_open = !quick_find_open;
                         }
                         // Whatever is left sits between the row actions and Filters.
                         // Centering here keeps the count off Commit and Discard.
@@ -3871,6 +4593,8 @@ impl TableXApp {
             tab.limit_open = limit_open;
             tab.limit_draft = limit_draft.clone();
             tab.offset_draft = offset_draft.clone();
+            tab.quick_find = quick_find;
+            tab.quick_find_open = quick_find_open;
             if let Some(next_mode) = mode_pick.or(structure_pick) {
                 if next_mode != tab.mode {
                     leaving_data = tab.mode == TableMode::Data && next_mode != TableMode::Data;
@@ -4430,13 +5154,14 @@ impl TableXApp {
         self.start_script(
             ScriptBatch {
                 connection_id: dialog.connection_id,
-                left: 0,
+                remaining: Default::default(),
                 failed: false,
                 message: String::new(),
                 schemas,
                 toast,
                 deleted,
                 refresh,
+                rename_tabs: Vec::new(),
                 user_admin: false,
             },
             statements,
@@ -4465,31 +5190,23 @@ impl TableXApp {
         ) {
             Ok(sql) => {
                 self.rename_dialog = None;
-                for tab in &mut self.tabs {
-                    if tab.connection_id == Some(dialog.connection_id)
-                        && tab.table == dialog.name
-                        && tab.schema == dialog.schema
-                    {
-                        tab.table = new_name.clone();
-                        tab.title = format!("{}.{}", dialog.schema, new_name);
-                    }
-                }
                 self.start_script(
                     ScriptBatch {
                         connection_id: dialog.connection_id,
-                        left: 0,
+                        remaining: Default::default(),
                         failed: false,
                         message: String::new(),
                         schemas: vec![dialog.schema.clone()],
                         toast: format!("Renamed {} to {new_name}.", dialog.name),
                         deleted: vec![(dialog.schema.clone(), dialog.name.clone())],
                         refresh: vec![(dialog.schema.clone(), new_name.clone())],
+                        rename_tabs: vec![(dialog.schema, dialog.name, new_name)],
                         user_admin: false,
                     },
                     scripts::split_sql(&sql),
                 );
             }
-            Err(_) => self.push_toast("That name can't be used."),
+            Err(err) => self.push_toast(format!("Rename failed: {err}")),
         }
     }
 
@@ -4518,19 +5235,20 @@ impl TableXApp {
                 self.start_script(
                     ScriptBatch {
                         connection_id: dialog.connection_id,
-                        left: 0,
+                        remaining: Default::default(),
                         failed: false,
                         message: String::new(),
-                        schemas: vec![dialog.schema],
+                        schemas: vec![dialog.schema.clone()],
                         toast: format!("Cloned {name}."),
                         deleted: Vec::new(),
-                        refresh: Vec::new(),
+                        refresh: vec![(dialog.schema, name)],
+                        rename_tabs: Vec::new(),
                         user_admin: false,
                     },
                     scripts::split_sql(&sql),
                 );
             }
-            Err(_) => self.push_toast("That name can't be used."),
+            Err(err) => self.push_toast(format!("Clone failed: {err}")),
         }
     }
 
@@ -4541,6 +5259,8 @@ impl TableXApp {
         self.show_destructive_dialog(ctx);
         self.show_export_dialog(ctx);
         self.show_dump_import(ctx);
+        self.show_confirm_query_dialog(ctx);
+        self.show_shortcuts_dialog(ctx);
     }
 
     fn show_overview(&mut self, ctx: &egui::Context) {
@@ -4808,6 +5528,244 @@ impl TableXApp {
             self.run_destructive();
         }
     }
+
+    fn show_confirm_query_dialog(&mut self, ctx: &egui::Context) {
+        if self.confirm_query.is_none() {
+            return;
+        }
+        if super::menu::consume_escape(ctx) {
+            self.confirm_query = None;
+            return;
+        }
+        let mut open = true;
+        let mut proceed = false;
+        let mut cancel = false;
+        let pal = theme::palette(ctx.theme() == egui::Theme::Dark);
+
+        egui::Window::new("⚠️ Production Safe Mode Warning")
+            .id(egui::Id::unique("confirm-query-dialog"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .min_width(420.0)
+            .max_width(680.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
+            .title_frame(theme::sheet_title_frame(ctx))
+            .show(ctx, |ui| {
+                let Some(dialog) = self.confirm_query.as_ref() else {
+                    return;
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("⚠️ CRITICAL SAFETY NOTICE")
+                            .color(theme::hex(0xff5d5d))
+                            .strong()
+                            .size(13.0),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    "You are connected to a database flagged as PRODUCTION.\nThis statement was intercepted because it performs a potentially destructive operation:",
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(&dialog.warning)
+                        .color(theme::hex(0xff5d5d))
+                        .strong()
+                        .size(12.5),
+                );
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(pal.input)
+                    .corner_radius(CornerRadius::ZERO)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(160.0)
+                            .show(ui, |ui| {
+                                ui.set_max_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&dialog.sql_preview)
+                                            .font(theme::mono(12.5))
+                                            .color(pal.text),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel (Esc)").clicked() {
+                        cancel = true;
+                    }
+                    ui.add_space(8.0);
+                    let button = egui::Button::new(
+                        egui::RichText::new("Execute Anyway on Production")
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(theme::hex(0xd1242f));
+                    if ui.add(button).clicked() {
+                        proceed = true;
+                    }
+                });
+            });
+
+        if cancel || !open {
+            self.confirm_query = None;
+        } else if proceed {
+            if let Some(dialog) = self.confirm_query.take() {
+                if let Some(tab) = self.tabs.get(dialog.tab_index) {
+                    let script = if dialog.all {
+                        tab.sql.trim().to_string()
+                    } else {
+                        super::statement_at(&tab.sql, tab.cursor)
+                    };
+                    let statements = if dialog.all {
+                        tablex_core::split_statements(&script)
+                    } else {
+                        vec![script]
+                    };
+                    self.execute_editor_pages(dialog.tab_index, statements);
+                }
+            }
+        }
+    }
+
+    fn show_shortcuts_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_shortcuts {
+            return;
+        }
+        if super::menu::consume_escape(ctx) {
+            self.show_shortcuts = false;
+            return;
+        }
+        let mut open = true;
+        let pal = theme::palette(ctx.theme() == egui::Theme::Dark);
+
+        egui::Window::new("Keyboard Shortcuts")
+            .id(egui::Id::unique("shortcuts-modal"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .min_width(450.0)
+            .max_width(700.0)
+            .default_height(500.0)
+            .min_height(350.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 24.0))
+            .title_frame(theme::sheet_title_frame(ctx))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Search:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.shortcut_filter)
+                            .desired_width(260.0)
+                            .hint_text("Filter shortcuts…"),
+                    );
+                    if !self.shortcut_filter.is_empty() && ui.small_button("Clear").clicked() {
+                        self.shortcut_filter.clear();
+                    }
+                });
+                ui.add_space(8.0);
+
+                let shortcuts = [
+                    ("Query Editor", "⌘ Return", "Run current statement under cursor"),
+                    ("Query Editor", "⇧ ⌘ Return", "Run all statements in query"),
+                    ("Query Editor", "⌘ I", "Beautify / format SQL query"),
+                    ("Query Editor", "⌘ /", "Toggle line comment"),
+                    ("Query Editor", "⌥ ⌘ /", "Toggle block comment"),
+                    ("Query Editor", "⌘ F", "Find in editor / quick find"),
+                    ("Query Editor", "⌘ E", "New SQL Query tab"),
+                    ("Data Grid", "⌘ S", "Commit pending edits to database"),
+                    ("Data Grid", "⌘ Z", "Undo cell edit"),
+                    ("Data Grid", "⇧ ⌘ Z", "Redo cell edit"),
+                    ("Data Grid", "⌘ D", "Duplicate selected row"),
+                    ("Data Grid", "⌘ Backspace", "Delete selected row(s)"),
+                    ("Data Grid", "⌘ C", "Copy cell / row as TSV"),
+                    ("Data Grid", "⌘ V", "Paste clipboard text into cell"),
+                    ("Data Grid", "⇧ ⌘ E", "Export table (CSV, JSON, Excel, SQL Dump)"),
+                    ("Navigation", "⌘ T", "New tab"),
+                    ("Navigation", "⌘ W", "Close active tab"),
+                    ("Navigation", "⌘ P", "Open Anything (search tables, views, columns)"),
+                    ("Navigation", "⌘ R", "Reload workspace"),
+                    ("Navigation", "⌥ ⌘ R", "Reload active tab"),
+                    ("Navigation", "⌘ [ / ⌘ ]", "Select previous / next tab"),
+                    ("Navigation", "⇧ ⌘ D", "Split pane right"),
+                    ("Navigation", "⌥ ⌘ D", "Split pane down"),
+                    ("Navigation", "⇧ ⌘ W", "Close split pane"),
+                    ("General", "⌘ ,", "Open Settings"),
+                    ("General", "⇧ ⌘ /  or  F1", "Open this Keyboard Shortcuts cheat sheet"),
+                ];
+
+                let filter = self.shortcut_filter.to_lowercase();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut current_group = "";
+                    for (group, raw_key, desc) in shortcuts {
+                        #[cfg(target_os = "macos")]
+                        let key = raw_key.to_string();
+                        #[cfg(not(target_os = "macos"))]
+                        let key = raw_key
+                            .replace("⇧ ", "Shift+")
+                            .replace("⌥ ", "Alt+")
+                            .replace("⌘ ", "Ctrl+");
+                        if !filter.is_empty()
+                            && !key.to_lowercase().contains(&filter)
+                            && !desc.to_lowercase().contains(&filter)
+                            && !group.to_lowercase().contains(&filter)
+                        {
+                            continue;
+                        }
+
+                        if group != current_group {
+                            current_group = group;
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(group)
+                                    .strong()
+                                    .color(pal.accent)
+                                    .size(13.0),
+                            );
+                            ui.separator();
+                        }
+
+                        ui.horizontal(|ui| {
+                            let (badge_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(120.0, 22.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                badge_rect,
+                                CornerRadius::same(4),
+                                pal.input,
+                            );
+                            ui.painter().rect_stroke(
+                                badge_rect,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, pal.separator),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                badge_rect.center(),
+                                Align2::CENTER_CENTER,
+                                key,
+                                theme::mono(11.5),
+                                pal.text,
+                            );
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new(desc).color(pal.text).size(12.0));
+                        });
+                        ui.add_space(2.0);
+                    }
+                });
+            });
+
+        if !open {
+            self.show_shortcuts = false;
+        }
+    }
 }
 
 enum ItemLive {
@@ -4822,6 +5780,8 @@ enum NewItem {
     View,
     Function,
     Group,
+    Database,
+    Schema,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4829,6 +5789,8 @@ enum CreateKind {
     Table,
     View,
     Function,
+    Database,
+    Schema,
 }
 
 fn function_create_enabled(engine: EngineKind) -> bool {
@@ -4843,6 +5805,8 @@ fn create_template(engine: EngineKind, kind: CreateKind, schema: &str) -> String
         CreateKind::Table => "new_table",
         CreateKind::View => "new_view",
         CreateKind::Function => "new_function",
+        CreateKind::Database => "new_database",
+        CreateKind::Schema => "new_schema",
     };
     let qualify =
         |ident: &str| qualified_name(engine, schema, ident).unwrap_or_else(|_| ident.to_string());
@@ -4870,6 +5834,20 @@ fn create_template(engine: EngineKind, kind: CreateKind, schema: &str) -> String
                 "CREATE FUNCTION {qualified}()\nRETURNS VARCHAR(255)\nDETERMINISTIC\nBEGIN\n    RETURN 'ok';\nEND;"
             ),
             EngineKind::Sqlite | EngineKind::SqlServer | EngineKind::Redis => String::new(),
+        },
+        CreateKind::Database => match engine {
+            EngineKind::Mysql => "CREATE DATABASE `new_database` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;".to_string(),
+            EngineKind::Postgres => "CREATE DATABASE new_database ENCODING 'UTF8';".to_string(),
+            EngineKind::SqlServer => "CREATE DATABASE new_database;".to_string(),
+            EngineKind::Sqlite => "-- SQLite databases are created automatically when opening a file path.".to_string(),
+            EngineKind::Redis => "-- Redis databases are numbered 0 to 15 (e.g. SELECT 1).".to_string(),
+        },
+        CreateKind::Schema => match engine {
+            EngineKind::Postgres => "CREATE SCHEMA new_schema;".to_string(),
+            EngineKind::SqlServer => "CREATE SCHEMA new_schema;".to_string(),
+            EngineKind::Mysql => "CREATE SCHEMA `new_schema`;".to_string(),
+            EngineKind::Sqlite => "-- SQLite schemas: ATTACH DATABASE 'path/to/db' AS new_schema;".to_string(),
+            EngineKind::Redis => String::new(),
         },
     }
 }
@@ -4900,6 +5878,7 @@ fn pending_for_entry(entry: crate::value_menu::ValueMenuEntry) -> Option<table_s
         | ValueMenuEntry::JsonEditor
         | ValueMenuEntry::ManualInput
         | ValueMenuEntry::Copy
+        | ValueMenuEntry::Paste
         | ValueMenuEntry::OpenEditor
         | ValueMenuEntry::FollowForeignKey => None,
     }
@@ -5241,7 +6220,7 @@ fn format_bytes(bytes: u64) -> String {
 const FOOTER_GAP: f32 = 8.0;
 const FOOTER_ICON: f32 = 28.0;
 const FOOTER_PAGER_W: f32 = 34.0 * 3.0;
-const FOOTER_MODE_SEG: f32 = 72.0;
+const FOOTER_MODE_SEG: f32 = 62.0;
 
 /// How a table footer spends a narrow row. The wide row (count included) is
 /// [`FooterFit::Full`] and keeps the original centered layout.
@@ -5329,7 +6308,7 @@ fn footer_budget(
     add_label: &str,
 ) -> FooterBudget {
     let mut left = Vec::new();
-    let segments = if allow_structure { 3.0 } else { 1.0 };
+    let segments = if allow_structure { 4.0 } else { 1.0 };
     left.push(FOOTER_MODE_SEG * segments);
     if allow_structure {
         left.push(plus_button_width(ui, add_label));
@@ -5628,13 +6607,32 @@ fn paint_footer_glyph(painter: &egui::Painter, rect: Rect, glyph: FooterGlyph, c
     }
 }
 
+const FILTER_PANEL_PAD_X: f32 = 14.0;
+const FILTER_PANEL_PAD_Y: f32 = 14.0;
+const FILTER_ROW_H: f32 = 28.0;
+const FILTER_ROW_GAP: f32 = 8.0;
+const FILTER_ACTIONS_GAP: f32 = 12.0;
+const FILTER_ACTIONS_H: f32 = 28.0;
+const FILTER_PANEL_MAX_H: f32 = 240.0;
+
+fn filter_panel_height(row_count: usize) -> f32 {
+    let rows = row_count.max(1) as f32;
+    let rows_h = rows * FILTER_ROW_H + (rows - 1.0) * FILTER_ROW_GAP;
+    let total = FILTER_PANEL_PAD_Y * 2.0 + rows_h + FILTER_ACTIONS_GAP + FILTER_ACTIONS_H;
+    total.min(FILTER_PANEL_MAX_H)
+}
+
 /// Filter value field. Enter applies the row and leaves the caret here
 /// until the user clicks somewhere else.
 fn filter_value_editor(ui: &mut egui::Ui, id: egui::Id, value: &mut String) -> bool {
+    // Leave room for the "+" and "−" row buttons plus spacing.
+    let reserve = FILTER_ROW_H * 2.0 + 16.0;
+    let width = (ui.available_width() - reserve).clamp(120.0, 380.0);
     let response = ui.add(
         egui::TextEdit::singleline(value)
             .id(id)
-            .desired_width(160.0)
+            .desired_width(width)
+            .margin(Margin::symmetric(8, 5))
             .hint_text("Value")
             // Default single-line behavior surrenders focus on Enter. TablePlus
             // keeps the caret in the value so the next key does not hit the grid.
@@ -5813,12 +6811,12 @@ fn mode_control(
 ) -> Option<TableMode> {
     let pal = theme::palette(ui.visuals().dark_mode);
     let modes: &[TableMode] = if allow_structure {
-        &[TableMode::Data, TableMode::Structure, TableMode::Index]
+        &[TableMode::Data, TableMode::Structure, TableMode::Index, TableMode::Relation]
     } else {
         &[TableMode::Data]
     };
     let labels: &[&str] = if allow_structure {
-        &["Data", "Structure", "Index"]
+        &["Data", "Structure", "Index", "Relation"]
     } else {
         &["Keys"]
     };
@@ -5898,17 +6896,26 @@ fn plus_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 fn small_mark(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let pal = theme::palette(ui.visuals().dark_mode);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, pal.hover);
-    }
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(FILTER_ROW_H, FILTER_ROW_H), Sense::click());
+    let fill = if response.hovered() {
+        pal.hover
+    } else {
+        pal.button
+    };
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, pal.separator),
+        StrokeKind::Inside,
+    );
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
         theme::ui(14.0),
-        pal.text_muted,
+        pal.text,
     );
     response
 }
@@ -6089,6 +7096,33 @@ pub(super) fn pill_text(
     format!("{env} | {}", parts.join(" : "))
 }
 
+fn find_row_matches(result: Option<&tablex_core::ResultSet>, needle: &str) -> (usize, Option<usize>) {
+    let Some(result) = result else { return (0, None); };
+    let trimmed = needle.trim();
+    if trimmed.is_empty() { return (0, None); };
+    let lower = trimmed.to_ascii_lowercase();
+    let mut matches = 0;
+    let mut first = None;
+    for (r, row) in result.rows.iter().enumerate() {
+        let mut matched = false;
+        for cell in row {
+            if let CellValue::Text(text) = cell {
+                if text.to_ascii_lowercase().contains(&lower) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            matches += 1;
+            if first.is_none() {
+                first = Some(r);
+            }
+        }
+    }
+    (matches, first)
+}
+
 fn footer_status(
     selected_count: usize,
     offset: u64,
@@ -6104,6 +7138,73 @@ fn footer_status(
         let start = offset + 1;
         let end = offset + row_count as u64;
         format!("{start}-{end} of {total} rows")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionAggregates {
+    pub count: usize,
+    pub sum: f64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+pub fn calculate_selection_aggregates(
+    result: Option<&tablex_core::ResultSet>,
+    selected_rows: &[usize],
+    focused_col: Option<usize>,
+) -> Option<SelectionAggregates> {
+    let result = result?;
+    if selected_rows.is_empty() {
+        return None;
+    }
+    let mut numbers = Vec::new();
+    if let Some(col) = focused_col {
+        for &r in selected_rows {
+            if let Some(row) = result.rows.get(r) {
+                if let Some(CellValue::Text(text)) = row.get(col) {
+                    if let Ok(num) = text.trim().parse::<f64>() {
+                        numbers.push(num);
+                    }
+                }
+            }
+        }
+    } else {
+        for &r in selected_rows {
+            if let Some(row) = result.rows.get(r) {
+                for cell in row {
+                    if let CellValue::Text(text) = cell {
+                        if let Ok(num) = text.trim().parse::<f64>() {
+                            numbers.push(num);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if numbers.is_empty() {
+        return None;
+    }
+    let count = numbers.len();
+    let sum: f64 = numbers.iter().sum();
+    let avg = sum / (count as f64);
+    let min = numbers.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    Some(SelectionAggregates {
+        count,
+        sum,
+        avg,
+        min,
+        max,
+    })
+}
+
+pub fn format_aggregate_num(val: f64) -> String {
+    if val.fract() == 0.0 && val.abs() < 1e15 {
+        format!("{}", val as i64)
+    } else {
+        format!("{:.2}", val)
     }
 }
 
@@ -6351,6 +7452,7 @@ fn paint_relation(
                 read_only,
                 functions_on,
                 sql_engine,
+                engine,
             );
             if action != ItemAction::None {
                 *menu_action = action;
@@ -6366,6 +7468,7 @@ fn item_menu(
     read_only: bool,
     functions_on: bool,
     sql_engine: bool,
+    engine: Option<EngineKind>,
 ) -> ItemAction {
     let mut action = ItemAction::None;
     if menu_row(ui, "Open in new tab", true) {
@@ -6458,12 +7561,13 @@ fn item_menu(
         }
     });
     overflow_separator(ui);
-    let can_rename = !read_only;
+    let can_rename = !read_only
+        && engine.is_some_and(|eng| scripts::is_rename_supported(eng, target.kind));
     if menu_row(ui, "Rename…", can_rename) {
         ui.close();
         action = ItemAction::Rename(target.schema.clone(), target.name.clone(), target.kind);
     }
-    let can_clone = !read_only && target.kind != RelationKind::View;
+    let can_clone = !read_only && target.kind == RelationKind::Table && sql_engine;
     if menu_row(ui, "Clone…", can_clone) {
         ui.close();
         action = ItemAction::Clone(target.schema.clone(), target.name.clone());
@@ -6904,6 +8008,15 @@ mod tests {
         assert_eq!(field_editor_rows(2, &[]), vec![2]);
         assert_eq!(field_editor_rows(2, &[0, 1]), vec![2]);
         assert_eq!(field_editor_rows(1, &[0, 1, 4]), vec![0, 1, 4]);
+    }
+
+    #[test]
+    fn filter_panel_height_grows_with_rows_and_caps() {
+        assert_eq!(filter_panel_height(0), 96.0);
+        assert_eq!(filter_panel_height(1), 96.0);
+        assert_eq!(filter_panel_height(2), 132.0);
+        assert_eq!(filter_panel_height(5), 240.0);
+        assert_eq!(filter_panel_height(10), 240.0);
     }
 
     #[test]
@@ -7410,6 +8523,115 @@ mod tests {
             .iter()
             .find_map(|clipped| walk(&clipped.shape, needle))
     }
+
+    fn test_col(name: &str) -> tablex_core::ColumnInfo {
+        tablex_core::ColumnInfo {
+            name: name.to_string(),
+            type_name: "text".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_calculate_selection_aggregates_focused_col() {
+        let result = tablex_core::ResultSet {
+            columns: vec![test_col("id"), test_col("score")],
+            rows: vec![
+                vec![CellValue::Text("1".into()), CellValue::Text("10.5".into())],
+                vec![CellValue::Text("2".into()), CellValue::Text("20.0".into())],
+                vec![CellValue::Text("3".into()), CellValue::Text("5.5".into())],
+                vec![CellValue::Text("4".into()), CellValue::Null],
+            ],
+            truncated: false,
+        };
+
+        // Select rows 0, 1, 2 on focused col 1 ("score")
+        let agg = calculate_selection_aggregates(Some(&result), &[0, 1, 2], Some(1)).unwrap();
+        assert_eq!(agg.count, 3);
+        assert!((agg.sum - 36.0).abs() < 1e-9);
+        assert!((agg.avg - 12.0).abs() < 1e-9);
+        assert!((agg.min - 5.5).abs() < 1e-9);
+        assert!((agg.max - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_calculate_selection_aggregates_multi_col() {
+        let result = tablex_core::ResultSet {
+            columns: vec![test_col("a"), test_col("b")],
+            rows: vec![
+                vec![CellValue::Text("10".into()), CellValue::Text("20".into())],
+                vec![CellValue::Text("30".into()), CellValue::Text("40".into())],
+            ],
+            truncated: false,
+        };
+
+        let agg = calculate_selection_aggregates(Some(&result), &[0, 1], None).unwrap();
+        assert_eq!(agg.count, 4);
+        assert!((agg.sum - 100.0).abs() < 1e-9);
+        assert!((agg.avg - 25.0).abs() < 1e-9);
+        assert!((agg.min - 10.0).abs() < 1e-9);
+        assert!((agg.max - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_calculate_selection_aggregates_empty_and_non_numeric() {
+        let result = tablex_core::ResultSet {
+            columns: vec![test_col("title")],
+            rows: vec![
+                vec![CellValue::Text("alice".into())],
+                vec![CellValue::Text("bob".into())],
+            ],
+            truncated: false,
+        };
+
+        // Non numeric values should yield None
+        assert!(calculate_selection_aggregates(Some(&result), &[0, 1], Some(0)).is_none());
+
+        // Empty selection should yield None
+        assert!(calculate_selection_aggregates(Some(&result), &[], Some(0)).is_none());
+
+        // None result should yield None
+        assert!(calculate_selection_aggregates(None, &[0], Some(0)).is_none());
+    }
+
+    #[test]
+    fn test_find_row_matches() {
+        let result = tablex_core::ResultSet {
+            columns: vec![test_col("name"), test_col("city")],
+            rows: vec![
+                vec![CellValue::Text("Alice Smith".into()), CellValue::Text("London".into())],
+                vec![CellValue::Text("Bob Jones".into()), CellValue::Text("Paris".into())],
+                vec![CellValue::Text("Charlie Smith".into()), CellValue::Text("London".into())],
+            ],
+            truncated: false,
+        };
+
+        // Search case-insensitively
+        let (count, first) = find_row_matches(Some(&result), "smith");
+        assert_eq!(count, 2);
+        assert_eq!(first, Some(0));
+
+        let (count, first) = find_row_matches(Some(&result), "PARIS");
+        assert_eq!(count, 1);
+        assert_eq!(first, Some(1));
+
+        let (count, first) = find_row_matches(Some(&result), "tokyo");
+        assert_eq!(count, 0);
+        assert_eq!(first, None);
+
+        // Empty search returns 0
+        let (count, first) = find_row_matches(Some(&result), "   ");
+        assert_eq!(count, 0);
+        assert_eq!(first, None);
+    }
+
+    #[test]
+    fn test_format_aggregate_num() {
+        assert_eq!(format_aggregate_num(42.0), "42");
+        assert_eq!(format_aggregate_num(0.0), "0");
+        assert_eq!(format_aggregate_num(-100.0), "-100");
+        assert_eq!(format_aggregate_num(12.3456), "12.35");
+        assert_eq!(format_aggregate_num(2.5), "2.50");
+    }
 }
 
 struct NewItemHits {
@@ -7725,5 +8947,60 @@ fn redis_commit_commands(type_name: &str, key: &str, body: &str) -> Option<Vec<S
             Some(cmds)
         }
         _ => None,
+    }
+}
+
+fn decode_hex_dump_bytes(text: &str) -> Vec<u8> {
+    let trimmed = text.trim();
+    let hex_body = trimmed
+        .strip_prefix("\\x")
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"));
+    if let Some(rest) = hex_body {
+        let hex_part = rest.split('…').next().unwrap_or(rest).trim();
+        if hex_part.len() % 2 == 0 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut bytes = Vec::with_capacity(hex_part.len() / 2);
+            for pair in hex_part.as_bytes().chunks_exact(2) {
+                if let Ok(hex_str) = std::str::from_utf8(pair) {
+                    if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                        bytes.push(b);
+                    }
+                }
+            }
+            return bytes;
+        }
+    }
+    text.as_bytes().to_vec()
+}
+
+pub(super) fn format_hex_dump(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (i, chunk) in bytes.chunks(16).enumerate() {
+        let offset = i * 16;
+        out.push_str(&format!("{offset:08x}  "));
+        for j in 0..16 {
+            if j == 8 {
+                out.push(' ');
+            }
+            if j < chunk.len() {
+                out.push_str(&format!("{:02x} ", chunk[j]));
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push_str(" |");
+        for &b in chunk {
+            if b.is_ascii_graphic() || b == b' ' {
+                out.push(b as char);
+            } else {
+                out.push('.');
+            }
+        }
+        out.push_str("|\n");
+    }
+    if out.is_empty() {
+        "(empty)".into()
+    } else {
+        out
     }
 }

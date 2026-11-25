@@ -455,23 +455,37 @@ impl TableXApp {
             return;
         }
         let db = PathBuf::from(&config.file_path);
-        let (from, to, verb) = if backup {
-            (db, path.to_path_buf(), "Backed up")
-        } else {
-            (path.to_path_buf(), db, "Restored")
-        };
-        if !backup {
-            self.disconnect_id(id);
-            self.live.remove(&id);
+        if backup {
+            match tablex_engine::backup_sqlite_file(&db, path) {
+                Ok(bytes) => {
+                    let message = format!("Backed up {bytes} bytes to {}", path.display());
+                    self.status = message.clone();
+                    self.push_toast(message);
+                }
+                Err(err) => {
+                    let message = format!("Backup failed: {err}");
+                    self.status = message.clone();
+                    self.push_toast(message);
+                }
+            }
+            return;
         }
-        match std::fs::copy(&from, &to) {
+        self.disconnect_id(id);
+        self.live.remove(&id);
+        // Remove stale WAL/SHM sidecar files so old WAL frames cannot replay onto the restored DB.
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(sidecar));
+        }
+        match std::fs::copy(path, &db) {
             Ok(bytes) => {
-                let message = format!("{verb} {bytes} bytes to {}", to.display());
+                let message = format!("Restored {bytes} bytes to {}", db.display());
                 self.status = message.clone();
                 self.push_toast(message);
             }
             Err(err) => {
-                let message = format!("{verb} failed: {err}");
+                let message = format!("Restore failed: {err}");
                 self.status = message.clone();
                 self.push_toast(message);
             }
@@ -558,6 +572,7 @@ fn export_ext(format: super::ExportFileKind) -> &'static str {
     match format {
         super::ExportFileKind::Csv => "csv",
         super::ExportFileKind::Json => "json",
+        super::ExportFileKind::Excel => "xlsx",
         super::ExportFileKind::Sql => "sql",
     }
 }

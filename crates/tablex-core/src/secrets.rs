@@ -1,13 +1,14 @@
 //! Connection secrets kept out of `connections.json`.
 //!
-//! Linux (and tests) use a mode-0600 `keychain.json` beside the connection
-//! file. macOS uses `security` generic passwords (`-s TableX`). The `keyring`
-//! crate is intentionally not a dependency.
+//! macOS uses `security` generic passwords (`-s TableX`). Linux uses `secret-tool`
+//! (FreeDesktop Secret Service), falling back to mode-0600 `keychain.json`.
+//! Windows uses `Windows.Security.Credentials.PasswordVault`, falling back to `keychain.json`.
+//! The `keyring` crate is intentionally not a dependency.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,8 @@ use uuid::Uuid;
 
 use crate::config::{ConnectionConfig, PasswordStorage};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[allow(dead_code)]
 const SERVICE: &str = "TableX";
 
 #[derive(Clone, Copy)]
@@ -123,9 +125,24 @@ fn write_or_delete(store_path: &Path, account: &str, secret: &str) -> bool {
 }
 
 pub fn load(store_path: &Path, account: &str) -> Option<String> {
+    #[cfg(not(test))]
     #[cfg(target_os = "macos")]
     {
         if let Some(secret) = load_macos(account) {
+            return Some(secret);
+        }
+    }
+    #[cfg(not(test))]
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(secret) = load_linux(account) {
+            return Some(secret);
+        }
+    }
+    #[cfg(not(test))]
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(secret) = load_windows(account) {
             return Some(secret);
         }
     }
@@ -133,9 +150,24 @@ pub fn load(store_path: &Path, account: &str) -> Option<String> {
 }
 
 pub fn store(store_path: &Path, account: &str, secret: &str) -> bool {
+    #[cfg(not(test))]
     #[cfg(target_os = "macos")]
     {
         if store_macos(account, secret) {
+            return true;
+        }
+    }
+    #[cfg(not(test))]
+    #[cfg(target_os = "linux")]
+    {
+        if store_linux(account, secret) {
+            return true;
+        }
+    }
+    #[cfg(not(test))]
+    #[cfg(target_os = "windows")]
+    {
+        if store_windows(account, secret) {
             return true;
         }
     }
@@ -143,17 +175,120 @@ pub fn store(store_path: &Path, account: &str, secret: &str) -> bool {
 }
 
 pub fn delete(store_path: &Path, account: &str) {
+    #[cfg(not(test))]
     #[cfg(target_os = "macos")]
     {
         delete_macos(account);
     }
+    #[cfg(not(test))]
+    #[cfg(target_os = "linux")]
+    {
+        delete_linux(account);
+    }
+    #[cfg(not(test))]
+    #[cfg(target_os = "windows")]
+    {
+        delete_windows(account);
+    }
     delete_file(store_path, account);
 }
 
+#[allow(dead_code)]
 #[cfg(target_os = "macos")]
 fn load_macos(account: &str) -> Option<String> {
     let output = Command::new("security")
-        .args(["find-generic-password", "-s", SERVICE, "-a", account, "-w"])
+        .args(["find-generic-password", "-s", SERVICE, "-a", account, "-g"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_macos_security_g_password(&stderr)
+}
+
+#[allow(dead_code)]
+fn parse_macos_security_g_password(stderr: &str) -> Option<String> {
+    for line in stderr.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("password: ") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(hex_and_tail) = rest.strip_prefix("0x") {
+            let hex: String = hex_and_tail
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
+            if hex.len() % 2 != 0 {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(hex.len() / 2);
+            for pair in hex.as_bytes().chunks_exact(2) {
+                let s = std::str::from_utf8(pair).ok()?;
+                bytes.push(u8::from_str_radix(s, 16).ok()?);
+            }
+            let decoded = String::from_utf8(bytes).ok()?;
+            return if decoded.is_empty() {
+                None
+            } else {
+                Some(decoded)
+            };
+        }
+        if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
+            let inner = &rest[1..rest.len() - 1];
+            return if inner.is_empty() {
+                None
+            } else {
+                Some(inner.to_string())
+            };
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+#[cfg(target_os = "macos")]
+fn store_macos(account: &str, secret: &str) -> bool {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut hex = String::with_capacity(secret.len() * 2);
+    for byte in secret.as_bytes() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    let escaped_account = account.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut child = match Command::new("security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(
+            stdin,
+            "add-generic-password -U -s \"{SERVICE}\" -a \"{escaped_account}\" -X {hex}"
+        );
+    }
+    child.wait().map(|status| status.success()).unwrap_or(false)
+}
+
+#[allow(dead_code)]
+#[cfg(target_os = "macos")]
+fn delete_macos(account: &str) {
+    let _ = Command::new("security")
+        .args(["delete-generic-password", "-s", SERVICE, "-a", account])
+        .status();
+}
+
+#[allow(dead_code)]
+#[cfg(target_os = "linux")]
+fn load_linux(account: &str) -> Option<String> {
+    let output = Command::new("secret-tool")
+        .args(["lookup", "service", SERVICE, "account", account])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -168,28 +303,100 @@ fn load_macos(account: &str) -> Option<String> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn store_macos(account: &str, secret: &str) -> bool {
-    Command::new("security")
+#[allow(dead_code)]
+#[cfg(target_os = "linux")]
+fn store_linux(account: &str, secret: &str) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+    let label = format!("{SERVICE} ({account})");
+    let mut child = match Command::new("secret-tool")
         .args([
-            "add-generic-password",
-            "-U",
-            "-s",
+            "store",
+            &format!("--label={label}"),
+            "service",
             SERVICE,
-            "-a",
+            "account",
             account,
-            "-w",
-            secret,
         ])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(secret.as_bytes());
+    }
+    child.wait().map(|status| status.success()).unwrap_or(false)
 }
 
-#[cfg(target_os = "macos")]
-fn delete_macos(account: &str) {
-    let _ = Command::new("security")
-        .args(["delete-generic-password", "-s", SERVICE, "-a", account])
+#[allow(dead_code)]
+#[cfg(target_os = "linux")]
+fn delete_linux(account: &str) {
+    let _ = Command::new("secret-tool")
+        .args(["clear", "service", SERVICE, "account", account])
+        .status();
+}
+
+#[allow(dead_code)]
+#[cfg(target_os = "windows")]
+fn load_windows(account: &str) -> Option<String> {
+    let escaped_account = account.replace('\'', "''");
+    let script = format!(
+        "$v = New-Object Windows.Security.Credentials.PasswordVault; try {{ $c = $v.Retrieve('{SERVICE}', '{escaped_account}'); $c.RetrievePassword(); [Console]::Out.Write($c.Password) }} catch {{ exit 1 }}"
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let secret = text.trim_end_matches(['\n', '\r']);
+    if secret.is_empty() {
+        None
+    } else {
+        Some(secret.to_string())
+    }
+}
+
+#[allow(dead_code)]
+#[cfg(target_os = "windows")]
+fn store_windows(account: &str, secret: &str) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+    let escaped_account = account.replace('\'', "''");
+    let script = format!(
+        "$s = [Console]::In.ReadToEnd(); $v = New-Object Windows.Security.Credentials.PasswordVault; $c = New-Object Windows.Security.Credentials.PasswordCredential('{SERVICE}', '{escaped_account}', $s); $v.Add($c)"
+    );
+    let mut child = match Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(secret.as_bytes());
+    }
+    child.wait().map(|status| status.success()).unwrap_or(false)
+}
+
+#[allow(dead_code)]
+#[cfg(target_os = "windows")]
+fn delete_windows(account: &str) {
+    let escaped_account = account.replace('\'', "''");
+    let script = format!(
+        "$v = New-Object Windows.Security.Credentials.PasswordVault; try {{ $c = $v.Retrieve('{SERVICE}', '{escaped_account}'); $v.Remove($c) }} catch {{}}"
+    );
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .status();
 }
 
@@ -234,15 +441,21 @@ fn write_file(path: &Path, file: &KeychainFile) -> bool {
         Ok(text) => text + "\n",
         Err(_) => return false,
     };
-    if fs::write(path, text).is_err() {
-        return false;
-    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true).mode(0o600);
+        if let Ok(mut f) = opts.open(path) {
+            return f.write_all(text.as_bytes()).is_ok();
+        }
+        false
     }
-    true
+    #[cfg(not(unix))]
+    {
+        fs::write(path, text).is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -283,5 +496,25 @@ mod tests {
         delete_connection_secrets(&store, config.id);
         assert!(load(&store, &account(config.id, SecretSlot::SshPassword)).is_none());
         assert!(load(&store, &account(config.id, SecretSlot::SshPassphrase)).is_none());
+    }
+
+    #[test]
+    fn parse_macos_security_g_handles_ascii_and_utf8_hex() {
+        assert_eq!(
+            parse_macos_security_g_password("password: \"plainpass123\"\n").as_deref(),
+            Some("plainpass123")
+        );
+        assert_eq!(
+            parse_macos_security_g_password("password: \"qa p@ss\"w0rd\"\n").as_deref(),
+            Some("qa p@ss\"w0rd")
+        );
+        assert_eq!(
+            parse_macos_security_g_password(
+                "password: 0x70C3A4737377C3B67264  \"p\\303\\244ssw\\303\\266rd\"\n"
+            )
+            .as_deref(),
+            Some("pässwörd")
+        );
+        assert_eq!(parse_macos_security_g_password("password: \"\"\n"), None);
     }
 }

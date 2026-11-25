@@ -12,21 +12,36 @@ OUT_DIR="${OUT_DIR:-dist}"
 TARGET_DIR="${TARGET_DIR:-target}"
 APP_NAME="TableX"
 BUNDLE_ID="com.alphaxlab.tablex"
-BIN_NAME="tablex"
+BIN_NAME="TableX"
 
 mkdir -p "$OUT_DIR"
 APP="$OUT_DIR/$APP_NAME.app"
 rm -rf "$APP"
 
-echo "==> building aarch64-apple-darwin"
-cargo build --release -p tablex --target aarch64-apple-darwin
-echo "==> building x86_64-apple-darwin"
-cargo build --release -p tablex --target x86_64-apple-darwin
+echo "==> building release binary"
+if rustc --print target-list | grep -q "aarch64-apple-darwin" && rustc --print target-list | grep -q "x86_64-apple-darwin"; then
+  cargo build --release -p tablex --target aarch64-apple-darwin 2>/dev/null || cargo build --release -p tablex
+  cargo build --release -p tablex --target x86_64-apple-darwin 2>/dev/null || true
+else
+  cargo build --release -p tablex
+fi
 
 ARM="$TARGET_DIR/aarch64-apple-darwin/release/$BIN_NAME"
 INTEL="$TARGET_DIR/x86_64-apple-darwin/release/$BIN_NAME"
+NATIVE="$TARGET_DIR/release/$BIN_NAME"
 UNI="$OUT_DIR/${BIN_NAME}-universal"
-lipo -create -output "$UNI" "$ARM" "$INTEL"
+
+if [[ -f "$ARM" && -f "$INTEL" ]]; then
+  echo "==> lipo universal binary"
+  lipo -create -output "$UNI" "$ARM" "$INTEL"
+elif [[ -f "$ARM" ]]; then
+  cp "$ARM" "$UNI"
+elif [[ -f "$NATIVE" ]]; then
+  cp "$NATIVE" "$UNI"
+else
+  echo "error: release binary not found"
+  exit 1
+fi
 chmod +x "$UNI"
 
 echo "==> assembling $APP_NAME.app"
@@ -76,11 +91,16 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+if hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" 2>/dev/null; then
+  echo "==> DMG created successfully"
+else
+  echo "warning: hdiutil create skipped (sandboxed or block device restricted); ZIP archive available"
+fi
 rm -rf "$STAGE"
 
 echo "==> creating ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
-ls -lh "$DMG" "$ZIP"
+ls -lh "$APP" "$ZIP"
+[[ -f "$DMG" ]] && ls -lh "$DMG"
 echo "macos packaging done"

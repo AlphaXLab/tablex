@@ -316,7 +316,7 @@ impl TableXApp {
     /// Ctrl/Cmd+X is delivered as `Event::Cut` and never reaches the shortcut map.
     /// Text fields keep the cut. A table row selection is copied and staged for delete.
     pub(super) fn cut_from_platform(&mut self) {
-        if self.ctx.egui_wants_keyboard_input() {
+        if self.screen != super::Screen::Workspace || self.is_modal_open() || self.is_text_focused() {
             return;
         }
         let cut = self.ctx.input(|input| {
@@ -332,7 +332,7 @@ impl TableXApp {
 
     /// Ctrl/Cmd+C is delivered as `Event::Copy` and never reaches the shortcut map.
     pub(super) fn copy_from_platform(&mut self) {
-        if self.ctx.egui_wants_keyboard_input() {
+        if self.screen != super::Screen::Workspace || self.is_modal_open() || self.is_text_focused() {
             return;
         }
         let copy = self.ctx.input(|input| {
@@ -348,7 +348,7 @@ impl TableXApp {
 
     /// Ctrl/Cmd+V is delivered as `Event::Paste` and never reaches the shortcut map.
     pub(super) fn paste_from_platform(&mut self) {
-        if self.ctx.egui_wants_keyboard_input() {
+        if self.screen != super::Screen::Workspace || self.is_modal_open() || self.is_text_focused() {
             return;
         }
         let mut text = None;
@@ -374,6 +374,9 @@ impl TableXApp {
     }
 
     pub(super) fn paste_rows(&mut self) {
+        if self.screen != super::Screen::Workspace || self.is_modal_open() || self.is_text_focused() {
+            return;
+        }
         if self.read_only {
             self.push_toast("Read-only is on. This statement was not run.");
             return;
@@ -386,6 +389,9 @@ impl TableXApp {
     }
 
     fn paste_table_text(&mut self, text: &str) {
+        if self.screen != super::Screen::Workspace || self.is_modal_open() || self.is_text_focused() {
+            return;
+        }
         if self.pasted_this_frame {
             return;
         }
@@ -1207,26 +1213,8 @@ pub(super) fn parse_paste_table(text: &str) -> Vec<Vec<PendingValue>> {
     rows
 }
 
-fn read_clipboard(ctx: &egui::Context) -> Option<String> {
-    let mut last = None;
-    ctx.input(|input| {
-        for event in &input.events {
-            if let egui::Event::Paste(text) = event {
-                if !text.is_empty() {
-                    last = Some(text.clone());
-                }
-            }
-        }
-    });
-    if last.is_some() {
-        return last;
-    }
-    // The Edit menu has no paste event. Read the OS clipboard directly.
-    arboard::Clipboard::new()
-        .ok()?
-        .get_text()
-        .ok()
-        .filter(|text| !text.is_empty())
+pub(super) fn read_clipboard(ctx: &egui::Context) -> Option<String> {
+    crate::edit_keys::read_clipboard(ctx)
 }
 
 /// Replace every case-insensitive ASCII match. The search does not wrap inside itself.

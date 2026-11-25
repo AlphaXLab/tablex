@@ -44,6 +44,7 @@ impl MysqlSession {
         if !config.ssl_key.trim().is_empty() {
             options = options.ssl_client_key(config.ssl_key.trim());
         }
+        exec::preflight_tcp(config.host.trim(), config.port).await?;
         let pool = MySqlPoolOptions::new()
             .max_connections(5)
             .acquire_timeout(Duration::from_secs(20))
@@ -261,6 +262,34 @@ impl DatabaseSession for MysqlSession {
             }
         }
         exec::run_sql(&self.pool, sql, max_rows.max(1), &self.secret, decode_row).await
+    }
+
+    async fn execute_read_only(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        exec::check_read_only_single_statement(EngineKind::Mysql, sql)?;
+        let database = self
+            .current_database
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let prelude = database
+            .filter(|name| !name.is_empty())
+            .and_then(|d| tablex_core::session_schema_sql(EngineKind::Mysql, &d).ok().flatten());
+        let mut setup: Vec<&str> = Vec::new();
+        if let Some(ref p) = prelude {
+            setup.push(p.as_str());
+        }
+        setup.push("SET SESSION TRANSACTION READ ONLY");
+        setup.push("START TRANSACTION READ ONLY");
+        exec::run_sql_bracketed(
+            &self.pool,
+            &setup,
+            sql,
+            &["ROLLBACK", "SET SESSION TRANSACTION READ WRITE"],
+            max_rows.max(1),
+            &self.secret,
+            decode_row,
+        )
+        .await
     }
 
     async fn cancel(&self) -> Result<()> {

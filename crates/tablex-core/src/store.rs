@@ -84,6 +84,23 @@ pub struct SavedWorkspace {
     pub axis: String,
 }
 
+/// A saved query snippet / favorite.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedQuery {
+    pub id: Uuid,
+    pub title: String,
+    pub sql: String,
+}
+
+/// A statement from execution history.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedHistoryEntry {
+    pub at: String,
+    pub sql: String,
+    #[serde(default)]
+    pub failed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoreFile {
     #[serde(default = "default_version")]
@@ -114,6 +131,10 @@ struct StoreFile {
     /// View Using Encoding selection (`utf-8`, `hex`, …).
     #[serde(default)]
     view_encoding: String,
+    #[serde(default)]
+    saved_queries: Vec<SavedQuery>,
+    #[serde(default)]
+    history: Vec<SavedHistoryEntry>,
 }
 
 fn default_true() -> bool {
@@ -140,6 +161,8 @@ pub struct ConnectionStore {
     toolbar_items: Vec<String>,
     workspaces: Vec<SavedWorkspace>,
     view_encoding: String,
+    saved_queries: Vec<SavedQuery>,
+    history: Vec<SavedHistoryEntry>,
 }
 
 impl ConnectionStore {
@@ -158,6 +181,8 @@ impl ConnectionStore {
                 toolbar_items: Vec::new(),
                 workspaces: Vec::new(),
                 view_encoding: String::new(),
+                saved_queries: Vec::new(),
+                history: Vec::new(),
             });
         }
         let text = fs::read_to_string(&path)?;
@@ -174,6 +199,8 @@ impl ConnectionStore {
             toolbar_items: file.toolbar_items,
             workspaces: file.workspaces,
             view_encoding: file.view_encoding,
+            saved_queries: file.saved_queries,
+            history: file.history,
         })
     }
 
@@ -194,6 +221,8 @@ impl ConnectionStore {
             toolbar_items: Vec::new(),
             workspaces: Vec::new(),
             view_encoding: String::new(),
+            saved_queries: Vec::new(),
+            history: Vec::new(),
         }
     }
 
@@ -219,6 +248,8 @@ impl ConnectionStore {
             toolbar_items: self.toolbar_items.clone(),
             workspaces: self.workspaces.clone(),
             view_encoding: self.view_encoding.clone(),
+            saved_queries: self.saved_queries.clone(),
+            history: self.history.clone(),
         };
         let text = serde_json::to_string_pretty(&file)? + "\n";
         let tmp = self.path.with_extension("json.tmp");
@@ -318,6 +349,55 @@ impl ConnectionStore {
 
     pub fn set_view_encoding(&mut self, encoding: &str) {
         self.view_encoding = encoding.to_string();
+    }
+
+    pub fn saved_queries(&self) -> &[SavedQuery] {
+        &self.saved_queries
+    }
+
+    pub fn set_saved_queries(&mut self, queries: Vec<SavedQuery>) {
+        self.saved_queries = queries;
+    }
+
+    pub fn add_saved_query(&mut self, title: String, sql: String) -> Uuid {
+        let id = Uuid::new_v4();
+        self.saved_queries.push(SavedQuery { id, title, sql });
+        id
+    }
+
+    pub fn remove_saved_query(&mut self, id: Uuid) -> bool {
+        if let Some(pos) = self.saved_queries.iter().position(|q| q.id == id) {
+            self.saved_queries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn history(&self) -> &[SavedHistoryEntry] {
+        &self.history
+    }
+
+    pub fn set_history(&mut self, history: Vec<SavedHistoryEntry>) {
+        self.history = history;
+    }
+
+    pub fn push_history(&mut self, at: String, sql: String, failed: bool) {
+        // Avoid duplicate consecutive entries if same query is run repeatedly
+        if let Some(last) = self.history.last() {
+            if last.sql == sql && last.failed == failed {
+                return;
+            }
+        }
+        self.history.push(SavedHistoryEntry { at, sql, failed });
+        if self.history.len() > 300 {
+            let drop_count = self.history.len() - 300;
+            self.history.drain(0..drop_count);
+        }
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
     }
 }
 

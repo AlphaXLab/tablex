@@ -49,6 +49,7 @@ impl PostgresSession {
         if !config.ssl_key.trim().is_empty() {
             options = options.ssl_client_key(config.ssl_key.trim());
         }
+        exec::preflight_tcp(config.host.trim(), config.port).await?;
         let pool = PgPoolOptions::new()
             .max_connections(5)
             .acquire_timeout(Duration::from_secs(20))
@@ -163,10 +164,103 @@ fn decode_cell(row: &PgRow, index: usize) -> CellValue {
     if let Some(cell) = try_text::<_, sqlx::types::Decimal>(row, index) {
         return cell;
     }
+    if let Some(cell) = try_pg_array::<String>(row, index, true) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<i32>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<i64>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<i16>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<f64>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<f32>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<bool>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<uuid::Uuid>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<sqlx::types::Decimal>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<chrono::NaiveDate>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<chrono::NaiveTime>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<chrono::NaiveDateTime>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<chrono::DateTime<chrono::Utc>>(row, index, false) {
+        return cell;
+    }
+    if let Some(cell) = try_pg_array::<serde_json::Value>(row, index, true) {
+        return cell;
+    }
     if let Some(cell) = decode::try_bytes(row, index) {
         return cell;
     }
+    // Only use `as_str()` on text-protocol results (`raw_sql`). On binary-protocol
+    // results (`fetch_table`), raw wire bytes contain binary headers/NULs and must
+    // never be interpreted as UTF-8 text.
+    if let Ok(raw) = row.try_get_raw(index) {
+        if raw.format() == sqlx::postgres::PgValueFormat::Text {
+            if let Ok(text) = raw.as_str() {
+                return CellValue::Text(text.to_string());
+            }
+        }
+    }
     decode::fallback(&type_name)
+}
+
+fn try_pg_array<'a, T>(row: &'a PgRow, index: usize, quote_text: bool) -> Option<CellValue>
+where
+    Vec<Option<T>>: sqlx::Decode<'a, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+    T: ToString,
+{
+    let items = row.try_get::<Vec<Option<T>>, _>(index).ok()?;
+    let mut out = String::from("{");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match item {
+            None => out.push_str("NULL"),
+            Some(val) => {
+                let s = val.to_string();
+                if quote_text && pg_array_elem_needs_quotes(&s) {
+                    out.push('"');
+                    for ch in s.chars() {
+                        if ch == '"' || ch == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                    out.push('"');
+                } else {
+                    out.push_str(&s);
+                }
+            }
+        }
+    }
+    out.push('}');
+    Some(CellValue::Text(out))
+}
+
+fn pg_array_elem_needs_quotes(s: &str) -> bool {
+    s.is_empty()
+        || s.eq_ignore_ascii_case("null")
+        || s.chars()
+            .any(|c| c == ',' || c == '"' || c == '\\' || c == '{' || c == '}' || c.is_whitespace())
 }
 
 #[async_trait]
@@ -274,6 +368,34 @@ impl DatabaseSession for PostgresSession {
             }
         }
         exec::run_sql(&self.pool, sql, max_rows.max(1), &self.secret, decode_row).await
+    }
+
+    async fn execute_read_only(&self, sql: &str, max_rows: u64) -> Result<StatementOutcome> {
+        exec::check_read_only_single_statement(EngineKind::Postgres, sql)?;
+        let schema = self
+            .search_path
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let prelude = schema
+            .filter(|name| !name.is_empty())
+            .and_then(|s| tablex_core::session_schema_sql(EngineKind::Postgres, &s).ok().flatten());
+        let mut setup: Vec<&str> = Vec::new();
+        if let Some(ref p) = prelude {
+            setup.push(p.as_str());
+        }
+        setup.push("SET default_transaction_read_only = on");
+        setup.push("BEGIN READ ONLY");
+        exec::run_sql_bracketed(
+            &self.pool,
+            &setup,
+            sql,
+            &["ROLLBACK", "RESET default_transaction_read_only"],
+            max_rows.max(1),
+            &self.secret,
+            decode_row,
+        )
+        .await
     }
 
     async fn cancel(&self) -> Result<()> {

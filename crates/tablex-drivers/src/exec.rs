@@ -5,8 +5,8 @@ use sqlx::{Encode, Executor, IntoArguments, Type};
 use tokio::sync::mpsc;
 
 use tablex_core::{
-    BatchCursor, CellValue, ColumnInfo, Error, ImportTxn, Result, ResultBatch, ResultSet,
-    StatementOutcome,
+    BatchCursor, CellValue, ColumnInfo, EngineKind, Error, ImportTxn, Result, ResultBatch,
+    ResultSet, StatementOutcome,
 };
 
 use crate::decode;
@@ -138,6 +138,303 @@ where
         .await
         .map_err(|err| sql_err(err, secret))?;
     run_sql_on(&mut *conn, sql, max_rows, secret, decode_row).await
+}
+
+/// Defence-in-depth guard for driver-level `execute_read_only`: rejects
+/// multi-statement batches (e.g. `COMMIT; BEGIN READ WRITE; DELETE ...`) and
+/// session/transaction-control statements that could escape a read-only bracket.
+/// Strip SQL comments and string literals from `sql` (preserving code outside them),
+/// and return whether any MySQL executable comment (`/*! ... */`) outside quotes
+/// contains a write/control keyword or follows a semicolon.
+fn strip_comments_and_strings(engine: EngineKind, sql: &str) -> (String, bool) {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    let mut out = String::with_capacity(sql.len());
+    let mut seen_semicolon = false;
+    let mut bad_mysql_exec_comment = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        // Single-quoted literal
+        if ch == '\'' {
+            i += 1;
+            while i < chars.len() {
+                if engine == EngineKind::Mysql && chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Double-quoted or backtick identifier
+        if ch == '"' || ch == '`' {
+            let quote = ch;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == quote {
+                    if chars.get(i + 1) == Some(&quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Line comment: -- or MySQL #
+        if (ch == '-' && chars.get(i + 1) == Some(&'-'))
+            || (engine == EngineKind::Mysql && ch == '#')
+        {
+            i += if ch == '#' { 1 } else { 2 };
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Block comment: /* ... */ (and MySQL /*! ... */)
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            if engine == EngineKind::Mysql && chars.get(i + 2) == Some(&'!') {
+                // Collect body inside /*!digits ... */
+                i += 3;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let mut body = String::new();
+                while i < chars.len() {
+                    if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        i += 2;
+                        break;
+                    }
+                    body.push(chars[i]);
+                    i += 1;
+                }
+                let body_head = body
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .find(|w| !w.is_empty())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_safe_mysql_hint = matches!(
+                    body_head.as_str(),
+                    "sql_no_cache"
+                        | "sql_cache"
+                        | "straight_join"
+                        | "high_priority"
+                        | "low_priority"
+                        | "sql_small_result"
+                        | "sql_big_result"
+                        | "sql_buffer_result"
+                        | "sql_calc_found_rows"
+                );
+                if body.contains(';')
+                    || is_denied_read_only_head(&body_head)
+                    || (seen_semicolon && !is_safe_mysql_hint)
+                {
+                    bad_mysql_exec_comment = true;
+                }
+                out.push(' ');
+                continue;
+            }
+            i += 2;
+            let mut depth = 1;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        if ch == ';' {
+            seen_semicolon = true;
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    (out, bad_mysql_exec_comment)
+}
+
+fn is_denied_read_only_head(head: &str) -> bool {
+    matches!(
+        head,
+        "commit"
+            | "rollback"
+            | "begin"
+            | "start"
+            | "end"
+            | "set"
+            | "reset"
+            | "attach"
+            | "detach"
+            | "do"
+            | "call"
+            | "copy"
+            | "discard"
+            | "vacuum"
+            | "analyze"
+            | "cluster"
+            | "lock"
+            | "refresh"
+            | "xa"
+            | "insert"
+            | "update"
+            | "delete"
+            | "drop"
+            | "alter"
+            | "create"
+            | "truncate"
+            | "replace"
+            | "grant"
+            | "revoke"
+            | "merge"
+            | "reindex"
+            | "exec"
+            | "execute"
+    )
+}
+
+pub fn check_read_only_single_statement(engine: EngineKind, sql: &str) -> Result<()> {
+    let (code_only, bad_mysql_exec_comment) = strip_comments_and_strings(engine, sql);
+    if bad_mysql_exec_comment {
+        return Err(Error::msg(
+            "Read-only mode blocks write or multi-statement MySQL executable comments.",
+        ));
+    }
+    let parts = tablex_core::split_statements_for(sql, engine);
+    if parts.len() > 1 {
+        return Err(Error::msg(
+            "Read-only mode only allows one statement at a time.",
+        ));
+    }
+    let mut words = code_only
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty());
+    let head = words.next().unwrap_or("").to_ascii_lowercase();
+    if is_denied_read_only_head(&head) {
+        return Err(Error::msg(
+            "Read-only mode blocks write, transaction, and session control statements.",
+        ));
+    }
+    if engine == EngineKind::Sqlite && head == "pragma" {
+        if code_only.contains('=') {
+            return Err(Error::msg(
+                "Read-only mode blocks modifying SQLite PRAGMA settings.",
+            ));
+        }
+        if code_only.contains('(') {
+            let pragma_name = words.next().unwrap_or("").to_ascii_lowercase();
+            let safe_call = matches!(
+                pragma_name.as_str(),
+                "table_info"
+                    | "table_xinfo"
+                    | "index_list"
+                    | "index_info"
+                    | "index_xinfo"
+                    | "foreign_key_list"
+                    | "foreign_key_check"
+                    | "integrity_check"
+                    | "quick_check"
+            );
+            if !safe_call {
+                return Err(Error::msg(
+                    "Read-only mode blocks modifying SQLite PRAGMA settings.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fast TCP reachability check before handing off to a connection pool, so a
+/// closed port reports `Connection refused` immediately instead of retrying
+/// until `acquire_timeout` (20 s).
+pub async fn preflight_tcp(host: &str, port: u16) -> Result<()> {
+    let host = host.trim();
+    if host.is_empty() || host.starts_with('/') {
+        return Ok(());
+    }
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(Error::msg(format!(
+            "Could not connect to {host}:{port}: {err}"
+        ))),
+        Err(_) => Err(Error::msg(format!(
+            "Connection timed out to {host}:{port}"
+        ))),
+    }
+}
+
+/// Run `setup` statements, then `sql`, then `cleanup` statements on one pooled connection.
+/// If any cleanup statement fails, the connection is closed rather than returned dirty.
+pub async fn run_sql_bracketed<DB, F>(
+    pool: &Pool<DB>,
+    setup: &[&str],
+    sql: &str,
+    cleanup: &[&str],
+    max_rows: u64,
+    secret: &str,
+    decode_row: F,
+) -> Result<StatementOutcome>
+where
+    DB: sqlx::Database,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    DB::QueryResult: RowsAffected,
+    F: Fn(&DB::Row) -> Vec<CellValue>,
+{
+    let mut conn = pool.acquire().await.map_err(|err| sql_err(err, secret))?;
+    for stmt in setup {
+        if let Err(err) = sqlx::raw_sql(sqlx::AssertSqlSafe((*stmt).to_owned()))
+            .execute(&mut *conn)
+            .await
+        {
+            for clean in cleanup {
+                let _ = sqlx::raw_sql(sqlx::AssertSqlSafe((*clean).to_owned()))
+                    .execute(&mut *conn)
+                    .await;
+            }
+            return Err(sql_err(err, secret));
+        }
+    }
+    let result = run_sql_on(&mut *conn, sql, max_rows, secret, decode_row).await;
+    let mut cleanup_failed = false;
+    for clean in cleanup {
+        if sqlx::raw_sql(sqlx::AssertSqlSafe((*clean).to_owned()))
+            .execute(&mut *conn)
+            .await
+            .is_err()
+        {
+            cleanup_failed = true;
+        }
+    }
+    if cleanup_failed {
+        let _ = conn.close().await;
+    }
+    result
 }
 
 pub async fn run_page<DB, F>(
@@ -439,5 +736,77 @@ where
                 .map_err(|err| sql_err(err, &self.secret))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_read_only_single_statement;
+    use tablex_core::EngineKind;
+
+    #[test]
+    fn read_only_checker_handles_v6_edge_cases() {
+        // V6-2: MySQL hints & string literals allowed; write/multi-stmt executable comments blocked.
+        assert!(check_read_only_single_statement(
+            EngineKind::Mysql,
+            "SELECT /*!40001 SQL_NO_CACHE */ 1"
+        )
+        .is_ok());
+        assert!(check_read_only_single_statement(
+            EngineKind::Mysql,
+            "SELECT 1; /*!40001 SQL_NO_CACHE */"
+        )
+        .is_ok());
+        assert!(
+            check_read_only_single_statement(EngineKind::Mysql, "SELECT '/*! DELETE */'").is_ok()
+        );
+        assert!(check_read_only_single_statement(
+            EngineKind::Mysql,
+            "/*! DELETE FROM victim WHERE id=3 */"
+        )
+        .is_err());
+        assert!(check_read_only_single_statement(
+            EngineKind::Mysql,
+            "SELECT 1; /*! DELETE FROM victim */"
+        )
+        .is_err());
+        assert!(check_read_only_single_statement(
+            EngineKind::Mysql,
+            "/*!40001 SQL_NO_CACHE; DELETE FROM victim WHERE id=6 */"
+        )
+        .is_err());
+
+        // V6-3: ANALYZE, CLUSTER, LOCK, REFRESH blocked at driver level.
+        assert!(
+            check_read_only_single_statement(EngineKind::Postgres, "ANALYZE victim").is_err()
+        );
+        assert!(
+            check_read_only_single_statement(EngineKind::Postgres, "CLUSTER victim").is_err()
+        );
+        assert!(
+            check_read_only_single_statement(EngineKind::Postgres, "LOCK TABLE victim").is_err()
+        );
+        assert!(check_read_only_single_statement(
+            EngineKind::Postgres,
+            "REFRESH MATERIALIZED VIEW v"
+        )
+        .is_err());
+
+        // V6-4: trailing comments containing `=` must not reject safe SQLite PRAGMA reads.
+        assert!(check_read_only_single_statement(
+            EngineKind::Sqlite,
+            "PRAGMA query_only -- foo=bar"
+        )
+        .is_ok());
+        assert!(check_read_only_single_statement(
+            EngineKind::Sqlite,
+            "PRAGMA table_info('t') -- a=b"
+        )
+        .is_ok());
+        assert!(check_read_only_single_statement(
+            EngineKind::Sqlite,
+            "PRAGMA query_only = OFF"
+        )
+        .is_err());
     }
 }

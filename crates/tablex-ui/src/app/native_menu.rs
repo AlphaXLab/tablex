@@ -107,14 +107,19 @@ mod macos {
                     enabled,
                     checked,
                 } => {
-                    let accelerator = shortcut.as_ref().and_then(accelerator_for);
-                    if *checked {
-                        let item =
-                            CheckMenuItem::with_id(action.id(), label, *enabled, true, accelerator);
+                    if *action == MenuAction::FullScreen {
+                        let item = PredefinedMenuItem::fullscreen(None);
                         let _ = parent.append(&item);
                     } else {
-                        let item = MenuItem::with_id(action.id(), label, *enabled, accelerator);
-                        let _ = parent.append(&item);
+                        let accelerator = shortcut.as_ref().and_then(accelerator_for);
+                        if *checked {
+                            let item =
+                                CheckMenuItem::with_id(action.id(), label, *enabled, true, accelerator);
+                            let _ = parent.append(&item);
+                        } else {
+                            let item = MenuItem::with_id(action.id(), label, *enabled, accelerator);
+                            let _ = parent.append(&item);
+                        }
                     }
                 }
             }
@@ -132,7 +137,7 @@ mod macos {
                 }),
             ),
             SystemItem::Services => PredefinedMenuItem::services(None),
-            SystemItem::Hide => PredefinedMenuItem::hide(None),
+            SystemItem::Hide => PredefinedMenuItem::hide(Some("Hide TableX")),
             SystemItem::HideOthers => PredefinedMenuItem::hide_others(None),
             SystemItem::ShowAll => PredefinedMenuItem::show_all(None),
             SystemItem::Quit => PredefinedMenuItem::quit(Some("Quit TableX")),

@@ -541,7 +541,7 @@ mod tests {
     fn picker_content_width_matches_seven_day_cells() {
         assert!((PICKER_CONTENT_W - DAY_W * 7.0).abs() < f32::EPSILON);
         // Compact: calendar grid + padding only (~244 pt outer), not the old ~280+ stretch.
-        assert!(PICKER_CONTENT_W + PICKER_PAD * 2.0 < 260.0);
+        const _: () = assert!(PICKER_CONTENT_W + PICKER_PAD * 2.0 < 260.0);
     }
 
     #[test]

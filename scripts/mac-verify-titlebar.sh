@@ -19,13 +19,12 @@ fi
 SETTLE_SECS="${SETTLE_SECS:-2}"
 OUT_DIR="${OUT_DIR:-target/mac-verify}"
 APP="$OUT_DIR/TableX.app"
-BIN="target/release/tablex"
+BIN="target/release/TableX"
 mkdir -p "$OUT_DIR"
 
 kill_tablex() {
   # Best-effort; ignore if not running.
-  pkill -x tablex 2>/dev/null || true
-  # .app process name is still the executable (tablex).
+  pkill -x TableX 2>/dev/null || true
   sleep 0.3
 }
 
@@ -77,9 +76,9 @@ capture_launch() {
 
   # If we launched via `open`, the shell pid is not the app; resolve by process name.
   local app_pid
-  app_pid="$(pgrep -nx tablex || true)"
+  app_pid="$(pgrep -nx TableX || true)"
   if [[ -z "$app_pid" ]]; then
-    echo "error: tablex process not found after launch ($label). Log: $log" >&2
+    echo "error: TableX process not found after launch ($label). Log: $log" >&2
     cat "$log" >&2 || true
     return 1
   fi
@@ -108,8 +107,8 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   rm -rf "$APP"
   mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
   cp apps/tablex/Info.plist "$APP/Contents/Info.plist"
-  cp "$BIN" "$APP/Contents/MacOS/tablex"
-  chmod +x "$APP/Contents/MacOS/tablex"
+  cp "$BIN" "$APP/Contents/MacOS/TableX"
+  chmod +x "$APP/Contents/MacOS/TableX"
   if [[ -f assets/icons/TableX.icns ]]; then
     cp assets/icons/TableX.icns "$APP/Contents/Resources/AppIcon.icns"
   fi
@@ -120,7 +119,7 @@ if [[ ! -x "$BIN" ]]; then
   echo "missing $BIN — build first or unset SKIP_BUILD" >&2
   exit 1
 fi
-if [[ ! -x "$APP/Contents/MacOS/tablex" ]]; then
+if [[ ! -x "$APP/Contents/MacOS/TableX" ]]; then
   echo "missing $APP — build first or unset SKIP_BUILD" >&2
   exit 1
 fi

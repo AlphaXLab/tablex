@@ -278,6 +278,12 @@ impl TableXApp {
                             format_changed = true;
                         }
                         if ui
+                            .radio_value(&mut dialog.format, ExportFileKind::Excel, "Excel (.xlsx)")
+                            .changed()
+                        {
+                            format_changed = true;
+                        }
+                        if ui
                             .radio_value(&mut dialog.format, ExportFileKind::Sql, "SQL")
                             .changed()
                         {
@@ -1031,7 +1037,7 @@ impl Clone for ExportPick {
     }
 }
 
-fn render_export(run: &ExportRun, target: &ExportTarget) -> Result<String, String> {
+fn render_export(run: &ExportRun, target: &ExportTarget) -> Result<Vec<u8>, String> {
     let columns: Vec<String> = if let Some(set) = &target.data {
         set.columns
             .iter()
@@ -1058,8 +1064,9 @@ fn render_export(run: &ExportRun, target: &ExportTarget) -> Result<String, Strin
                 delimiter: run.delimiter.clone(),
                 null_as: run.null_as.clone(),
             },
-        )),
-        ExportFileKind::Json => Ok(scripts::json_export(&columns, &rows, &run.null_as)),
+        ).into_bytes()),
+        ExportFileKind::Json => Ok(scripts::json_export(&columns, &rows, &run.null_as).into_bytes()),
+        ExportFileKind::Excel => tablex_core::excel_export(&columns, &rows).map_err(|e| e.to_string()),
         ExportFileKind::Sql => {
             let structure = if run.include_structure {
                 target.defs.as_deref()
@@ -1076,6 +1083,7 @@ fn render_export(run: &ExportRun, target: &ExportTarget) -> Result<String, Strin
                 run.include_structure,
                 run.include_data,
             )
+            .map(|s| s.into_bytes())
             .map_err(|_| "Could not build the SQL export.".to_string())
         }
     }
@@ -1102,6 +1110,7 @@ fn ext_of(format: ExportFileKind) -> &'static str {
     match format {
         ExportFileKind::Csv => "csv",
         ExportFileKind::Json => "json",
+        ExportFileKind::Excel => "xlsx",
         ExportFileKind::Sql => "sql",
     }
 }
@@ -1240,5 +1249,50 @@ mod tests {
         assert!(dismiss_keeps_hidden(true, DumpPhase::Rollback));
         assert!(!dismiss_keeps_hidden(true, DumpPhase::Failed));
         assert!(!dismiss_keeps_hidden(false, DumpPhase::Body));
+    }
+
+    #[test]
+    fn test_render_export_json_and_excel() {
+        let run = ExportRun {
+            engine: EngineKind::Sqlite,
+            format: ExportFileKind::Json,
+            header: true,
+            delimiter: ",".into(),
+            null_as: "null".into(),
+            include_structure: false,
+            include_data: true,
+            pending: 0,
+            failed: None,
+            targets: Vec::new(),
+        };
+        let target = ExportTarget {
+            schema: "main".into(),
+            name: "users".into(),
+            path: std::path::PathBuf::from("/tmp/users.json"),
+            columns: Some(vec!["id".into(), "name".into()]),
+            data: Some(ResultSet {
+                columns: vec![
+                    tablex_core::ColumnInfo { name: "id".into(), type_name: "int".into() },
+                    tablex_core::ColumnInfo { name: "name".into(), type_name: "text".into() },
+                ],
+                rows: vec![
+                    vec![tablex_core::CellValue::Text("1".into()), tablex_core::CellValue::Text("Alice".into())],
+                ],
+                truncated: false,
+            }),
+            defs: None,
+            need_data: true,
+            need_defs: false,
+            truncated: false,
+        };
+        let json_bytes = render_export(&run, &target).unwrap();
+        let json_str = String::from_utf8(json_bytes).unwrap();
+        assert!(json_str.contains("\"Alice\""));
+
+        let mut run_excel = run;
+        run_excel.format = ExportFileKind::Excel;
+        let excel_bytes = render_export(&run_excel, &target).unwrap();
+        assert!(excel_bytes.starts_with(b"PK\x03\x04"));
+        assert_eq!(ext_of(ExportFileKind::Excel), "xlsx");
     }
 }

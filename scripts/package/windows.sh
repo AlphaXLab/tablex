@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package Windows x86_64 tablex.exe (winres .ico already embedded) into a zip.
+# Package Windows x86_64 TableX.exe (winres .ico already embedded) into a zip.
 # Intended for GitHub Actions windows-latest (Git Bash) or a local MSYS shell.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -8,7 +8,7 @@ cd "$ROOT"
 VERSION="${VERSION:?VERSION is required}"
 OUT_DIR="${OUT_DIR:-dist}"
 TARGET_DIR="${TARGET_DIR:-target}"
-BIN_NAME="tablex.exe"
+BIN_NAME="TableX.exe"
 ARCH="x64"
 
 mkdir -p "$OUT_DIR"
@@ -23,7 +23,7 @@ cp assets/icons/TableX.ico "$STAGE/TableX.ico" 2>/dev/null || true
 cat > "$STAGE/README.txt" <<EOF
 TableX ${VERSION} (Windows x64)
 
-Double-click tablex.exe to launch. The app icon is embedded in the executable.
+Double-click TableX.exe to launch. The app icon is embedded in the executable.
 EOF
 
 ZIP="$OUT_DIR/TableX-${VERSION}-windows-${ARCH}.zip"

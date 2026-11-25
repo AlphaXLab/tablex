@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
-	<string>tablex</string>
+	<string>TableX</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.alphaxlab.tablex</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -28,5 +28,41 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>SQLite Database</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>sqlite</string>
+				<string>db</string>
+				<string>sqlite3</string>
+			</array>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Database Connection URL</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>postgres</string>
+				<string>postgresql</string>
+				<string>mysql</string>
+				<string>mariadb</string>
+				<string>sqlserver</string>
+				<string>mssql</string>
+				<string>redis</string>
+				<string>rediss</string>
+				<string>sqlite</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

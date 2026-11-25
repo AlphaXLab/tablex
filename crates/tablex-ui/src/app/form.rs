@@ -421,7 +421,7 @@ impl TableXApp {
                     SshAuthMethod::Password => {
                         form_row(ui, label_w, "SSH password", |ui| {
                             let pass_id = ui.make_persistent_id("form-ssh-password");
-                            crate::edit_keys::show_singleline(
+                            crate::edit_keys::show_singleline_password(
                                 ui,
                                 pass_id,
                                 &mut self.form.ssh_password,
@@ -457,7 +457,7 @@ impl TableXApp {
                         }
                         form_row(ui, label_w, "Passphrase", |ui| {
                             let pass_id = ui.make_persistent_id("form-ssh-passphrase");
-                            crate::edit_keys::show_singleline(
+                            crate::edit_keys::show_singleline_password(
                                 ui,
                                 pass_id,
                                 &mut self.form.ssh_passphrase,
@@ -584,7 +584,7 @@ impl TableXApp {
                     "password"
                 };
                 let pass_id = ui.make_persistent_id("form-password");
-                crate::edit_keys::show_singleline(ui, pass_id, &mut self.form.password, |edit| {
+                crate::edit_keys::show_singleline_password(ui, pass_id, &mut self.form.password, |edit| {
                     edit.password(true)
                         .hint_text(pass_hint)
                         .desired_width(pass_w)

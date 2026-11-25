@@ -5402,6 +5402,7 @@ dependencies = [
  "eframe",
  "muda",
  "rfd",
+ "serde_json",
  "tablex-core",
  "tablex-drivers",
  "tablex-engine",

@@ -96,6 +96,7 @@ impl RowFilter {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn table_select_sql(
     engine: EngineKind,
     schema: &str,
@@ -108,6 +109,35 @@ pub(super) fn table_select_sql(
     limit: u64,
     offset: u64,
 ) -> Option<String> {
+    table_select_sql_with_pk(
+        engine,
+        schema,
+        table,
+        columns,
+        hidden,
+        filters,
+        sort_column,
+        sort_desc,
+        &[],
+        limit,
+        offset,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn table_select_sql_with_pk(
+    engine: EngineKind,
+    schema: &str,
+    table: &str,
+    columns: &[String],
+    hidden: &[String],
+    filters: &[RowFilter],
+    sort_column: Option<&str>,
+    sort_desc: bool,
+    pk_columns: &[String],
+    limit: u64,
+    offset: u64,
+) -> Option<String> {
     let from = qualified_name(engine, schema, table).ok()?;
     let projection = projection(engine, columns, hidden)?;
     let mut sql = format!("SELECT {projection} FROM {from}");
@@ -116,11 +146,26 @@ pub(super) fn table_select_sql(
         sql.push_str(&clause);
     }
     let limit = limit.max(1);
-    let has_order = sort_column.filter(|column| !column.is_empty()).is_some();
+    let mut has_order = false;
     if let Some(column) = sort_column.filter(|column| !column.is_empty()) {
         let quoted = quote_ident(engine, column).ok()?;
         let direction = if sort_desc { "DESC" } else { "ASC" };
         sql.push_str(&format!(" ORDER BY {quoted} {direction}"));
+        has_order = true;
+    } else if !pk_columns.is_empty() {
+        let mut pk_terms = Vec::with_capacity(pk_columns.len());
+        for pk in pk_columns {
+            if !pk.is_empty() {
+                if let Ok(quoted) = quote_ident(engine, pk) {
+                    pk_terms.push(format!("{quoted} ASC"));
+                }
+            }
+        }
+        if !pk_terms.is_empty() {
+            sql.push_str(" ORDER BY ");
+            sql.push_str(&pk_terms.join(", "));
+            has_order = true;
+        }
     }
     match engine {
         EngineKind::SqlServer => {
@@ -175,7 +220,16 @@ pub(super) fn structure_sql(engine: EngineKind, schema: &str, table: &str) -> Op
             }
             let schema_lit = sql_literal(schema);
             Some(format!(
-                "SELECT c.column_name AS name, c.data_type AS type, c.is_nullable AS nullable, \
+                "SELECT c.column_name AS name, \
+                 COALESCE(( \
+                    SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) \
+                    FROM pg_catalog.pg_attribute a \
+                    JOIN pg_catalog.pg_class cls ON cls.oid = a.attrelid \
+                    JOIN pg_catalog.pg_namespace ns ON ns.oid = cls.relnamespace \
+                    WHERE ns.nspname = c.table_schema AND cls.relname = c.table_name \
+                      AND a.attname = c.column_name AND a.attnum > 0 AND NOT a.attisdropped \
+                    LIMIT 1 \
+                 ), c.data_type) AS type, c.is_nullable AS nullable, \
                  c.column_default AS \"default\", \
                  CASE WHEN EXISTS ( \
                     SELECT 1 FROM information_schema.table_constraints tc \
@@ -326,6 +380,244 @@ pub(super) fn index_sql(engine: EngineKind, schema: &str, table: &str) -> Option
                  INNER JOIN sys.schemas s ON s.schema_id = t.schema_id \
                  WHERE s.name = {schema_lit} AND t.name = {table_lit} AND i.name IS NOT NULL \
                  ORDER BY i.name"
+            ))
+        }
+        EngineKind::Redis => None,
+    }
+}
+
+pub(super) fn relation_sql(engine: EngineKind, schema: &str, table: &str) -> Option<String> {
+    let table_lit = sql_literal(table);
+    match engine {
+        EngineKind::Sqlite => Some(format!(
+            "SELECT \
+                'fk_' || f.\"table\" || '_' || f.\"from\" || '_' || f.id AS name, \
+                f.\"from\" AS from_column, \
+                f.\"table\" AS target_table, \
+                f.\"to\" AS target_column, \
+                f.on_update, \
+                f.on_delete \
+             FROM pragma_foreign_key_list({table_lit}) AS f \
+             ORDER BY f.id, f.seq"
+        )),
+        EngineKind::Postgres => {
+            if schema.is_empty() {
+                return None;
+            }
+            let schema_lit = sql_literal(schema);
+            Some(format!(
+                "SELECT \
+                    tc.constraint_name AS name, \
+                    kcu.column_name AS from_column, \
+                    ccu.table_name AS target_table, \
+                    ccu.column_name AS target_column, \
+                    rc.update_rule AS on_update, \
+                    rc.delete_rule AS on_delete \
+                 FROM information_schema.table_constraints tc \
+                 JOIN information_schema.key_column_usage kcu \
+                   ON tc.constraint_name = kcu.constraint_name \
+                  AND tc.table_schema = kcu.table_schema \
+                 JOIN information_schema.referential_constraints rc \
+                   ON tc.constraint_name = rc.constraint_name \
+                  AND tc.table_schema = rc.constraint_schema \
+                 JOIN information_schema.constraint_column_usage ccu \
+                   ON rc.unique_constraint_name = ccu.constraint_name \
+                  AND rc.unique_constraint_schema = ccu.constraint_schema \
+                 WHERE tc.constraint_type = 'FOREIGN KEY' \
+                   AND tc.table_schema = {schema_lit} \
+                   AND tc.table_name = {table_lit} \
+                 ORDER BY tc.constraint_name, kcu.ordinal_position"
+            ))
+        }
+        EngineKind::Mysql => {
+            if schema.is_empty() {
+                return None;
+            }
+            let schema_lit = sql_literal(schema);
+            Some(format!(
+                "SELECT \
+                    kcu.CONSTRAINT_NAME AS name, \
+                    kcu.COLUMN_NAME AS from_column, \
+                    kcu.REFERENCED_TABLE_NAME AS target_table, \
+                    kcu.REFERENCED_COLUMN_NAME AS target_column, \
+                    rc.UPDATE_RULE AS on_update, \
+                    rc.DELETE_RULE AS on_delete \
+                 FROM information_schema.KEY_COLUMN_USAGE kcu \
+                 JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
+                   ON kcu.CONSTRAINT_NAME = rc.CONSTRAINT_NAME \
+                  AND kcu.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA \
+                 WHERE kcu.TABLE_SCHEMA = {schema_lit} \
+                   AND kcu.TABLE_NAME = {table_lit} \
+                   AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
+                 ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION"
+            ))
+        }
+        EngineKind::SqlServer => {
+            if schema.is_empty() {
+                return None;
+            }
+            let schema_lit = sql_literal(schema);
+            Some(format!(
+                "SELECT \
+                    fk.name AS name, \
+                    col.name AS from_column, \
+                    ref_t.name AS target_table, \
+                    ref_col.name AS target_column, \
+                    fk.update_referential_action_desc AS on_update, \
+                    fk.delete_referential_action_desc AS on_delete \
+                 FROM sys.foreign_keys fk \
+                 INNER JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id \
+                 INNER JOIN sys.tables t ON t.object_id = fk.parent_object_id \
+                 INNER JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                 INNER JOIN sys.columns col ON col.object_id = fkc.parent_object_id AND col.column_id = fkc.parent_column_id \
+                 INNER JOIN sys.tables ref_t ON ref_t.object_id = fk.referenced_object_id \
+                 INNER JOIN sys.columns ref_col ON ref_col.object_id = fkc.referenced_object_id AND ref_col.column_id = fkc.referenced_column_id \
+                 WHERE s.name = {schema_lit} AND t.name = {table_lit} \
+                 ORDER BY fk.name"
+            ))
+        }
+        EngineKind::Redis => None,
+    }
+}
+
+pub(super) fn add_foreign_key_template(engine: EngineKind, schema: &str, table: &str) -> String {
+    let qual = qualified_name(engine, schema, table).unwrap_or_else(|_| table.to_string());
+    match engine {
+        EngineKind::Sqlite => format!(
+            "-- SQLite foreign keys are defined during CREATE TABLE.\n\
+             -- Example table definition with foreign key:\n\
+             -- CREATE TABLE {qual} (\n\
+             --     id INTEGER PRIMARY KEY,\n\
+             --     parent_id INTEGER REFERENCES parent_table(id) ON DELETE CASCADE\n\
+             -- );"
+        ),
+        EngineKind::Postgres | EngineKind::SqlServer | EngineKind::Mysql => format!(
+            "ALTER TABLE {qual}\n\
+             ADD CONSTRAINT fk_{table}_ref\n\
+             FOREIGN KEY (parent_id)\n\
+             REFERENCES target_table (id)\n\
+             ON UPDATE CASCADE\n\
+             ON DELETE SET NULL;"
+        ),
+        EngineKind::Redis => String::new(),
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn drop_foreign_key_sql(engine: EngineKind, schema: &str, table: &str, constraint_name: &str) -> String {
+    let qual = qualified_name(engine, schema, table).unwrap_or_else(|_| table.to_string());
+    match engine {
+        EngineKind::Mysql => format!("ALTER TABLE {qual} DROP FOREIGN KEY `{constraint_name}`;"),
+        EngineKind::Postgres | EngineKind::SqlServer => format!("ALTER TABLE {qual} DROP CONSTRAINT \"{constraint_name}\";"),
+        EngineKind::Sqlite => format!("-- SQLite does not support ALTER TABLE DROP CONSTRAINT directly."),
+        EngineKind::Redis => String::new(),
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn trigger_list_sql(engine: EngineKind, schema: &str) -> Option<String> {
+    let schema_lit = sql_literal(schema);
+    match engine {
+        EngineKind::Sqlite => Some(
+            "SELECT name, tbl_name AS target_table, 'trigger' AS kind \
+             FROM sqlite_master \
+             WHERE type = 'trigger' AND name NOT LIKE 'sqlite_%' \
+             ORDER BY name".to_string()
+        ),
+        EngineKind::Postgres => {
+            if schema.is_empty() { return None; }
+            Some(format!(
+                "SELECT trigger_name AS name, event_object_table AS target_table, action_timing AS timing, event_manipulation AS event \
+                 FROM information_schema.triggers \
+                 WHERE trigger_schema = {schema_lit} \
+                 ORDER BY trigger_name"
+            ))
+        }
+        EngineKind::Mysql => {
+            if schema.is_empty() { return None; }
+            Some(format!(
+                "SELECT TRIGGER_NAME AS name, EVENT_OBJECT_TABLE AS target_table, ACTION_TIMING AS timing, EVENT_MANIPULATION AS event \
+                 FROM information_schema.TRIGGERS \
+                 WHERE TRIGGER_SCHEMA = {schema_lit} \
+                 ORDER BY TRIGGER_NAME"
+            ))
+        }
+        EngineKind::SqlServer => {
+            Some(
+                "SELECT t.name AS name, OBJECT_NAME(t.parent_id) AS target_table, \
+                 CASE WHEN t.is_disabled = 1 THEN 'DISABLED' ELSE 'ACTIVE' END AS status \
+                 FROM sys.triggers t \
+                 ORDER BY t.name".to_string()
+            )
+        }
+        EngineKind::Redis => None,
+    }
+}
+
+pub(super) fn sequence_list_sql(engine: EngineKind, schema: &str) -> Option<String> {
+    let schema_lit = sql_literal(schema);
+    match engine {
+        EngineKind::Sqlite => Some(
+            "SELECT name, seq AS current_value \
+             FROM sqlite_sequence \
+             ORDER BY name".to_string()
+        ),
+        EngineKind::Postgres => {
+            if schema.is_empty() { return None; }
+            Some(format!(
+                "SELECT sequence_name AS name, data_type, start_value, minimum_value, maximum_value, increment, cycle_option \
+                 FROM information_schema.sequences \
+                 WHERE sequence_schema = {schema_lit} \
+                 ORDER BY sequence_name"
+            ))
+        }
+        EngineKind::Mysql => {
+            if schema.is_empty() { return None; }
+            Some(format!(
+                "SELECT TABLE_NAME AS name, AUTO_INCREMENT AS current_value \
+                 FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = {schema_lit} AND AUTO_INCREMENT IS NOT NULL \
+                 ORDER BY TABLE_NAME"
+            ))
+        }
+        EngineKind::SqlServer => {
+            if schema.is_empty() { return None; }
+            Some(format!(
+                "SELECT seq.name AS name, TYPE_NAME(seq.user_type_id) AS data_type, seq.start_value, seq.increment, seq.current_value \
+                 FROM sys.sequences seq \
+                 INNER JOIN sys.schemas s ON s.schema_id = seq.schema_id \
+                 WHERE s.name = {schema_lit} \
+                 ORDER BY seq.name"
+            ))
+        }
+        EngineKind::Redis => None,
+    }
+}
+
+pub(super) fn trigger_def_sql(engine: EngineKind, schema: &str, trigger: &str) -> Option<String> {
+    let trig_lit = sql_literal(trigger);
+    match engine {
+        EngineKind::Sqlite => Some(format!(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = {trig_lit}"
+        )),
+        EngineKind::Postgres => {
+            let schema_lit = sql_literal(schema);
+            Some(format!(
+                "SELECT pg_get_triggerdef(t.oid, true) AS definition \
+                 FROM pg_trigger t \
+                 JOIN pg_class c ON c.oid = t.tgrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = {schema_lit} AND t.tgname = {trig_lit} AND NOT t.tgisinternal"
+            ))
+        }
+        EngineKind::Mysql => {
+            Some(format!(
+                "SHOW CREATE TRIGGER `{schema}`.`{trigger}`"
+            ))
+        }
+        EngineKind::SqlServer => {
+            Some(format!(
+                "SELECT OBJECT_DEFINITION(OBJECT_ID({trig_lit})) AS definition"
             ))
         }
         EngineKind::Redis => None,
@@ -1509,5 +1801,58 @@ mod tests {
             &SchemaChange::DropIndex { name: "x".into() },
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_relation_and_foreign_key_sql() {
+        let sqlite = relation_sql(EngineKind::Sqlite, "main", "orders").unwrap();
+        assert!(sqlite.contains("pragma_foreign_key_list('orders')"));
+
+        let pg = relation_sql(EngineKind::Postgres, "public", "orders").unwrap();
+        assert!(pg.contains("information_schema.referential_constraints"));
+
+        let mysql = relation_sql(EngineKind::Mysql, "shop", "orders").unwrap();
+        assert!(mysql.contains("information_schema.REFERENTIAL_CONSTRAINTS"));
+
+        let mssql = relation_sql(EngineKind::SqlServer, "dbo", "orders").unwrap();
+        assert!(mssql.contains("sys.foreign_keys"));
+
+        assert_eq!(relation_sql(EngineKind::Redis, "", "orders"), None);
+
+        let add_fk = add_foreign_key_template(EngineKind::Postgres, "public", "orders");
+        assert!(add_fk.contains("ADD CONSTRAINT fk_orders_ref"));
+
+        let drop_fk_pg = drop_foreign_key_sql(EngineKind::Postgres, "public", "orders", "fk_user");
+        assert_eq!(drop_fk_pg, "ALTER TABLE \"public\".\"orders\" DROP CONSTRAINT \"fk_user\";");
+
+        let drop_fk_my = drop_foreign_key_sql(EngineKind::Mysql, "shop", "orders", "fk_user");
+        assert_eq!(drop_fk_my, "ALTER TABLE `shop`.`orders` DROP FOREIGN KEY `fk_user`;");
+    }
+
+    #[test]
+    fn test_triggers_and_sequences_sql() {
+        let sqlite_trig = trigger_list_sql(EngineKind::Sqlite, "main").unwrap();
+        assert!(sqlite_trig.contains("type = 'trigger'"));
+
+        let pg_trig = trigger_list_sql(EngineKind::Postgres, "public").unwrap();
+        assert!(pg_trig.contains("information_schema.triggers"));
+
+        let mysql_trig = trigger_list_sql(EngineKind::Mysql, "shop").unwrap();
+        assert!(mysql_trig.contains("information_schema.TRIGGERS"));
+
+        let mssql_trig = trigger_list_sql(EngineKind::SqlServer, "dbo").unwrap();
+        assert!(mssql_trig.contains("sys.triggers"));
+
+        let sqlite_seq = sequence_list_sql(EngineKind::Sqlite, "main").unwrap();
+        assert!(sqlite_seq.contains("sqlite_sequence"));
+
+        let pg_seq = sequence_list_sql(EngineKind::Postgres, "public").unwrap();
+        assert!(pg_seq.contains("information_schema.sequences"));
+
+        let trig_def_sqlite = trigger_def_sql(EngineKind::Sqlite, "main", "after_insert").unwrap();
+        assert!(trig_def_sqlite.contains("sqlite_master"));
+
+        let trig_def_pg = trigger_def_sql(EngineKind::Postgres, "public", "after_insert").unwrap();
+        assert!(trig_def_pg.contains("pg_get_triggerdef"));
     }
 }

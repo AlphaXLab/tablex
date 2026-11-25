@@ -79,10 +79,14 @@ pub struct TableXApp {
     show_tables: bool,
     show_views: bool,
     show_functions: bool,
+    show_triggers: bool,
+    show_sequences: bool,
     /// Sidebar object filter. Sections stay visible when these are on.
     kind_tables: bool,
     kind_views: bool,
     kind_functions: bool,
+    kind_triggers: bool,
+    kind_sequences: bool,
     /// When set, the Items tree shows only this schema.
     /// `None` while `schema_focus_for` is the focused connection means every schema.
     schema_focus: Option<String>,
@@ -136,6 +140,7 @@ pub struct TableXApp {
     selection_anchor: HashMap<u64, usize>,
     /// In-flight UPDATE requests, mapped to the table tab that owns them.
     commit_requests: HashMap<u64, u64>,
+    commit_skipped_rows: HashMap<u64, std::collections::HashSet<usize>>,
     commit_failed: bool,
     grid_edit: Option<crate::grid::GridEdit>,
     find_open: bool,
@@ -171,6 +176,9 @@ pub struct TableXApp {
     script_batches: HashMap<u64, ScriptBatch>,
     overview: Option<ItemOverview>,
     destructive: Option<DestructiveDialog>,
+    confirm_query: Option<ConfirmQueryDialog>,
+    show_shortcuts: bool,
+    shortcut_filter: String,
     rename_dialog: Option<RenameDialog>,
     clone_dialog: Option<CloneDialog>,
     export_dialog: Option<export_ui::ExportDialog>,
@@ -289,6 +297,14 @@ struct DestructiveDialog {
 }
 
 #[derive(Clone)]
+struct ConfirmQueryDialog {
+    tab_index: usize,
+    all: bool,
+    warning: String,
+    sql_preview: String,
+}
+
+#[derive(Clone)]
 struct RenameDialog {
     connection_id: Uuid,
     engine: EngineKind,
@@ -378,18 +394,20 @@ enum CatalogUse {
 enum ExportFileKind {
     Csv,
     Json,
+    Excel,
     Sql,
 }
 
 struct ScriptBatch {
     connection_id: Uuid,
-    left: usize,
+    remaining: std::collections::VecDeque<String>,
     failed: bool,
     message: String,
     schemas: Vec<String>,
     toast: String,
     deleted: Vec<(String, String)>,
     refresh: Vec<(String, String)>,
+    rename_tabs: Vec<(String, String, String)>,
     /// Refresh the database-user window when this batch finishes.
     user_admin: bool,
 }
@@ -455,6 +473,7 @@ enum TableMode {
     Data,
     Structure,
     Index,
+    Relation,
 }
 
 struct Tab {
@@ -523,6 +542,11 @@ struct Tab {
     /// One entry per statement from the last Run Current / Run All.
     pages: Vec<QueryPage>,
     active_page: usize,
+    /// Parameter values for named `:param` parameters in this query.
+    query_params: HashMap<String, String>,
+    /// In-page search text for table data.
+    quick_find: String,
+    quick_find_open: bool,
 }
 
 struct QueryPage {
@@ -572,6 +596,7 @@ struct FieldEditor {
     text: String,
     /// Title the window as the JSON editor. The body is the same field editor.
     json_editor: bool,
+    hex_view: bool,
 }
 
 /// Editable Redis key body shown in the right-hand inspector.
@@ -729,7 +754,16 @@ impl TableXApp {
         let e2e_engine = std::env::var("TABLEX_E2E_ENGINE")
             .unwrap_or_default()
             .to_ascii_lowercase();
-        Self {
+        let console: Vec<ConsoleEntry> = store
+            .history()
+            .iter()
+            .map(|h| ConsoleEntry {
+                at: h.at.clone(),
+                sql: h.sql.clone(),
+                failed: h.failed,
+            })
+            .collect();
+        let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             store,
             engine: EngineHandle::spawn(),
@@ -756,9 +790,13 @@ impl TableXApp {
             show_tables: true,
             show_views: true,
             show_functions: true,
+            show_triggers: true,
+            show_sequences: true,
             kind_tables: true,
             kind_views: true,
             kind_functions: true,
+            kind_triggers: true,
+            kind_sequences: true,
             schema_focus: None,
             schema_focus_for: None,
             schema_picks: HashMap::new(),
@@ -784,12 +822,13 @@ impl TableXApp {
             fullscreen: false,
             toast: String::new(),
             toast_until: 0.0,
-            console: Vec::new(),
+            console,
             highlight_sql: true,
             editor_ratio: 0.5,
             selected_rows: HashMap::new(),
             selection_anchor: HashMap::new(),
             commit_requests: HashMap::new(),
+            commit_skipped_rows: HashMap::new(),
             commit_failed: false,
             grid_edit: None,
             find_open: false,
@@ -816,6 +855,9 @@ impl TableXApp {
             script_batches: HashMap::new(),
             overview: None,
             destructive: None,
+            confirm_query: None,
+            show_shortcuts: false,
+            shortcut_filter: String::new(),
             rename_dialog: None,
             clone_dialog: None,
             export_dialog: None,
@@ -871,7 +913,353 @@ impl TableXApp {
             e2e_mode,
             e2e_phase: 0,
             e2e_engine,
+        };
+        app.process_initial_args();
+        app
+    }
+
+    fn process_initial_args(&mut self) {
+        if self.e2e_mode.is_some() {
+            return;
         }
+        for arg in std::env::args().skip(1) {
+            if arg.starts_with('-') {
+                continue;
+            }
+            if let Ok(mut config) = tablex_core::parse_connection_url(&arg) {
+                let existing_id = self
+                    .store
+                    .connections()
+                    .iter()
+                    .find(|c| {
+                        if c.engine != config.engine {
+                            return false;
+                        }
+                        if config.engine == EngineKind::Sqlite {
+                            !config.file_path.is_empty() && c.file_path == config.file_path
+                        } else {
+                            !config.host.is_empty()
+                                && c.host == config.host
+                                && c.port == config.port
+                                && c.username == config.username
+                                && c.database == config.database
+                        }
+                    })
+                    .map(|c| c.id);
+
+                let conn_id = if let Some(id) = existing_id {
+                    id
+                } else {
+                    let id = config.id;
+                    if !config.password.is_empty() {
+                        config.password_storage = tablex_core::PasswordStorage::AskEveryTime;
+                    }
+                    self.store.upsert(config);
+                    let _ = self.store.save();
+                    id
+                };
+                self.connect_id(conn_id);
+                break;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(ctx: egui::Context) -> Self {
+        Self {
+            ctx,
+            store: ConnectionStore::empty_default(),
+            engine: EngineHandle::spawn(),
+            selected: None,
+            filter: String::new(),
+            item_filter: String::new(),
+            field_filter: String::new(),
+            live: HashMap::new(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_tab: 1,
+            next_request: 1,
+            show_form: false,
+            form: FormState::for_new(tablex_core::EngineKind::Postgres),
+            confirm_delete: None,
+            demo_pending: None,
+            status: "Ready".to_string(),
+            screen: Screen::Welcome,
+            sidebar_tab: SidebarTab::Items,
+            show_sidebar: true,
+            show_inspector: false,
+            collapsed_groups: HashSet::new(),
+            show_tables: true,
+            show_views: true,
+            show_functions: true,
+            show_triggers: true,
+            show_sequences: true,
+            kind_tables: true,
+            kind_views: true,
+            kind_functions: true,
+            kind_triggers: true,
+            kind_sequences: true,
+            schema_focus: None,
+            schema_focus_for: None,
+            schema_picks: HashMap::new(),
+            show_system_schemas: false,
+            read_only: false,
+            item_groups: HashMap::new(),
+            collapsed_item_groups: HashSet::new(),
+            naming_group: false,
+            group_draft: String::new(),
+            focus_group_name: false,
+            recent: Vec::new(),
+            show_log: false,
+            show_results: true,
+            ui_zoom: 1.0,
+            focus_item_search: false,
+            item_search_focused: false,
+            item_nav: 0,
+            item_nav_len: 0,
+            item_nav_query: String::new(),
+            item_nav_follow: false,
+            path_prompt: None,
+            open_anything: None,
+            fullscreen: false,
+            toast: String::new(),
+            toast_until: 0.0,
+            console: Vec::new(),
+            highlight_sql: false,
+            editor_ratio: 0.5,
+            selected_rows: HashMap::new(),
+            selection_anchor: HashMap::new(),
+            commit_requests: HashMap::new(),
+            commit_skipped_rows: HashMap::new(),
+            commit_failed: false,
+            grid_edit: None,
+            find_open: false,
+            find_query: String::new(),
+            find_replace: String::new(),
+            focus_replace: false,
+            find_jump: None,
+            focus_find: false,
+            schema_edit: None,
+            pasted_this_frame: false,
+            date_picker: None,
+            field_editor: None,
+            focus_field: None,
+            import: import::ImportState::default(),
+            redis_draft: None,
+            hide_null_fields: false,
+            menu_guard: None,
+            pinned_items: HashMap::new(),
+            sidebar_selected: Vec::new(),
+            sidebar_anchor: None,
+            sidebar_connection: None,
+            side_queries: HashMap::new(),
+            script_requests: HashMap::new(),
+            script_batches: HashMap::new(),
+            overview: None,
+            destructive: None,
+            confirm_query: None,
+            show_shortcuts: false,
+            shortcut_filter: String::new(),
+            rename_dialog: None,
+            clone_dialog: None,
+            export_dialog: None,
+            export_run: None,
+            dump_import: None,
+            frame_times_ms: Vec::new(),
+            last_frame_ns: None,
+            show_frame_time: false,
+            frame_time_log: None,
+            cancelled_requests: HashSet::new(),
+            complete_open: false,
+            complete_for: 0,
+            complete_start: 0,
+            complete_end: 0,
+            complete_prefix: String::new(),
+            complete_items: Vec::new(),
+            complete_index: 0,
+            complete_dismissed: false,
+            complete_force: false,
+            defer_undo: false,
+            defer_redo: false,
+            defer_space: false,
+            column_cache: HashMap::new(),
+            columns_requested: HashSet::new(),
+            settings_open: false,
+            save_as_open: false,
+            save_as_path: String::new(),
+            dismiss_context_menus: false,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            nav_suppress: false,
+            panes: panes::PaneMemory::new(),
+            pane_focus_after: None,
+            pane_close_after: None,
+            view_encoding: encoding::ViewEncoding::Utf8,
+            encoding_open: false,
+            encoding_title: String::new(),
+            encoding_bytes: Vec::new(),
+            encoding_text: String::new(),
+            encoding_null: false,
+            encoding_focus: None,
+            diagram: None,
+            users: None,
+            table_designer: None,
+            toolbar_custom_open: false,
+            workspace_prompt: false,
+            workspace_draft: String::new(),
+            workspace_id: None,
+            workspace_name: String::new(),
+            pending_restore: None,
+            e2e_mode: None,
+            e2e_phase: 0,
+            e2e_engine: String::new(),
+        }
+    }
+
+    pub(super) fn generate_mock_rows(&mut self, tab_index: usize, count: usize) {
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
+            return;
+        };
+        if tab.kind != TabKind::Table || tab.known_columns.is_empty() {
+            return;
+        }
+
+        let first_names = [
+            "Alex", "Jordan", "Taylor", "Morgan", "Casey", "Riley", "Avery", "Sam", "Logan",
+            "Quinn", "Cameron", "Dakota", "Reese", "Skyler", "Finley",
+        ];
+        let last_names = [
+            "Smith", "Johnson", "Williams", "Brown", "Jones", "Miller", "Davis", "Wilson",
+            "Taylor", "Anderson", "Thomas", "Jackson", "White", "Harris", "Martin",
+        ];
+        let cities = [
+            "New York", "San Francisco", "London", "Tokyo", "Berlin", "Paris", "Toronto",
+            "Sydney", "Singapore", "Amsterdam", "Seattle", "Austin", "Dublin", "Zurich",
+        ];
+        let domains = ["example.com", "testcorp.io", "samplemail.org", "demo.net"];
+
+        let loaded_rows = tab.result.as_ref().map(|r| r.rows.len()).unwrap_or(0);
+        let max_loaded_id = tab
+            .result
+            .as_ref()
+            .and_then(|r| {
+                let id_idx = r
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case("id"))?;
+                r.rows
+                    .iter()
+                    .filter_map(|row| row.get(id_idx))
+                    .filter_map(|cell| cell.display().trim().parse::<usize>().ok())
+                    .max()
+            })
+            .unwrap_or(0);
+        let base_count = loaded_rows
+            .max(tab.row_total.unwrap_or(0) as usize)
+            .max(max_loaded_id);
+        let start_id = base_count + tab.pending_inserts.len() + 1;
+        let col_types: HashMap<String, String> = tab
+            .result
+            .as_ref()
+            .map(|r| {
+                r.columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.type_name.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut new_inserts = Vec::new();
+
+        for i in 0..count {
+            let row_num = start_id + i;
+            let mut row = HashMap::new();
+            let first = first_names[(row_num * 3) % first_names.len()];
+            let last = last_names[(row_num * 7) % last_names.len()];
+            let full_name = format!("{first} {last}");
+            let email = format!(
+                "{}.{}@{}",
+                first.to_lowercase(),
+                last.to_lowercase(),
+                domains[i % domains.len()]
+            );
+            let city = cities[(row_num * 5) % cities.len()];
+
+            for col in &tab.known_columns {
+                let lower = col.to_lowercase();
+                let ty = col_types.get(col).map(String::as_str).unwrap_or("");
+                let is_int_type = ty.contains("int") || ty.contains("serial");
+                let is_float_type = ty.contains("num")
+                    || ty.contains("dec")
+                    || ty.contains("float")
+                    || ty.contains("double")
+                    || ty.contains("real")
+                    || ty.contains("money");
+                let is_bool_type = ty == "bool" || ty == "boolean";
+                let is_uuid_type = ty.contains("uuid");
+                let is_json_type = ty.contains("json");
+                let is_temporal_type =
+                    ty.contains("time") || ty.contains("date");
+
+                let val_str = if is_uuid_type || (lower.contains("uuid") && (lower == "id" || lower.ends_with("_id"))) {
+                    Uuid::new_v4().to_string()
+                } else if is_bool_type || lower.starts_with("is_") || lower.starts_with("has_") || lower == "active" {
+                    if i % 2 == 0 { "true".into() } else { "false".into() }
+                } else if is_json_type {
+                    format!("{{\"id\":{row_num}}}")
+                } else if is_temporal_type
+                    || lower.contains("date")
+                    || lower.contains("created")
+                    || lower.contains("updated")
+                    || lower.contains("time")
+                {
+                    timestamp_now()
+                } else if lower == "id" || lower.ends_with("_id") {
+                    format!("{row_num}")
+                } else if is_float_type
+                    || lower.contains("price")
+                    || lower.contains("amount")
+                    || lower.contains("total")
+                    || lower.contains("balance")
+                {
+                    format!("{}.{:02}", 10 + (row_num * 7) % 200, (i * 19) % 100)
+                } else if is_int_type {
+                    format!("{}", 1 + (row_num * 13) % 500)
+                } else if lower.contains("email") {
+                    email.clone()
+                } else if lower.contains("name") {
+                    full_name.clone()
+                } else if lower.contains("city") {
+                    city.to_string()
+                } else if lower.contains("country") {
+                    "US".to_string()
+                } else if lower.contains("status") {
+                    match i % 3 {
+                        0 => "active".into(),
+                        1 => "pending".into(),
+                        _ => "completed".into(),
+                    }
+                } else if lower.contains("phone") {
+                    format!("+1-555-{:04}", 1000 + (row_num * 37) % 9000)
+                } else if lower.contains("age") {
+                    format!("{}", 20 + (row_num * 3) % 50)
+                } else if lower.contains("zip") || lower.contains("postal") {
+                    format!("{:05}", 10001 + (row_num * 123) % 89999)
+                } else if lower.contains("desc")
+                    || lower.contains("note")
+                    || lower.contains("comment")
+                {
+                    format!("Generated mock test data entry #{row_num}")
+                } else {
+                    format!("{col} {row_num}")
+                };
+
+                row.insert(col.clone(), table_sql::PendingValue::Text(val_str));
+            }
+            new_inserts.push(row);
+        }
+
+        tab.pending_inserts.extend(new_inserts);
+        self.push_toast(format!("Generated {count} sample row(s). Press ⌘S / Ctrl+S to commit."));
     }
 
     fn request_tick(&self) {
@@ -991,15 +1379,18 @@ impl TableXApp {
         if sql.is_empty() {
             return;
         }
+        let at = timestamp_now();
         self.console.push(ConsoleEntry {
-            at: timestamp_now(),
-            sql,
+            at: at.clone(),
+            sql: sql.clone(),
             failed,
         });
         if self.console.len() > 400 {
             let extra = self.console.len() - 400;
             self.console.drain(0..extra);
         }
+        self.store.push_history(at, sql, failed);
+        let _ = self.store.save();
     }
 
     fn sync_selection(&mut self) {
@@ -1236,10 +1627,30 @@ impl TableXApp {
                                 if let Some(index) =
                                     self.tabs.iter().position(|tab| tab.id == tab_id)
                                 {
-                                    self.tabs[index].pending.clear();
+                                    let skipped = self
+                                        .commit_skipped_rows
+                                        .remove(&tab_id)
+                                        .unwrap_or_default();
+                                    if skipped.is_empty() {
+                                        self.tabs[index].pending.clear();
+                                    } else {
+                                        self.tabs[index]
+                                            .pending
+                                            .retain(|row, _| skipped.contains(row));
+                                    }
                                     self.tabs[index].pending_deletes.clear();
                                     self.tabs[index].pending_inserts.clear();
                                     self.tabs[index].pending_history.clear();
+                                    if !self.tabs[index].pending.is_empty() {
+                                        self.tabs[index].held_edits =
+                                            Some(edit_actions::HeldEdits {
+                                                pending: self.tabs[index].pending.clone(),
+                                                pending_deletes: Default::default(),
+                                                pending_inserts: Vec::new(),
+                                                pending_history: Default::default(),
+                                            });
+                                        self.tabs[index].restore_held = true;
+                                    }
                                     self.status = "Committed.".into();
                                     self.push_toast("Committed.");
                                     let conn_id = self.tabs[index].connection_id;
@@ -1253,13 +1664,22 @@ impl TableXApp {
                         }
                         continue;
                     }
-                    if let Some(tab) = self
+                    if let Some(index) = self
                         .tabs
-                        .iter_mut()
-                        .find(|tab| tab.pk_request == request_id && request_id != 0)
+                        .iter()
+                        .position(|tab| tab.pk_request == request_id && request_id != 0)
                     {
-                        tab.pk_columns = pk_names(&outcome.result);
-                        tab.pk_known = true;
+                        let was_empty = self.tabs[index].pk_columns.is_empty();
+                        let new_pks = pk_names(&outcome.result);
+                        let should_reorder = was_empty
+                            && !new_pks.is_empty()
+                            && self.tabs[index].sort_column.is_none()
+                            && self.tabs[index].mode == TableMode::Data;
+                        self.tabs[index].pk_columns = new_pks;
+                        self.tabs[index].pk_known = true;
+                        if should_reorder {
+                            self.reload_table(index);
+                        }
                         continue;
                     }
                     if let Some(tab) = self
@@ -1384,11 +1804,6 @@ impl TableXApp {
                                 sql: format!("-- {message}"),
                                 failed: true,
                             });
-                            // Issue rollback on failure
-                            if let Some(conn_id) = tab.connection_id {
-                                let rollback_req = self.alloc_request();
-                                self.engine.execute(rollback_req, conn_id, "ROLLBACK".to_string(), 1);
-                            }
                         }
                         self.push_log(format!("-- {message}"), true);
                         self.push_toast(&message);
@@ -1979,6 +2394,9 @@ impl TableXApp {
             restore_held: false,
             pages: Vec::new(),
             active_page: 0,
+            query_params: HashMap::new(),
+            quick_find: String::new(),
+            quick_find_open: false,
         });
         self.active_tab = self.tabs.len() - 1;
         let index = self.active_tab;
@@ -2038,6 +2456,9 @@ impl TableXApp {
             restore_held: false,
             pages: Vec::new(),
             active_page: 0,
+            query_params: HashMap::new(),
+            quick_find: String::new(),
+            quick_find_open: false,
         });
         self.active_tab = self.tabs.len() - 1;
     }
@@ -2109,6 +2530,9 @@ impl TableXApp {
             restore_held: false,
             pages: Vec::new(),
             active_page: 0,
+            query_params: HashMap::new(),
+            quick_find: String::new(),
+            quick_find_open: false,
         });
         self.active_tab = self.tabs.len() - 1;
         self.screen = Screen::Workspace;
@@ -2222,8 +2646,9 @@ impl TableXApp {
         } else {
             &[]
         };
+        let pk_columns = self.tabs[index].pk_columns.clone();
         let load_sql = match mode {
-            TableMode::Data => table_sql::table_select_sql(
+            TableMode::Data => table_sql::table_select_sql_with_pk(
                 engine,
                 &schema,
                 &table,
@@ -2232,11 +2657,13 @@ impl TableXApp {
                 &filters,
                 sort_column.as_deref(),
                 sort_desc,
+                &pk_columns,
                 limit,
                 offset,
             ),
             TableMode::Structure => table_sql::structure_sql(engine, &meta_schema, &table),
             TableMode::Index => table_sql::index_sql(engine, &meta_schema, &table),
+            TableMode::Relation => table_sql::relation_sql(engine, &meta_schema, &table),
         };
         let Some(load_sql) = load_sql else {
             self.tabs[index].error =
@@ -2272,8 +2699,7 @@ impl TableXApp {
         self.tabs[index].meta_request = meta_request;
         self.tabs[index].pk_request = pk_request;
         self.tabs[index].nullable_request = nullable_request;
-        if pk_sql.is_some() {
-            self.tabs[index].pk_known = false;
+        if pk_sql.is_some() && !self.tabs[index].pk_known {
             self.tabs[index].pk_columns.clear();
         }
         if nullable_sql.is_some() {
@@ -2285,7 +2711,7 @@ impl TableXApp {
         }
         let max_rows = match mode {
             TableMode::Data => limit,
-            TableMode::Structure | TableMode::Index => 500,
+            TableMode::Structure | TableMode::Index | TableMode::Relation => 500,
         };
         self.engine
             .execute(request, connection_id, load_sql, max_rows);
@@ -2377,15 +2803,17 @@ impl TableXApp {
             return;
         }
         let connection_id = batch.connection_id;
-        batch.left = statements.len();
         let batch_id = self.alloc_request();
+        let mut queue: std::collections::VecDeque<String> = statements.into();
+        let first_sql = queue.pop_front().unwrap();
+        batch.remaining = queue;
         self.script_batches.insert(batch_id, batch);
-        for sql in statements {
-            let request = self.alloc_request();
-            self.log_on_connection(connection_id, &sql);
-            self.script_requests.insert(request, batch_id);
-            self.engine.execute(request, connection_id, sql, 1);
-        }
+
+        let request = self.alloc_request();
+        self.log_on_connection(connection_id, &first_sql);
+        self.script_requests.insert(request, batch_id);
+        self.engine.execute(request, connection_id, first_sql, 1);
+
         self.status = "Running…".into();
         self.request_tick();
     }
@@ -2556,9 +2984,14 @@ impl TableXApp {
                     .clone()
                     .unwrap_or_else(|| "The statement failed.".into());
             }
-        }
-        batch.left = batch.left.saturating_sub(1);
-        if batch.left > 0 {
+            batch.remaining.clear();
+        } else if let Some(next_sql) = batch.remaining.pop_front() {
+            let connection_id = batch.connection_id;
+            let request = self.alloc_request();
+            self.log_on_connection(connection_id, &next_sql);
+            self.script_requests.insert(request, batch_id);
+            self.engine.execute(request, connection_id, next_sql, 1);
+            self.request_tick();
             return;
         }
         let batch = self.script_batches.remove(&batch_id).unwrap();
@@ -2573,6 +3006,17 @@ impl TableXApp {
             return;
         }
         let connection_id = batch.connection_id;
+        for (schema, old_name, new_name) in &batch.rename_tabs {
+            for tab in &mut self.tabs {
+                if tab.connection_id == Some(connection_id)
+                    && tab.table == *old_name
+                    && tab.schema == *schema
+                {
+                    tab.table = new_name.clone();
+                    tab.title = format!("{schema}.{new_name}");
+                }
+            }
+        }
         for (schema, name) in &batch.deleted {
             self.close_tabs_for(connection_id, schema, name);
             if let Some(pins) = self.pinned_items.get_mut(&connection_id) {
@@ -2693,15 +3137,6 @@ impl TableXApp {
             self.push_toast("Nothing to commit.");
             return;
         }
-        let needs_pk = !self.tabs[index].pending_deletes.is_empty()
-            || self.tabs[index]
-                .pending
-                .values()
-                .any(|cells| !cells.is_empty());
-        if needs_pk && !self.tabs[index].pk_known {
-            self.push_toast("Still reading the primary key for this table.");
-            return;
-        }
         let Some(connection_id) = self.tabs[index].connection_id else {
             self.push_toast("Connect to a database before committing.");
             return;
@@ -2713,6 +3148,148 @@ impl TableXApp {
             self.push_toast("Nothing to commit.");
             return;
         };
+        if engine == EngineKind::Redis {
+            let mut cmds = Vec::new();
+            let mut skipped_rows = std::collections::HashSet::new();
+            let rq = |s: &str| {
+                format!(
+                    "\"{}\"",
+                    s.replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace('\n', "\\n")
+                        .replace('\r', "\\r")
+                        .replace('\t', "\\t")
+                )
+            };
+            let mut delete_rows: Vec<usize> = self.tabs[index].pending_deletes.iter().copied().collect();
+            delete_rows.sort_unstable();
+            for row in delete_rows {
+                if let Some(key) = result.rows.get(row).and_then(|r| r.first()).map(|c| c.display()) {
+                    cmds.push(format!("DEL {}", rq(&key)));
+                }
+            }
+            let mut edited_rows: Vec<usize> = self.tabs[index].pending.keys().copied().collect();
+            edited_rows.sort_unstable();
+            for row in edited_rows {
+                if self.tabs[index].pending_deletes.contains(&row) {
+                    continue;
+                }
+                let Some(cells) = self.tabs[index].pending.get(&row) else {
+                    continue;
+                };
+                if cells.is_empty() {
+                    continue;
+                }
+                let Some(orig) = result.rows.get(row) else {
+                    continue;
+                };
+                let orig_key = orig.first().map(|c| c.display()).unwrap_or_default().to_string();
+                let type_name = orig.get(1).map(|c| c.display()).unwrap_or_default().to_string();
+                let mut active_key = orig_key.clone();
+                if let Some(new_key_val) = cells.get("key") {
+                    let new_key = match new_key_val {
+                        table_sql::PendingValue::Text(t) => t.clone(),
+                        _ => String::new(),
+                    };
+                    if !new_key.is_empty() && new_key != orig_key {
+                        cmds.push(format!("RENAME {} {}", rq(&orig_key), rq(&new_key)));
+                        active_key = new_key;
+                    }
+                }
+                if let Some(preview_val) = cells.get("preview") {
+                    if type_name == "string" {
+                        let orig_size = orig
+                            .get(3)
+                            .map(|c| c.display())
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let orig_preview = orig.get(4).map(|c| c.display()).unwrap_or_default();
+                        if orig_size > 80 || orig_preview.starts_with("\\x") {
+                            self.push_toast(format!(
+                                "Skipped {active_key}: open in the right inspector to edit long or binary Redis values."
+                            ));
+                            skipped_rows.insert(row);
+                            continue;
+                        }
+                        let text = match preview_val {
+                            table_sql::PendingValue::Text(t) => t.clone(),
+                            table_sql::PendingValue::Null => String::new(),
+                            table_sql::PendingValue::Bool(b) => b.to_string(),
+                            table_sql::PendingValue::Default | table_sql::PendingValue::Now => String::new(),
+                        };
+                        cmds.push(format!("SET {} {}", rq(&active_key), rq(&text)));
+                    } else {
+                        self.push_toast(format!(
+                            "Skipped {active_key}: edit complex Redis types (hash/list/set/zset) in the right inspector."
+                        ));
+                        skipped_rows.insert(row);
+                        continue;
+                    }
+                }
+                if let Some(ttl_val) = cells.get("ttl") {
+                    let ttl_str = match ttl_val {
+                        table_sql::PendingValue::Text(t) => t.trim().to_string(),
+                        _ => String::new(),
+                    };
+                    if ttl_str.is_empty() || ttl_str == "∞" || ttl_str == "-1" {
+                        cmds.push(format!("PERSIST {}", rq(&active_key)));
+                    } else if let Ok(secs) = ttl_str.parse::<i64>() {
+                        if secs > 0 {
+                            cmds.push(format!("EXPIRE {} {secs}", rq(&active_key)));
+                        } else {
+                            cmds.push(format!("PERSIST {}", rq(&active_key)));
+                        }
+                    } else {
+                        self.push_toast("TTL must be a positive number of seconds, -1, or ∞.");
+                        return;
+                    }
+                }
+            }
+            for insert in &self.tabs[index].pending_inserts {
+                let key = match insert.get("key") {
+                    Some(table_sql::PendingValue::Text(t)) if !t.trim().is_empty() => t.trim().to_string(),
+                    _ => {
+                        self.push_toast("New Redis rows require a key name.");
+                        return;
+                    }
+                };
+                let val = match insert.get("preview") {
+                    Some(table_sql::PendingValue::Text(t)) => t.clone(),
+                    _ => String::new(),
+                };
+                cmds.push(format!("SET {} {}", rq(&key), rq(&val)));
+            }
+            if cmds.is_empty() {
+                if skipped_rows.is_empty() {
+                    self.push_toast("Nothing to commit.");
+                }
+                return;
+            }
+            self.commit_failed = false;
+            if skipped_rows.is_empty() {
+                self.commit_skipped_rows.remove(&tab_id);
+            } else {
+                self.commit_skipped_rows.insert(tab_id, skipped_rows);
+            }
+            for cmd in cmds {
+                let request = self.alloc_request();
+                self.note_table_sql(index, &cmd);
+                self.commit_requests.insert(request, tab_id);
+                self.engine.execute(request, connection_id, cmd, 1);
+            }
+            self.status = "Saving…".into();
+            self.request_tick();
+            return;
+        }
+        let needs_pk = !self.tabs[index].pending_deletes.is_empty()
+            || self.tabs[index]
+                .pending
+                .values()
+                .any(|cells| !cells.is_empty());
+        if needs_pk && !self.tabs[index].pk_known {
+            self.push_toast("Still reading the primary key for this table.");
+            return;
+        }
         let columns: Vec<String> = result
             .columns
             .iter()
@@ -2774,30 +3351,31 @@ impl TableXApp {
             return;
         }
         self.commit_failed = false;
-        let mut statements_to_run = Vec::new();
         let use_txn = engine != EngineKind::Redis && statements.len() > 1;
         if use_txn {
-            match engine {
-                EngineKind::SqlServer => {
-                    statements_to_run.push("BEGIN TRANSACTION".to_string());
-                }
-                _ => {
-                    statements_to_run.push("BEGIN".to_string());
-                }
+            self.note_table_sql(
+                index,
+                if engine == EngineKind::SqlServer {
+                    "BEGIN TRANSACTION"
+                } else {
+                    "BEGIN"
+                },
+            );
+            for sql in &statements {
+                self.note_table_sql(index, sql);
             }
-        }
-        for sql in statements {
-            statements_to_run.push(sql);
-        }
-        if use_txn {
-            statements_to_run.push("COMMIT".to_string());
-        }
-
-        for sql in statements_to_run {
+            self.note_table_sql(index, "COMMIT");
             let request = self.alloc_request();
-            self.note_table_sql(index, &sql);
             self.commit_requests.insert(request, tab_id);
-            self.engine.execute(request, connection_id, sql, 1);
+            self.engine
+                .execute_transaction(request, connection_id, statements);
+        } else {
+            for sql in statements {
+                let request = self.alloc_request();
+                self.note_table_sql(index, &sql);
+                self.commit_requests.insert(request, tab_id);
+                self.engine.execute(request, connection_id, sql, 1);
+            }
         }
         self.status = "Saving…".into();
         self.request_tick();
@@ -2895,6 +3473,26 @@ impl TableXApp {
         let Some(edit) = self.grid_edit.take() else {
             return;
         };
+        if edit.text.is_empty() {
+            if let Some(tab) = self.tabs.iter().find(|t| t.id == edit.tab_id) {
+                let base = tab.result.as_ref().map(|r| r.rows.len()).unwrap_or(0);
+                if edit.row >= base {
+                    let col_name = tab
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.columns.get(edit.column))
+                        .map(|c| c.name.as_str());
+                    let already_set = col_name.is_some_and(|name| {
+                        tab.pending_inserts
+                            .get(edit.row - base)
+                            .is_some_and(|m| m.contains_key(name))
+                    });
+                    if !already_set {
+                        return;
+                    }
+                }
+            }
+        }
         self.write_cell(
             edit.tab_id,
             edit.row,
@@ -3164,6 +3762,15 @@ impl TableXApp {
                     self.open_schema_edit(edit_actions::SchemaKind::AddColumn);
                 }
                 TableMode::Index => self.open_schema_edit(edit_actions::SchemaKind::AddIndex),
+                TableMode::Relation => {
+                    if let Some(conn_id) = self.tabs[index].connection_id {
+                        let engine = self.store.get(conn_id).map(|c| c.engine).unwrap_or(tablex_core::EngineKind::Postgres);
+                        let schema = self.tabs[index].schema.clone();
+                        let table = self.tabs[index].table.clone();
+                        let sql = table_sql::add_foreign_key_template(engine, &schema, &table);
+                        self.open_query(conn_id, "Add Foreign Key", &sql);
+                    }
+                }
             }
             return;
         }
@@ -3373,6 +3980,36 @@ impl TableXApp {
         if let Err(err) = self.store.save() {
             self.status = format!("Could not save theme: {err}");
         }
+    }
+
+    pub(super) fn is_text_focused(&self) -> bool {
+        self.ctx.memory(|mem| mem.focused().is_some())
+            || self.ctx.text_edit_focused()
+            || self.ctx.egui_wants_keyboard_input()
+    }
+
+    pub(super) fn is_modal_open(&self) -> bool {
+        self.show_form
+            || self.confirm_delete.is_some()
+            || self.settings_open
+            || self.save_as_open
+            || self.export_dialog.is_some()
+            || self.path_prompt.is_some()
+            || self.schema_edit.is_some()
+            || self.table_designer.is_some()
+            || self.confirm_query.is_some()
+            || self.field_editor.is_some()
+            || self.users.is_some()
+            || self.diagram.is_some()
+            || self.open_anything.is_some()
+            || self.encoding_open
+            || self.rename_dialog.is_some()
+            || self.clone_dialog.is_some()
+            || self.destructive.is_some()
+            || self.overview.is_some()
+            || self.workspace_prompt
+            || self.toolbar_custom_open
+            || self.show_shortcuts
     }
 }
 
@@ -4087,34 +4724,301 @@ fn civil_from_days(unix_days: i64) -> (i32, u32, u32) {
     (year as i32, month as u32, day as u32)
 }
 
-/// SELECT, WITH, EXPLAIN, SHOW, and PRAGMA are safe while the lock is on.
-fn statement_is_read_only(sql: &str) -> bool {
-    let mut rest = sql.trim_start();
-    loop {
-        if rest.starts_with("--") {
-            rest = rest.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
-            rest = rest.trim_start();
+fn tokenize_sql_words(sql: &str, engine: Option<EngineKind>) -> (Vec<String>, bool) {
+    let allow_hash_comment = matches!(engine, Some(EngineKind::Mysql));
+    let allow_backslash_escape = matches!(engine, Some(EngineKind::Mysql));
+    let allow_dollar_quote = matches!(engine, None | Some(EngineKind::Postgres));
+
+    let chars: Vec<char> = sql.chars().collect();
+    let mut index = 0;
+    let mut tokens = Vec::new();
+    let mut current_word = String::new();
+    let mut has_equals = false;
+
+    while index < chars.len() {
+        let ch = chars[index];
+        // Line comments: -- (all SQL) or # (MySQL only)
+        if (ch == '-' && chars.get(index + 1) == Some(&'-')) || (ch == '#' && allow_hash_comment) {
+            if !current_word.is_empty() {
+                tokens.push(std::mem::take(&mut current_word).to_ascii_lowercase());
+            }
+            index += if ch == '#' { 1 } else { 2 };
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
             continue;
         }
-        if rest.starts_with("/*") {
-            let Some(end) = rest.find("*/") else {
-                return true;
-            };
-            rest = rest[end + 2..].trim_start();
+        // Block comments: /* ... */ (MySQL executable comments `/*! ... */` are tokenized as SQL!)
+        if ch == '/' && chars.get(index + 1) == Some(&'*') {
+            if !current_word.is_empty() {
+                tokens.push(std::mem::take(&mut current_word).to_ascii_lowercase());
+            }
+            if chars.get(index + 2) == Some(&'!') {
+                index += 3;
+                while index < chars.len() && chars[index].is_ascii_digit() {
+                    index += 1;
+                }
+                continue;
+            }
+            index += 2;
+            let mut depth = 1;
+            while index < chars.len() && depth > 0 {
+                if chars[index] == '/' && chars.get(index + 1) == Some(&'*') {
+                    depth += 1;
+                    index += 2;
+                } else if chars[index] == '*' && chars.get(index + 1) == Some(&'/') {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
             continue;
         }
-        break;
+        // Single quote literal: '...'
+        if ch == '\'' {
+            let is_pg_escape_str = matches!(engine, None | Some(EngineKind::Postgres))
+                && index > 0
+                && matches!(chars[index - 1], 'e' | 'E')
+                && (index == 1
+                    || !(chars[index - 2].is_ascii_alphanumeric() || chars[index - 2] == '_'));
+            let backslash_escape = allow_backslash_escape || is_pg_escape_str;
+            if !current_word.is_empty() {
+                tokens.push(std::mem::take(&mut current_word).to_ascii_lowercase());
+            }
+            index += 1;
+            while index < chars.len() {
+                if backslash_escape && chars[index] == '\\' && index + 1 < chars.len() {
+                    index += 2;
+                    continue;
+                }
+                if chars[index] == '\'' {
+                    if chars.get(index + 1) == Some(&'\'') {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        // Double quote identifier: "..."
+        if ch == '"' {
+            if !current_word.is_empty() {
+                tokens.push(std::mem::take(&mut current_word).to_ascii_lowercase());
+            }
+            index += 1;
+            while index < chars.len() {
+                if chars[index] == '"' {
+                    if chars.get(index + 1) == Some(&'"') {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        // Backtick identifier: `...`
+        if ch == '`' {
+            if !current_word.is_empty() {
+                tokens.push(std::mem::take(&mut current_word).to_ascii_lowercase());
+            }
+            index += 1;
+            while index < chars.len() {
+                if chars[index] == '`' {
+                    if chars.get(index + 1) == Some(&'`') {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        // Postgres dollar quoting: $tag$...$tag$ or $$...$$ (never inside an identifier like x$q$)
+        if ch == '$' && allow_dollar_quote {
+            let prev_is_ident = index > 0
+                && (chars[index - 1].is_ascii_alphanumeric()
+                    || chars[index - 1] == '_'
+                    || chars[index - 1] == '$');
+            if !prev_is_ident {
+                let mut end = index + 1;
+                let valid_start = match chars.get(end) {
+                    Some('$') => true,
+                    Some(c) if c.is_ascii_alphabetic() || *c == '_' => true,
+                    _ => false,
+                };
+                if valid_start {
+                    while end < chars.len()
+                        && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                    {
+                        end += 1;
+                    }
+                    if end < chars.len() && chars[end] == '$' {
+                        let tag: String = chars[index..=end].iter().collect();
+                        if !current_word.is_empty() {
+                            tokens.push(std::mem::take(&mut current_word).to_ascii_lowercase());
+                        }
+                        index = end + 1;
+                        let tag_chars: Vec<char> = tag.chars().collect();
+                        while index + tag_chars.len() <= chars.len() {
+                            if chars[index..index + tag_chars.len()] == tag_chars[..] {
+                                index += tag_chars.len();
+                                break;
+                            }
+                            index += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if ch == '=' {
+            has_equals = true;
+        }
+
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            current_word.push(ch);
+        } else if !current_word.is_empty() {
+            tokens.push(std::mem::take(&mut current_word).to_ascii_lowercase());
+        }
+        index += 1;
     }
-    let head = rest
-        .split(|ch: char| ch.is_whitespace() || ch == '(')
-        .find(|word| !word.is_empty())
-        .unwrap_or("")
-        .trim_matches(';')
-        .to_ascii_lowercase();
-    matches!(
+
+    if !current_word.is_empty() {
+        tokens.push(current_word.to_ascii_lowercase());
+    }
+
+    (tokens, has_equals)
+}
+
+/// SELECT, WITH, EXPLAIN, SHOW, and safe PRAGMA statements are allowed while the lock is on.
+#[cfg(test)]
+fn statement_is_read_only(sql: &str) -> bool {
+    statement_is_read_only_for(sql, None)
+}
+
+fn statement_is_read_only_for(sql: &str, engine: Option<EngineKind>) -> bool {
+    let (tokens, has_equals) = tokenize_sql_words(sql, engine);
+    if tokens.is_empty() {
+        return true;
+    }
+    let head = &tokens[0];
+    if engine == Some(EngineKind::Redis) {
+        if head == "config" {
+            return tokens.get(1).is_some_and(|sub| sub == "get");
+        }
+        return matches!(
+            head.as_str(),
+            "get"
+                | "mget"
+                | "strlen"
+                | "getrange"
+                | "keys"
+                | "hget"
+                | "hmget"
+                | "hgetall"
+                | "hkeys"
+                | "hvals"
+                | "hlen"
+                | "hexists"
+                | "lrange"
+                | "llen"
+                | "lindex"
+                | "smembers"
+                | "scard"
+                | "sismember"
+                | "zrange"
+                | "zrevrange"
+                | "zcard"
+                | "zscore"
+                | "zrank"
+                | "zcount"
+                | "xrange"
+                | "xrevrange"
+                | "xlen"
+                | "type"
+                | "ttl"
+                | "pttl"
+                | "exists"
+                | "dbsize"
+                | "info"
+                | "ping"
+                | "echo"
+                | "time"
+                | "scan"
+                | "hscan"
+                | "sscan"
+                | "zscan"
+        );
+    }
+    let allowed_head = matches!(
         head.as_str(),
         "select" | "with" | "explain" | "show" | "pragma" | "describe" | "desc" | "values"
-    )
+    );
+    if !allowed_head {
+        return false;
+    }
+
+    if head == "pragma" {
+        if has_equals {
+            return false;
+        }
+        let Some(pragma_name) = tokens.get(1) else {
+            return false;
+        };
+        let safe_pragma = matches!(
+            pragma_name.as_str(),
+            "table_info"
+                | "table_xinfo"
+                | "index_list"
+                | "index_info"
+                | "index_xinfo"
+                | "foreign_key_list"
+                | "foreign_key_check"
+                | "database_list"
+                | "table_list"
+                | "collation_list"
+                | "compile_options"
+                | "pragma_list"
+                | "integrity_check"
+                | "quick_check"
+        );
+        if !safe_pragma {
+            return false;
+        }
+    }
+
+    for (i, token) in tokens.iter().enumerate() {
+        match token.as_str() {
+            "insert" | "update" | "delete" | "drop" | "alter" | "create" | "truncate"
+            | "grant" | "revoke" | "into" | "analyze" | "setval" | "nextval" | "get_lock"
+            | "release_lock" | "pg_terminate_backend" | "pg_cancel_backend"
+            | "pg_advisory_lock" | "pg_reload_conf" | "lo_import" | "lo_export" | "lo_unlink"
+            | "copy" | "merge" | "vacuum" | "reindex" | "attach" | "detach" | "exec"
+            | "execute" | "call" | "set" | "begin" | "commit" | "rollback" => {
+                return false;
+            }
+            "for" => {
+                if let Some(next) = tokens.get(i + 1) {
+                    if matches!(next.as_str(), "update" | "share" | "no") {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    true
 }
 
 fn file_name(path: &str) -> String {
@@ -4150,8 +5054,64 @@ mod tests {
         assert!(statement_is_read_only(
             "-- note\nWITH t AS (SELECT 1) SELECT * FROM t"
         ));
+        assert!(statement_is_read_only("SELECT * FROM \"delete\""));
+        assert!(statement_is_read_only("SELECT * FROM logs WHERE msg = 'delete from orders'"));
+        assert!(statement_is_read_only("PRAGMA table_info('orders')"));
+        assert!(statement_is_read_only("EXPLAIN SELECT 1"));
+
         assert!(!statement_is_read_only("UPDATE customers SET city = 'X'"));
         assert!(!statement_is_read_only("  delete from customers"));
+        assert!(!statement_is_read_only(
+            "WITH d AS (DELETE FROM orders WHERE id<=20 RETURNING 1) SELECT count(*) FROM d"
+        ));
+        assert!(!statement_is_read_only("EXPLAIN ANALYZE DELETE FROM orders WHERE id<=10"));
+        assert!(!statement_is_read_only("SELECT * INTO qa.sneaky FROM orders"));
+        assert!(!statement_is_read_only("WITH x AS (SELECT 1) DELETE FROM clients"));
+        assert!(!statement_is_read_only("PRAGMA journal_mode=DELETE"));
+        assert!(!statement_is_read_only("PRAGMA writable_schema=ON"));
+        assert!(!statement_is_read_only("SELECT setval('my_seq', 1)"));
+        assert!(!statement_is_read_only("SELECT nextval('my_seq')"));
+        assert!(!statement_is_read_only("SELECT get_lock('k', 1)"));
+        assert!(!statement_is_read_only("PRAGMA user_version(7)"));
+        assert!(!statement_is_read_only("SELECT pg_terminate_backend(1234)"));
+        assert!(!statement_is_read_only("SELECT * FROM orders FOR UPDATE"));
+        // P0-2 dialect bypass regressions:
+        assert!(!statement_is_read_only(
+            "SELECT 1 AS x$q$; DELETE FROM orders WHERE id<5; SELECT 1 AS y$q$"
+        ));
+        assert!(!statement_is_read_only(
+            "SELECT 1 # 1; DELETE FROM orders WHERE id<10"
+        ));
+        assert!(!statement_is_read_only(
+            "SELECT 'a\\'; DELETE FROM orders; --'"
+        ));
+        // MySQL executable comment bypass:
+        assert!(!super::statement_is_read_only_for(
+            "SELECT 1; /*! DELETE FROM orders */",
+            Some(EngineKind::Mysql)
+        ));
+        // V3-7 false-positive regressions:
+        assert!(statement_is_read_only("SELECT replace('abc', 'a', 'b')"));
+        assert!(super::statement_is_read_only_for(
+            "GET user:1:name",
+            Some(EngineKind::Redis)
+        ));
+        assert!(super::statement_is_read_only_for(
+            "KEYS *",
+            Some(EngineKind::Redis)
+        ));
+        assert!(super::statement_is_read_only_for(
+            "CONFIG GET save",
+            Some(EngineKind::Redis)
+        ));
+        assert!(!super::statement_is_read_only_for(
+            "CONFIG SET save \"\"",
+            Some(EngineKind::Redis)
+        ));
+        assert!(!super::statement_is_read_only_for(
+            "SET user:1:name foo",
+            Some(EngineKind::Redis)
+        ));
     }
 
     #[test]

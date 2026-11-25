@@ -36,7 +36,7 @@ the `NSTitlebarView` layer. On Ventura–Sequoia it hides the titlebar
 | --- | --- |
 | `TableX.app` (`CFBundleName` / `CFBundleDisplayName` = `TableX` in `apps/tablex/Info.plist`) | **TableX** |
 | Release `.dmg` / `.app` from packaging | **TableX** |
-| Bare `target/release/tablex` or `cargo run` | Usually **tablex** (executable basename). `NSProcessInfo.setProcessName` does **not** change it on recent macOS. We retitle the first main-menu item after muda installs it; that may stick on some versions but is not reliable on Tahoe. |
+| Bare `target/release/TableX` or `cargo run` | **TableX** (executable basename `TableX`). |
 
 **Dev recommendation:** use `scripts/run-mac.sh`, which builds a thin `TableX.app` and opens it so the menu bar matches production.
 

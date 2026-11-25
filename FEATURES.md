@@ -28,7 +28,7 @@ What this branch does. **Working** means you can use it. **Stub** means the cont
 | Dark / light theme toggle (persisted; default dark) | Working |
 | Backup / Restore (SQLite file ↔ `.bak` beside it) | Working |
 | Import data (opens wizard; Redis is not a target) | Working |
-| Passwords in OS keychain | Not in this build (JSON file only; TODO) |
+| Passwords in OS keychain | Working (macOS Keychain, Linux secret-service, Windows Credential Vault, with `0600` file fallback) |
 | SSH tunnels / jump hosts (password, private key, SSH agent) | Working |
 | Test / Connect with readable errors (DB and SSH distinct) | Working |
 

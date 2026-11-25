@@ -21,6 +21,20 @@ struct ConnRow {
 
 impl TableXApp {
     pub(super) fn show_welcome(&mut self, ui: &mut egui::Ui) {
+        let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path();
+            if !path.as_os_str().is_empty() {
+                let path_str = path.to_string_lossy();
+                if let Ok(config) = tablex_core::parse_connection_url(&path_str) {
+                    let id = config.id;
+                    self.store.upsert(config);
+                    self.connect_id(id);
+                    return;
+                }
+            }
+        }
+
         let pal = theme::palette(ui.visuals().dark_mode);
         egui::Panel::left("welcome-brand")
             .resizable(false)
