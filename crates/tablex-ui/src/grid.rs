@@ -18,7 +18,7 @@ use tablex_core::{CellValue, ColumnInfo, ResultSet};
 use crate::theme::{self, Palette};
 
 /// Minimum column width when dragging or auto-sizing.
-const COL_MIN: f32 = 64.0;
+const COL_MIN: f32 = 48.0;
 /// Cap for first-open auto widths so long UUIDs / URLs / Unicode truncate.
 const COL_AUTO_MAX: f32 = 200.0;
 /// Cap while the user is dragging a resize handle.
@@ -71,6 +71,16 @@ pub fn cell_value_menu(
     crate::value_menu::items(spec)
 }
 
+/// Action chosen from the row right-click context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowContextAction {
+    CopyTsv,
+    CopyCsv,
+    CopyJson,
+    CopySql,
+    CopyCell(usize, usize),
+}
+
 pub struct GridOutput {
     pub selected: Vec<usize>,
     pub anchor: usize,
@@ -84,6 +94,8 @@ pub struct GridOutput {
     pub value_action: Option<CellValueAction>,
     /// Single click on a cell, in addition to the row selection.
     pub clicked_cell: Option<(usize, usize)>,
+    /// Action chosen from a row's right-click context menu.
+    pub row_action: Option<RowContextAction>,
 }
 
 pub fn data_grid(
@@ -120,6 +132,7 @@ pub fn data_grid(
             edit_move: None,
             value_action: None,
             clicked_cell: None,
+            row_action: None,
         };
     }
 
@@ -143,6 +156,7 @@ pub fn data_grid(
             edit_move: None,
             value_action: None,
             clicked_cell: None,
+            row_action: None,
         };
     }
 
@@ -176,6 +190,7 @@ pub fn data_grid(
     let mut edit_move = None;
     let mut value_action = None;
     let mut clicked_cell = None;
+    let mut row_action = None;
     let mut body_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(body_rect)
@@ -260,6 +275,7 @@ pub fn data_grid(
             edit_move = rows.edit_move;
             value_action = rows.value_action;
             clicked_cell = rows.clicked_cell;
+            row_action = rows.row_action;
             extend_sheet(ui, &widths, viewport.height(), row_count, pal);
         });
 
@@ -293,6 +309,7 @@ pub fn data_grid(
         edit_move,
         value_action,
         clicked_cell,
+        row_action,
     }
 }
 
@@ -597,10 +614,9 @@ fn measure_column(
             CellValue::Text(text) => {
                 let shown: String = if boolean {
                     crate::value_menu::bool_cell_label(cell)
-                } else if short_sample {
-                    text.chars().take(28).collect()
                 } else {
-                    text.chars().take(80).collect()
+                    let limit = if short_sample { 28 } else { 80 };
+                    single_line_cell_text(text, Some(limit))
                 };
                 let w = ui
                     .painter()
@@ -649,6 +665,7 @@ struct RowPick {
     edit_move: Option<(i32, i32)>,
     value_action: Option<CellValueAction>,
     clicked_cell: Option<(usize, usize)>,
+    row_action: Option<RowContextAction>,
 }
 
 #[derive(Clone, Copy)]
@@ -687,6 +704,7 @@ fn body_rows(
         edit_move: None,
         value_action: None,
         clicked_cell: None,
+        row_action: None,
     };
     let base_len = result.rows.len();
     let n_rows = base_len + trailing.len();
@@ -1126,6 +1144,56 @@ fn body_rows(
             );
         }
 
+        // Right-clicking an unselected row selects it before opening the context menu.
+        let ctx_col_id = ui.scope_id().with(("row-ctx-col", tab_id, row_index));
+        if response.secondary_clicked() {
+            if !selected_set.contains(&row_index) {
+                pick.selected = vec![row_index];
+                pick.anchor = row_index;
+            }
+            if let Some(col) = pointer_col {
+                select_cell = Some((row_index, col));
+                ui.data_mut(|data| data.insert_temp(ctx_col_id, col));
+            }
+        }
+        let ctx_col = ui.data(|data| data.get_temp::<usize>(ctx_col_id));
+        let copy_count = if selected_set.contains(&row_index) {
+            selected.len().max(1)
+        } else {
+            1
+        };
+        let row_noun = if copy_count == 1 {
+            "Row".to_string()
+        } else {
+            format!("{copy_count} Rows")
+        };
+        egui::Popup::context_menu(&response).show(|ui| {
+            ui.set_min_width(180.0);
+            if ui.button(format!("Copy {row_noun}")).clicked() {
+                pick.row_action = Some(RowContextAction::CopyTsv);
+                ui.close();
+            }
+            if ui.button(format!("Copy {row_noun} as CSV")).clicked() {
+                pick.row_action = Some(RowContextAction::CopyCsv);
+                ui.close();
+            }
+            if ui.button(format!("Copy {row_noun} as JSON")).clicked() {
+                pick.row_action = Some(RowContextAction::CopyJson);
+                ui.close();
+            }
+            if ui.button(format!("Copy {row_noun} as SQL INSERT")).clicked() {
+                pick.row_action = Some(RowContextAction::CopySql);
+                ui.close();
+            }
+            if let Some(col) = ctx_col {
+                ui.separator();
+                if ui.button("Copy Cell").clicked() {
+                    pick.row_action = Some(RowContextAction::CopyCell(row_index, col));
+                    ui.close();
+                }
+            }
+        });
+
         // Remember the row the pointer clicked. A menu item click is applied
         // after every row, because the popup can sit on top of a later row and
         // that row's widget still sees the click while the popup is opening.
@@ -1327,8 +1395,11 @@ fn paint_cell(
             let label = if boolean {
                 shown = crate::value_menu::bool_cell_label(cell);
                 shown.as_str()
+            } else if needs_single_line_cleanup(text) {
+                shown = single_line_cell_text(text, Some(256));
+                shown.as_str()
             } else {
-                text.as_str()
+                text.trim_end()
             };
             let galley = painter.layout_job(truncate_job(
                 label,
@@ -1345,6 +1416,41 @@ fn paint_cell(
             paint_galley_in_row(&painter, rect, left, galley, pal.text);
         }
     }
+}
+
+fn needs_single_line_cleanup(text: &str) -> bool {
+    text.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\t'))
+}
+
+/// Flatten newlines/tabs into single spaces and strip trailing fixed-width
+/// padding (`CHAR(N)` / `BPCHAR`) so single-line grid cells and column width
+/// measurements do not produce large empty gaps.
+fn single_line_cell_text(text: &str, max_chars: Option<usize>) -> String {
+    let trimmed = text.trim_end();
+    let limit = max_chars.unwrap_or(usize::MAX);
+    let mut out = String::with_capacity(trimmed.len().min(limit));
+    let mut count = 0usize;
+    let mut prev_ws = false;
+    for ch in trimmed.chars() {
+        if count >= limit {
+            break;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+        } else if ch == ' ' && prev_ws {
+            // Collapse indentation spaces that immediately follow a flattened newline/tab.
+            continue;
+        } else {
+            out.push(ch);
+            count += 1;
+            prev_ws = false;
+        }
+    }
+    out
 }
 
 fn truncate_job(
@@ -3182,6 +3288,15 @@ mod tests {
         assert!(
             after[0] > before[0] + 20.0,
             "dragging the separator should widen the column; before={before:?} after={after:?} rule={on_rule:?}"
+        );
+    }
+
+    #[test]
+    fn single_line_cell_text_trims_padding_and_flattens_newlines() {
+        assert_eq!(single_line_cell_text("US                    ", Some(28)), "US");
+        assert_eq!(
+            single_line_cell_text("{\n  \"a\": 1,\n\t\"b\": 2\n}", Some(40)),
+            "{ \"a\": 1, \"b\": 2 }"
         );
     }
 }

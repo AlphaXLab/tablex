@@ -255,6 +255,19 @@ impl DatabaseSession for MssqlSession {
         EngineKind::SqlServer
     }
 
+    async fn list_databases(&self) -> Result<Vec<String>> {
+        let sql = "SELECT name FROM sys.databases WHERE state = 0 ORDER BY name";
+        let (_cols, rows, _, _) = self.query_rows(sql, 10_000).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| row.into_iter().next())
+            .filter_map(|cell| match cell {
+                CellValue::Text(name) if !name.is_empty() => Some(name),
+                _ => None,
+            })
+            .collect())
+    }
+
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>> {
         let sql = "SELECT name FROM sys.schemas ORDER BY name";
         let (_cols, rows, _, _) = self.query_rows(sql, 10_000).await?;

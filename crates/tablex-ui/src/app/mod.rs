@@ -415,6 +415,10 @@ struct ScriptBatch {
 struct LiveConn {
     state: LiveState,
     schemas: Vec<SchemaNode>,
+    /// Databases on the server (PostgreSQL, SQL Server) that this connection can switch to.
+    databases: Vec<String>,
+    /// Currently active database for this live session.
+    active_database: Option<String>,
     server_version: Option<String>,
     tls_version: Option<String>,
     /// Schema list, version, and TLS statements from connect.
@@ -440,6 +444,8 @@ impl LiveConn {
         Self {
             state: LiveState::Connecting,
             schemas: Vec::new(),
+            databases: Vec::new(),
+            active_database: None,
             server_version: None,
             tls_version: None,
             startup: Vec::new(),
@@ -1415,6 +1421,8 @@ impl TableXApp {
                 EngineEvent::Connected {
                     connection_id,
                     schemas,
+                    databases,
+                    active_database,
                     elapsed_ms,
                     server_version,
                     tls_version,
@@ -1436,6 +1444,8 @@ impl TableXApp {
                                 .into_iter()
                                 .map(|schema| SchemaNode::new(schema.name))
                                 .collect(),
+                            databases,
+                            active_database,
                             server_version,
                             tls_version,
                             startup,
@@ -1473,6 +1483,32 @@ impl TableXApp {
                         self.open_table(connection_id, &schema, "keys");
                     }
                 }
+                EngineEvent::DatabaseSwitched {
+                    connection_id,
+                    database,
+                    schemas,
+                    databases,
+                    elapsed_ms,
+                } => {
+                    if let Some(live) = self.live.get_mut(&connection_id) {
+                        live.state = LiveState::Connected;
+                        live.active_database = Some(database.clone());
+                        live.databases = databases;
+                        live.schemas = schemas
+                            .into_iter()
+                            .map(|schema| SchemaNode::new(schema.name))
+                            .collect();
+                    }
+                    self.schema_picks.remove(&connection_id);
+                    if self.schema_focus_for == Some(connection_id) {
+                        self.schema_focus = None;
+                        self.schema_focus_for = None;
+                    }
+                    self.adopt_connection_schema(connection_id);
+                    let msg = format!("Switched to database {database} in {elapsed_ms} ms");
+                    self.status = msg.clone();
+                    self.push_toast(msg);
+                }
                 EngineEvent::ConnectFailed {
                     connection_id,
                     message,
@@ -1483,6 +1519,8 @@ impl TableXApp {
                         LiveConn {
                             state: LiveState::Failed(display.detail.clone()),
                             schemas: Vec::new(),
+                            databases: Vec::new(),
+                            active_database: None,
                             server_version: None,
                             tls_version: None,
                             startup: Vec::new(),
@@ -1532,8 +1570,10 @@ impl TableXApp {
                 EngineEvent::Schemas {
                     connection_id,
                     schemas,
+                    databases,
                 } => {
                     if let Some(live) = self.live.get_mut(&connection_id) {
+                        live.databases = databases;
                         let previous = std::mem::take(&mut live.schemas);
                         live.schemas = schemas
                             .into_iter()
@@ -1936,6 +1976,42 @@ impl TableXApp {
                 } => {
                     self.import_on_described(request_id, connection_id, &schema, &table, columns);
                 }
+                EngineEvent::BackupFinished {
+                    connection_id: _,
+                    path,
+                    bytes,
+                    method,
+                } => {
+                    let message = format!("Backed up {bytes} bytes to {path} ({method})");
+                    self.status = message.clone();
+                    self.push_toast(message);
+                }
+                EngineEvent::BackupFailed {
+                    connection_id: _,
+                    message,
+                } => {
+                    let text = format!("Backup failed: {message}");
+                    self.status = text.clone();
+                    self.push_toast(text);
+                }
+                EngineEvent::RestoreFinished {
+                    connection_id,
+                    message,
+                } => {
+                    self.status = message.clone();
+                    self.push_toast(message);
+                    if self.is_connected(connection_id) {
+                        self.engine.refresh_schemas(connection_id);
+                    }
+                }
+                EngineEvent::RestoreFailed {
+                    connection_id: _,
+                    message,
+                } => {
+                    let text = format!("Restore failed: {message}");
+                    self.status = text.clone();
+                    self.push_toast(text);
+                }
             }
         }
     }
@@ -2287,11 +2363,11 @@ impl TableXApp {
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
-        if config.engine != EngineKind::Sqlite {
-            self.push_toast("Server dumps aren't in this version yet.");
+        if config.engine == EngineKind::Redis {
+            self.push_toast("Backup is supported for SQL databases.");
             return;
         }
-        if !Path::new(&config.file_path).is_file() {
+        if config.engine == EngineKind::Sqlite && !Path::new(&config.file_path).is_file() {
             self.push_toast("SQLite file was not found.");
             return;
         }
@@ -2303,11 +2379,15 @@ impl TableXApp {
             self.push_toast("Select a connection to restore.");
             return;
         };
+        if self.read_only {
+            self.push_toast("Read-only is on. Restore was not run.");
+            return;
+        }
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
-        if config.engine != EngineKind::Sqlite {
-            self.push_toast("Server dumps aren't in this version yet.");
+        if config.engine == EngineKind::Redis {
+            self.push_toast("Restore is supported for SQL databases.");
             return;
         }
         self.prompt_for(path_prompt::PathPurpose::Restore { id });

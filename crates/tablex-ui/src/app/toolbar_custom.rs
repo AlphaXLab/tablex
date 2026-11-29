@@ -281,9 +281,18 @@ impl TableXApp {
             })
             .unwrap_or_default();
         let mut schema_pick: Option<Option<String>> = None;
+        let mut database_pick: Option<String> = None;
+        let (databases, active_database) = self
+            .focus_id()
+            .and_then(|id| self.live.get(&id))
+            .map(|live| (live.databases.clone(), live.active_database.clone()))
+            .unwrap_or_default();
         let active_schema = self.focused_schema_name();
-        let pill = self.focused_config().map(|config| {
+        let pill = self.focused_config().map(|mut config| {
             let live = self.live.get(&config.id);
+            if let Some(db) = live.and_then(|live| live.active_database.as_deref()) {
+                config.database = db.to_string();
+            }
             let object = self.tabs.get(self.active_tab).map(|tab| {
                 if tab.kind == super::TabKind::Table && !tab.table.is_empty() {
                     tab.table.clone()
@@ -320,6 +329,9 @@ impl TableXApp {
                     read_only,
                     &schemas,
                     &mut schema_pick,
+                    &databases,
+                    active_database.as_deref(),
+                    &mut database_pick,
                     &mut open_connections,
                     &mut disconnect,
                     &mut quick_look,
@@ -360,6 +372,9 @@ impl TableXApp {
                     read_only,
                     &schemas,
                     &mut schema_pick,
+                    &databases,
+                    active_database.as_deref(),
+                    &mut database_pick,
                     &mut open_connections,
                     &mut disconnect,
                     &mut quick_look,
@@ -402,9 +417,11 @@ impl TableXApp {
             new_sql,
             overflow,
             schema_pick,
+            database_pick,
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn toolbar_hit(
         &mut self,
         ui: &mut egui::Ui,
@@ -412,6 +429,9 @@ impl TableXApp {
         read_only: bool,
         schemas: &[String],
         schema_pick: &mut Option<Option<String>>,
+        databases: &[String],
+        active_database: Option<&str>,
+        database_pick: &mut Option<String>,
         open_connections: &mut bool,
         disconnect: &mut bool,
         quick_look: &mut bool,
@@ -456,14 +476,35 @@ impl TableXApp {
             }
             ToolbarId::Schemas => {
                 let pal = theme::palette(ui.visuals().dark_mode);
+                let db_tip = if !databases.is_empty() {
+                    "Databases & Schemas"
+                } else {
+                    "Schemas"
+                };
                 let db_button = widgets::toolbar_icon(
                     ui,
                     Icon::Database,
-                    "Schemas",
+                    db_tip,
                     self.schema_focus.is_some(),
                 );
                 egui::Popup::menu(&db_button).show(|ui| {
-                    ui.set_min_width(180.0);
+                    ui.set_min_width(200.0);
+                    if !databases.is_empty() {
+                        ui.label(widgets::faint("Database", pal));
+                        egui::ScrollArea::vertical()
+                            .id_salt("custom-toolbar-db-list")
+                            .max_height(200.0)
+                            .show(ui, |ui| {
+                                for db in databases {
+                                    let on = active_database == Some(db.as_str());
+                                    if ui.selectable_label(on, db).clicked() && !on {
+                                        *database_pick = Some(db.clone());
+                                    }
+                                }
+                            });
+                        ui.separator();
+                        ui.label(widgets::faint("Schema", pal));
+                    }
                     if ui
                         .selectable_label(self.schema_focus.is_none(), "All schemas")
                         .clicked()

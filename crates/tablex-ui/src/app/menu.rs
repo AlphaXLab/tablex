@@ -853,7 +853,7 @@ impl TableXApp {
                     }
                 } else if self.screen == Screen::Workspace
                     && !self.is_modal_open()
-                    && self.active_table_index().is_some()
+                    && self.active_grid_index().is_some()
                 {
                     if matches!(action, MenuAction::CopyCells) {
                         self.copy_selected_cells();
@@ -865,7 +865,7 @@ impl TableXApp {
             MenuAction::CopyCsv => {
                 if self.screen == Screen::Workspace
                     && !self.is_modal_open()
-                    && self.active_table_index().is_some()
+                    && self.active_grid_index().is_some()
                 {
                     self.copy_selected_csv();
                 }
@@ -873,7 +873,7 @@ impl TableXApp {
             MenuAction::CopySql => {
                 if self.screen == Screen::Workspace
                     && !self.is_modal_open()
-                    && self.active_table_index().is_some()
+                    && self.active_grid_index().is_some()
                 {
                     self.copy_selected_sql();
                 }
@@ -1669,6 +1669,13 @@ impl TableXApp {
     pub(super) fn active_table_index(&self) -> Option<usize> {
         let index = self.active_index()?;
         (self.tabs[index].kind == TabKind::Table).then_some(index)
+    }
+
+    /// Any active tab that currently shows a data grid (Table or Query results).
+    pub(super) fn active_grid_index(&self) -> Option<usize> {
+        let index = self.active_index()?;
+        let tab = &self.tabs[index];
+        (tab.kind == TabKind::Table || tab.result.is_some()).then_some(index)
     }
 
     pub(super) fn active_query_index(&self) -> Option<usize> {

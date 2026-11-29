@@ -36,6 +36,16 @@ pub trait ImportTxn: Send {
 pub trait DatabaseSession: Send + Sync {
     fn engine(&self) -> EngineKind;
 
+    /// Databases on this server that the connection can switch to.
+    ///
+    /// PostgreSQL and SQL Server host multiple databases per server; each
+    /// database has its own schemas. MySQL, SQLite, and Redis represent
+    /// databases directly via [`list_schemas`](Self::list_schemas) and return
+    /// an empty list here.
+    async fn list_databases(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>>;
 
     async fn list_relations(&self, schema: &str) -> Result<Vec<RelationInfo>>;

@@ -46,6 +46,10 @@ impl DatabaseSession for OpenSession {
         self.session.engine()
     }
 
+    async fn list_databases(&self) -> Result<Vec<String>> {
+        self.session.list_databases().await
+    }
+
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>> {
         self.session.list_schemas().await
     }

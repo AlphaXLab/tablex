@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod backup;
 mod import_run;
 
 #[cfg(test)]
@@ -30,6 +31,8 @@ pub enum EngineEvent {
     Connected {
         connection_id: Uuid,
         schemas: Vec<SchemaInfo>,
+        databases: Vec<String>,
+        active_database: Option<String>,
         elapsed_ms: u128,
         /// Short server version, such as `8.0.42` or `3.46.1`.
         server_version: Option<String>,
@@ -37,6 +40,13 @@ pub enum EngineEvent {
         tls_version: Option<String>,
         /// Metadata statements run while opening the session, in order.
         startup_sql: Vec<String>,
+    },
+    DatabaseSwitched {
+        connection_id: Uuid,
+        database: String,
+        schemas: Vec<SchemaInfo>,
+        databases: Vec<String>,
+        elapsed_ms: u128,
     },
     ConnectFailed {
         connection_id: Uuid,
@@ -55,6 +65,7 @@ pub enum EngineEvent {
     Schemas {
         connection_id: Uuid,
         schemas: Vec<SchemaInfo>,
+        databases: Vec<String>,
     },
     Relations {
         connection_id: Uuid,
@@ -105,6 +116,24 @@ pub enum EngineEvent {
         table: String,
         columns: Vec<tablex_core::ColumnInfo>,
     },
+    BackupFinished {
+        connection_id: Uuid,
+        path: String,
+        bytes: u64,
+        method: String,
+    },
+    BackupFailed {
+        connection_id: Uuid,
+        message: String,
+    },
+    RestoreFinished {
+        connection_id: Uuid,
+        message: String,
+    },
+    RestoreFailed {
+        connection_id: Uuid,
+        message: String,
+    },
 }
 
 enum Job {
@@ -124,6 +153,10 @@ enum Job {
     SetSchema {
         connection_id: Uuid,
         schema: String,
+    },
+    SwitchDatabase {
+        config: ConnectionConfig,
+        database: String,
     },
     ListRelations {
         connection_id: Uuid,
@@ -190,6 +223,14 @@ enum Job {
     CancelQuery {
         connection_id: Uuid,
     },
+    BackupDatabase {
+        config: ConnectionConfig,
+        path: std::path::PathBuf,
+    },
+    RestoreDatabase {
+        config: ConnectionConfig,
+        path: std::path::PathBuf,
+    },
 }
 
 pub struct EngineHandle {
@@ -251,6 +292,24 @@ impl EngineHandle {
             connection_id,
             schema: schema.into(),
         });
+    }
+
+    /// Reconnect an existing connection to a different database on the same server.
+    pub fn switch_database(&self, config: ConnectionConfig, database: impl Into<String>) {
+        self.send(Job::SwitchDatabase {
+            config,
+            database: database.into(),
+        });
+    }
+
+    /// Back up a server database (PostgreSQL, MySQL/MariaDB, SQL Server) to a SQL file.
+    pub fn backup_database(&self, config: ConnectionConfig, path: std::path::PathBuf) {
+        self.send(Job::BackupDatabase { config, path });
+    }
+
+    /// Restore a server database (PostgreSQL, MySQL/MariaDB, SQL Server) from a SQL file.
+    pub fn restore_database(&self, config: ConnectionConfig, path: std::path::PathBuf) {
+        self.send(Job::RestoreDatabase { config, path });
     }
 
     pub fn list_relations(&self, connection_id: Uuid, schema: impl Into<String>) {
@@ -613,6 +672,23 @@ fn tls_sql(engine: EngineKind) -> Option<&'static str> {
     }
 }
 
+fn effective_database(config: &ConnectionConfig) -> Option<String> {
+    let trimmed = config.database.trim();
+    match config.engine {
+        EngineKind::Postgres => Some(if trimmed.is_empty() {
+            "postgres".to_string()
+        } else {
+            trimmed.to_string()
+        }),
+        EngineKind::SqlServer => Some(if trimmed.is_empty() {
+            "master".to_string()
+        } else {
+            trimmed.to_string()
+        }),
+        _ => (!trimmed.is_empty()).then(|| trimmed.to_string()),
+    }
+}
+
 fn startup_statements(engine: EngineKind) -> Vec<String> {
     let mut sql = vec![
         schema_list_sql(engine).to_string(),
@@ -683,17 +759,20 @@ async fn dispatch(
         Job::Connect { config, seed_demo } => {
             let started = Instant::now();
             let connection_id = config.id;
+            let active_database = effective_database(&config);
             let opened = async {
                 let session = tablex_drivers::connect(&config).await?;
                 if seed_demo {
                     tablex_drivers::seed_demo(session.as_ref()).await?;
                 }
                 let schemas = session.list_schemas().await?;
+                let databases = session.list_databases().await.unwrap_or_default();
                 let (server_version, tls_version) = connection_banner(session.as_ref()).await;
                 let startup_sql = startup_statements(session.engine());
                 Ok::<_, tablex_core::Error>((
                     session,
                     schemas,
+                    databases,
                     server_version,
                     tls_version,
                     startup_sql,
@@ -701,13 +780,15 @@ async fn dispatch(
             }
             .await;
             match opened {
-                Ok((session, schemas, server_version, tls_version, startup_sql)) => {
+                Ok((session, schemas, databases, server_version, tls_version, startup_sql)) => {
                     sessions.lock().await.insert(connection_id, session);
                     push(
                         &events,
                         EngineEvent::Connected {
                             connection_id,
                             schemas,
+                            databases,
+                            active_database,
                             elapsed_ms: started.elapsed().as_millis(),
                             server_version,
                             tls_version,
@@ -768,13 +849,17 @@ async fn dispatch(
         }
         Job::RefreshSchemas { connection_id } => match lookup(&sessions, connection_id).await {
             Ok(session) => match session.list_schemas().await {
-                Ok(schemas) => push(
-                    &events,
-                    EngineEvent::Schemas {
-                        connection_id,
-                        schemas,
-                    },
-                ),
+                Ok(schemas) => {
+                    let databases = session.list_databases().await.unwrap_or_default();
+                    push(
+                        &events,
+                        EngineEvent::Schemas {
+                            connection_id,
+                            schemas,
+                            databases,
+                        },
+                    );
+                }
                 Err(err) => push(
                     &events,
                     EngineEvent::Failed {
@@ -818,6 +903,50 @@ async fn dispatch(
                 },
             ),
         },
+        Job::SwitchDatabase {
+            mut config,
+            database,
+        } => {
+            let started = Instant::now();
+            let connection_id = config.id;
+            config.database = database.clone();
+            let switched = async {
+                let session = tablex_drivers::connect(&config).await?;
+                let schemas = session.list_schemas().await?;
+                let databases = session.list_databases().await.unwrap_or_default();
+                Ok::<_, tablex_core::Error>((session, schemas, databases))
+            }
+            .await;
+            match switched {
+                Ok((session, schemas, databases)) => {
+                    if let Ok(mut open) = transactions.lock() {
+                        open.remove(&connection_id);
+                    }
+                    sessions.lock().await.insert(connection_id, session);
+                    push(
+                        &events,
+                        EngineEvent::DatabaseSwitched {
+                            connection_id,
+                            database,
+                            schemas,
+                            databases,
+                            elapsed_ms: started.elapsed().as_millis(),
+                        },
+                    );
+                }
+                Err(err) => {
+                    let display = tablex_core::format_connect_error(err.to_string());
+                    push(
+                        &events,
+                        EngineEvent::Failed {
+                            connection_id,
+                            schema: None,
+                            message: format!("Could not switch to database {database}: {}", display.detail),
+                        },
+                    );
+                }
+            }
+        }
         Job::ListRelations {
             connection_id,
             schema,
@@ -1230,6 +1359,50 @@ async fn dispatch(
         Job::CancelQuery { connection_id } => {
             if let Ok(session) = lookup(&sessions, connection_id).await {
                 let _ = session.cancel().await;
+            }
+        }
+        Job::BackupDatabase { config, path } => {
+            let connection_id = config.id;
+            let session = lookup(&sessions, connection_id).await.ok();
+            let result = backup::backup_server(&config, session.as_deref(), &path).await;
+            match result {
+                Ok((bytes, method)) => push(
+                    &events,
+                    EngineEvent::BackupFinished {
+                        connection_id,
+                        path: path.display().to_string(),
+                        bytes,
+                        method,
+                    },
+                ),
+                Err(err) => push(
+                    &events,
+                    EngineEvent::BackupFailed {
+                        connection_id,
+                        message: err.to_string(),
+                    },
+                ),
+            }
+        }
+        Job::RestoreDatabase { config, path } => {
+            let connection_id = config.id;
+            let session = lookup(&sessions, connection_id).await.ok();
+            let result = backup::restore_server(&config, session.as_deref(), &path).await;
+            match result {
+                Ok(message) => push(
+                    &events,
+                    EngineEvent::RestoreFinished {
+                        connection_id,
+                        message,
+                    },
+                ),
+                Err(err) => push(
+                    &events,
+                    EngineEvent::RestoreFailed {
+                        connection_id,
+                        message: err.to_string(),
+                    },
+                ),
             }
         }
     }

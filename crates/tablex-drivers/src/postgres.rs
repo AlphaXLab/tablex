@@ -269,6 +269,23 @@ impl DatabaseSession for PostgresSession {
         EngineKind::Postgres
     }
 
+    async fn list_databases(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT datname AS name
+             FROM pg_database
+             WHERE NOT datistemplate AND datallowconn
+             ORDER BY datname",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| exec::sql_err(err, &self.secret))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| row.try_get::<String, _>("name").ok())
+            .filter(|name| !name.is_empty())
+            .collect())
+    }
+
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>> {
         let rows = sqlx::query(
             "SELECT schema_name AS name

@@ -284,7 +284,32 @@ impl TableXApp {
             PathPurpose::Backup { id } | PathPurpose::Restore { id } => self
                 .store
                 .get(*id)
-                .map(|config| format!("{}.bak", config.file_path))
+                .map(|config| {
+                    if config.engine == EngineKind::Sqlite {
+                        format!("{}.bak", config.file_path)
+                    } else {
+                        let db = self
+                            .live
+                            .get(id)
+                            .and_then(|live| live.active_database.as_deref())
+                            .or_else(|| {
+                                (config.engine == EngineKind::Mysql)
+                                    .then(|| self.schema_picks.get(id).map(String::as_str))
+                                    .flatten()
+                            })
+                            .or_else(|| {
+                                let d = config.database.trim();
+                                (!d.is_empty()).then_some(d)
+                            })
+                            .unwrap_or(config.name.trim());
+                        let stem: String = db
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                            .collect();
+                        let stem = if stem.is_empty() { "database" } else { &stem };
+                        format!("{}/{stem}_backup.sql", default_export_dir())
+                    }
+                })
                 .unwrap_or_default(),
             PathPurpose::SqlDump | PathPurpose::ImportAdd | PathPurpose::OpenSqlite => {
                 String::new()
@@ -350,8 +375,8 @@ impl TableXApp {
             PathPurpose::SslKey => self.form.ssl_key = path.display().to_string(),
             PathPurpose::SshKey => self.form.ssh_private_key = path.display().to_string(),
             PathPurpose::OpenSqlite => self.open_picked_file(path),
-            PathPurpose::Backup { id } => self.copy_sqlite_backup(id, &path, true),
-            PathPurpose::Restore { id } => self.copy_sqlite_backup(id, &path, false),
+            PathPurpose::Backup { id } => self.run_backup_or_restore(id, &path, true),
+            PathPurpose::Restore { id } => self.run_backup_or_restore(id, &path, false),
         }
     }
 
@@ -445,13 +470,40 @@ impl TableXApp {
         self.push_toast(format!("Opening {}", path.display()));
     }
 
-    fn copy_sqlite_backup(&mut self, id: Uuid, path: &Path, backup: bool) {
-        let Some(config) = self.store.get(id).cloned() else {
+    fn run_backup_or_restore(&mut self, id: Uuid, path: &Path, backup: bool) {
+        let Some(mut config) = self.store.get(id).cloned() else {
             self.push_toast("That connection is gone.");
             return;
         };
+        if config.engine == EngineKind::Redis {
+            self.push_toast("Backup and restore are supported for SQL databases.");
+            return;
+        }
         if config.engine != EngineKind::Sqlite {
-            self.push_toast("Server dumps aren't in this version yet.");
+            super::hydrate_connection(self.store.path(), &mut config);
+            if let Some(active_db) = self
+                .live
+                .get(&id)
+                .and_then(|live| live.active_database.as_deref())
+            {
+                config.database = active_db.to_string();
+            } else if config.engine == EngineKind::Mysql {
+                if let Some(picked) = self.schema_picks.get(&id) {
+                    config.database = picked.clone();
+                }
+            }
+            if backup {
+                let message = format!("Backing up to {}…", path.display());
+                self.status = message.clone();
+                self.push_toast(message);
+                self.engine.backup_database(config, path.to_path_buf());
+            } else {
+                let message = format!("Restoring from {}…", path.display());
+                self.status = message.clone();
+                self.push_toast(message);
+                self.engine.restore_database(config, path.to_path_buf());
+            }
+            self.request_tick();
             return;
         }
         let db = PathBuf::from(&config.file_path);

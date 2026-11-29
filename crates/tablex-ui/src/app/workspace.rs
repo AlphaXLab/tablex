@@ -247,10 +247,19 @@ impl TableXApp {
             })
             .unwrap_or_default();
         let mut schema_pick: Option<Option<String>> = None;
+        let mut database_pick: Option<String> = None;
+        let (databases, active_database) = self
+            .focus_id()
+            .and_then(|id| self.live.get(&id))
+            .map(|live| (live.databases.clone(), live.active_database.clone()))
+            .unwrap_or_default();
 
         let active_schema = self.focused_schema_name();
-        let pill = self.focused_config().map(|config| {
+        let pill = self.focused_config().map(|mut config| {
             let live = self.live.get(&config.id);
+            if let Some(db) = live.and_then(|live| live.active_database.as_deref()) {
+                config.database = db.to_string();
+            }
             let object = self.tabs.get(self.active_tab).map(|tab| {
                 if tab.kind == TabKind::Table && !tab.table.is_empty() {
                     tab.table.clone()
@@ -304,10 +313,31 @@ impl TableXApp {
                 toggle_read_only = true;
             }
             ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
+            let db_tip = if !databases.is_empty() {
+                "Databases & Schemas"
+            } else {
+                "Schemas"
+            };
             let db_button =
-                widgets::toolbar_icon(ui, Icon::Database, "Schemas", self.schema_focus.is_some());
+                widgets::toolbar_icon(ui, Icon::Database, db_tip, self.schema_focus.is_some());
             egui::Popup::menu(&db_button).show(|ui| {
-                ui.set_min_width(180.0);
+                ui.set_min_width(200.0);
+                if !databases.is_empty() {
+                    ui.label(widgets::faint("Database", pal));
+                    egui::ScrollArea::vertical()
+                        .id_salt("toolbar-db-list")
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            for db in &databases {
+                                let on = active_database.as_deref() == Some(db.as_str());
+                                if ui.selectable_label(on, db).clicked() && !on {
+                                    database_pick = Some(db.clone());
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.label(widgets::faint("Schema", pal));
+                }
                 if ui
                     .selectable_label(self.schema_focus.is_none(), "All schemas")
                     .clicked()
@@ -413,6 +443,7 @@ impl TableXApp {
             new_sql,
             overflow,
             schema_pick,
+            database_pick,
         });
     }
 
@@ -1263,9 +1294,19 @@ impl TableXApp {
         let schemas = connection_id
             .map(|id| self.picker_schemas(id))
             .unwrap_or_default();
-        let show_picker = engine.is_some_and(|engine| schema_picker_visible(engine, &schemas));
+        let (databases, active_database) = connection_id
+            .and_then(|id| self.live.get(&id))
+            .map(|live| (live.databases.clone(), live.active_database.clone()))
+            .unwrap_or_default();
+        let show_picker = engine.is_some_and(|engine| schema_picker_visible(engine, &schemas))
+            || !databases.is_empty();
         let show_system_toggle = engine.is_some_and(system_schema_toggle);
-        let label = self.footer_schema_label(connection_id);
+        let schema_label = self.footer_schema_label(connection_id);
+        let label = match active_database.as_deref().filter(|_| !databases.is_empty()) {
+            Some(db) if !schema_label.is_empty() => format!("{db} / {schema_label}"),
+            Some(db) => db.to_string(),
+            None => schema_label.clone(),
+        };
         let functions_on = engine.is_some_and(function_create_enabled);
         let mut show_system = self.show_system_schemas;
         let content = Rect::from_min_max(
@@ -1274,6 +1315,7 @@ impl TableXApp {
         );
 
         let mut picked = None;
+        let mut picked_db = None;
         let mut new_item = NewItem::None;
         let mut system_changed = false;
         {
@@ -1285,7 +1327,7 @@ impl TableXApp {
             bar.spacing_mut().item_spacing.x = 8.0;
             if show_picker {
                 let button = schema_picker_button(&mut bar, &label, connected);
-                let menu_width = button.rect.width().max(200.0);
+                let menu_width = button.rect.width().max(220.0);
                 egui::Popup::menu(&button)
                     .align(egui::RectAlign::TOP_START)
                     .align_alternatives(&[egui::RectAlign::TOP_START, egui::RectAlign::TOP_END])
@@ -1294,16 +1336,27 @@ impl TableXApp {
                     .show(|ui| {
                         ui.set_min_width(menu_width);
                         ui.set_max_width(menu_width.max(280.0));
-                        ui.set_max_height(360.0);
+                        ui.set_max_height(420.0);
                         egui::ScrollArea::vertical()
                             .id_salt("schema-picker-list")
-                            .max_height(300.0)
+                            .max_height(360.0)
                             .show(ui, |ui| {
+                                if !databases.is_empty() {
+                                    ui.label(widgets::faint("  Databases", pal));
+                                    for db in &databases {
+                                        let on = active_database.as_deref() == Some(db.as_str());
+                                        if schema_menu_row(ui, db, on) && !on {
+                                            picked_db = Some(db.clone());
+                                        }
+                                    }
+                                    overflow_separator(ui);
+                                    ui.label(widgets::faint("  Schemas", pal));
+                                }
                                 if schemas.is_empty() {
                                     ui.label(widgets::faint("No schemas", pal));
                                 }
                                 for name in &schemas {
-                                    if schema_menu_row(ui, name, name == &label) {
+                                    if schema_menu_row(ui, name, name == &schema_label) {
                                         picked = Some(name.clone());
                                     }
                                 }
@@ -1366,6 +1419,11 @@ impl TableXApp {
             self.show_system_schemas = show_system;
             self.store.set_show_system_schemas(show_system);
             let _ = self.store.save();
+        }
+        if let Some(db) = picked_db {
+            if let Some(id) = connection_id {
+                self.switch_database(id, db);
+            }
         }
         if let Some(name) = picked {
             if let Some(id) = connection_id {
@@ -3315,6 +3373,7 @@ impl TableXApp {
             let mut new_sel = selected.clone();
             let mut new_anchor = anchor;
             let mut value_action = None;
+            let mut row_action = None;
             if let Some(result) = self.tabs[index].result.as_ref() {
                 let pane_id = self.panes.active_id();
                 let mut child = ui.new_child(
@@ -3343,6 +3402,7 @@ impl TableXApp {
                         .and_then(|(id, row, col)| (id == tab_id).then_some((row, col))),
                 );
                 value_action = output.value_action;
+                row_action = output.row_action;
                 new_sel = output.selected;
                 new_anchor = output.anchor;
                 self.note_clicked_cell(tab_id, output.clicked_cell);
@@ -3359,6 +3419,9 @@ impl TableXApp {
                     self.selected_rows.insert(tab_id, new_sel);
                     self.selection_anchor.insert(tab_id, new_anchor);
                 }
+            }
+            if let Some(action) = row_action {
+                self.apply_row_context_action(action);
             }
         } else {
             let banner_h = if error.is_some() || loading {
@@ -4010,7 +4073,8 @@ impl TableXApp {
                 }
             }
         }
-        if let Some(result) = self.tabs[index].result.as_ref() {
+            let mut row_action = None;
+            if let Some(result) = self.tabs[index].result.as_ref() {
             let pane_id = self.panes.active_id();
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -4045,6 +4109,7 @@ impl TableXApp {
             edit_cancel = output.edit_cancel;
             edit_move = output.edit_move;
             value_action = output.value_action;
+            row_action = output.row_action;
             self.note_clicked_cell(tab_id, output.clicked_cell);
         } else if loading {
             let mut child = ui.new_child(UiBuilder::new().max_rect(grid_rect));
@@ -4053,6 +4118,18 @@ impl TableXApp {
                 ui.spinner();
                 ui.label("Loading rows…");
             });
+        }
+        if new_sel != selected {
+            if new_sel.is_empty() {
+                self.selected_rows.remove(&tab_id);
+                self.selection_anchor.remove(&tab_id);
+            } else {
+                self.selected_rows.insert(tab_id, new_sel.clone());
+                self.selection_anchor.insert(tab_id, new_anchor);
+            }
+        }
+        if let Some(action) = row_action {
+            self.apply_row_context_action(action);
         }
 
         let mut clear_columns = false;
@@ -6023,10 +6100,34 @@ pub(super) struct ToolbarCommand {
     pub new_sql: bool,
     pub overflow: OverflowAction,
     pub schema_pick: Option<Option<String>>,
+    pub database_pick: Option<String>,
 }
 
 impl TableXApp {
+    pub(super) fn switch_database(&mut self, connection_id: Uuid, database: String) {
+        let Some(mut config) = self.store.get(connection_id).cloned() else {
+            return;
+        };
+        if self
+            .live
+            .get(&connection_id)
+            .and_then(|live| live.active_database.as_deref())
+            == Some(database.as_str())
+        {
+            return;
+        }
+        super::hydrate_connection(self.store.path(), &mut config);
+        self.status = format!("Switching to database {database}…");
+        self.engine.switch_database(config, database);
+        self.request_tick();
+    }
+
     pub(super) fn apply_toolbar_commands(&mut self, command: ToolbarCommand) {
+        if let Some(db) = command.database_pick {
+            if let Some(id) = self.focus_id() {
+                self.switch_database(id, db);
+            }
+        }
         if let Some(focus) = command.schema_pick {
             match focus {
                 Some(name) => {

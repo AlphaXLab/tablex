@@ -79,6 +79,7 @@ pub(super) struct SchemaEdit {
 enum GridCopy {
     Tsv,
     Csv,
+    Json,
     Sql,
 }
 
@@ -103,7 +104,7 @@ impl TableXApp {
     }
 
     pub(super) fn copy_selected_cells(&mut self) {
-        let Some(index) = self.active_table_index() else {
+        let Some(index) = self.active_grid_index() else {
             self.push_toast("Select cells in a table to copy.");
             return;
         };
@@ -129,16 +130,48 @@ impl TableXApp {
         self.copy_selected_tsv();
     }
 
+    pub(super) fn copy_cell_at(&mut self, row: usize, col: usize) {
+        let Some(index) = self.active_grid_index() else {
+            return;
+        };
+        let Some((columns, rows)) = materialize_grid(&self.tabs[index]) else {
+            return;
+        };
+        if row >= rows.len() || col >= columns.len() {
+            return;
+        }
+        let text = match rows.get(row).and_then(|r| r.get(col)) {
+            Some(CellValue::Text(s)) => s.clone(),
+            Some(CellValue::Null) | None => String::new(),
+        };
+        self.ctx.copy_text(text);
+        self.push_toast("Copied cell value.");
+    }
+
     pub(super) fn copy_selected_csv(&mut self) {
         self.copy_grid(GridCopy::Csv);
+    }
+
+    pub(super) fn copy_selected_json(&mut self) {
+        self.copy_grid(GridCopy::Json);
     }
 
     pub(super) fn copy_selected_sql(&mut self) {
         self.copy_grid(GridCopy::Sql);
     }
 
+    pub(super) fn apply_row_context_action(&mut self, action: crate::grid::RowContextAction) {
+        match action {
+            crate::grid::RowContextAction::CopyTsv => self.copy_selected_tsv(),
+            crate::grid::RowContextAction::CopyCsv => self.copy_selected_csv(),
+            crate::grid::RowContextAction::CopyJson => self.copy_selected_json(),
+            crate::grid::RowContextAction::CopySql => self.copy_selected_sql(),
+            crate::grid::RowContextAction::CopyCell(row, col) => self.copy_cell_at(row, col),
+        }
+    }
+
     fn copy_grid(&mut self, kind: GridCopy) {
-        let Some(index) = self.active_table_index() else {
+        let Some(index) = self.active_grid_index() else {
             self.push_toast("Select rows in a table to copy.");
             return;
         };
@@ -147,7 +180,14 @@ impl TableXApp {
             return;
         };
         let tab = &self.tabs[index];
-        let selected = self.selected_rows.get(&tab.id).cloned().unwrap_or_default();
+        let mut selected = self.selected_rows.get(&tab.id).cloned().unwrap_or_default();
+        if selected.is_empty() {
+            if let Some((f_tab, f_row, _)) = self.encoding_focus {
+                if f_tab == tab.id && f_row < rows.len() {
+                    selected.push(f_row);
+                }
+            }
+        }
         if selected.is_empty() {
             self.push_toast("Select a row to copy.");
             return;
@@ -171,6 +211,7 @@ impl TableXApp {
                     null_as: "NULL".into(),
                 },
             ),
+            GridCopy::Json => json_rows(&columns, &picked),
             GridCopy::Sql => {
                 let Some(connection_id) = tab.connection_id else {
                     self.push_toast("Connect to a database before copying SQL.");
@@ -181,7 +222,12 @@ impl TableXApp {
                     .get(connection_id)
                     .map(|config| config.engine)
                     .unwrap_or(EngineKind::Sqlite);
-                match scripts::insert_script(engine, &tab.schema, &tab.table, &columns, &picked) {
+                let table_name = if tab.table.is_empty() {
+                    "query_result"
+                } else {
+                    tab.table.as_str()
+                };
+                match scripts::insert_script(engine, &tab.schema, table_name, &columns, &picked) {
                     Ok(sql) => sql,
                     Err(err) => {
                         self.push_toast(err.to_string());
@@ -194,6 +240,7 @@ impl TableXApp {
         let label = match kind {
             GridCopy::Tsv => "TSV",
             GridCopy::Csv => "CSV",
+            GridCopy::Json => "JSON",
             GridCopy::Sql => "SQL INSERT",
         };
         self.push_toast(format!(
@@ -341,7 +388,7 @@ impl TableXApp {
                 .iter()
                 .any(|event| matches!(event, egui::Event::Copy))
         });
-        if copy && self.active_table_index().is_some() {
+        if copy && self.active_grid_index().is_some() {
             self.copy_selected_tsv();
         }
     }
@@ -1190,6 +1237,26 @@ fn tsv_rows(rows: &[Vec<CellValue>]) -> String {
     lines.join("\n")
 }
 
+fn json_rows(columns: &[String], rows: &[Vec<CellValue>]) -> String {
+    let mut objects = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut map = serde_json::Map::with_capacity(columns.len());
+        for (idx, col) in columns.iter().enumerate() {
+            let val = match row.get(idx) {
+                Some(CellValue::Text(s)) => serde_json::Value::String(s.clone()),
+                Some(CellValue::Null) | None => serde_json::Value::Null,
+            };
+            map.insert(col.clone(), val);
+        }
+        objects.push(serde_json::Value::Object(map));
+    }
+    if objects.len() == 1 {
+        serde_json::to_string_pretty(&objects[0]).unwrap_or_default()
+    } else {
+        serde_json::to_string_pretty(&objects).unwrap_or_default()
+    }
+}
+
 /// `NULL` is a null cell. An empty field is an empty string. Other text stays text.
 pub(super) fn parse_paste_table(text: &str) -> Vec<Vec<PendingValue>> {
     let mut rows = Vec::new();
@@ -1378,5 +1445,26 @@ mod tests {
         let (next, count) = replace_all_ascii("Name name NAME", "name", "city");
         assert_eq!(count, 3);
         assert_eq!(next, "city city city");
+    }
+
+    #[test]
+    fn json_rows_formats_single_object_and_array() {
+        let cols = vec!["id".to_string(), "name".to_string()];
+        let one = vec![vec![CellValue::Text("1".into()), CellValue::Null]];
+        let one_json: serde_json::Value = serde_json::from_str(&json_rows(&cols, &one)).unwrap();
+        assert_eq!(one_json, serde_json::json!({"id": "1", "name": null}));
+
+        let two = vec![
+            vec![CellValue::Text("1".into()), CellValue::Text("Ada".into())],
+            vec![CellValue::Text("2".into()), CellValue::Null],
+        ];
+        let two_json: serde_json::Value = serde_json::from_str(&json_rows(&cols, &two)).unwrap();
+        assert_eq!(
+            two_json,
+            serde_json::json!([
+                {"id": "1", "name": "Ada"},
+                {"id": "2", "name": null}
+            ])
+        );
     }
 }
