@@ -181,7 +181,7 @@ impl TableXApp {
         panes
     }
 
-    fn clear_workspace_tabs(&mut self) {
+    pub(super) fn clear_workspace_tabs(&mut self) {
         let old = self.panes.take_all(&mut self.tabs);
         for tab in old {
             self.selected_rows.remove(&tab.id);

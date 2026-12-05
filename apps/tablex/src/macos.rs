@@ -622,10 +622,18 @@ fn position_fullscreen_traffic_lights(
 
     let (mini_dx, zoom_dx) = button_spacing();
     let win = rect_pt(main.frame());
-    // `traffic_center_from_top` is from the screen top. The theme frame's top
-    // is the window's top, which in full screen is the screen top.
-    let window_top_gap = screen.max_y() - win.max_y();
-    let top_margin = center_from_screen_top - button_h * 0.5 - window_top_gap;
+    // `traffic_center_from_top` is measured from the screen top. Convert it
+    // into the host view's coordinate space (theme frame or content view).
+    let window_top_gap = (screen.max_y() - win.max_y()).max(0.0);
+    let host_top_gap = if main
+        .contentView()
+        .is_some_and(|content| std::ptr::eq(&*content, &*theme))
+    {
+        window_top_gap + content_top_gap(main).max(0.0)
+    } else {
+        window_top_gap
+    };
+    let top_margin = center_from_screen_top - button_h * 0.5 - host_top_gap;
     place_button(&theme, &close, left, top_margin);
     place_button(&theme, &mini, left + mini_dx, top_margin);
     place_button(&theme, &zoom_btn, left + zoom_dx, top_margin);

@@ -312,6 +312,8 @@ pub fn apply(ctx: &egui::Context, theme: ThemePreference) {
         style.spacing.menu_margin = Margin::same(6);
         style.spacing.window_margin = Margin::same(12);
         style.spacing.indent = 14.0;
+        style.interaction.tooltip_delay = 0.2;
+        style.interaction.show_tooltips_only_when_still = false;
         style.text_styles.insert(egui::TextStyle::Small, ui(11.0));
         style.text_styles.insert(egui::TextStyle::Body, ui(13.0));
         style.text_styles.insert(egui::TextStyle::Button, ui(13.0));

@@ -8,6 +8,40 @@ pub fn colors(ui: &egui::Ui) -> Palette {
     theme::palette(ui.visuals().dark_mode)
 }
 
+/// True on normal clicks and when a trackpad press drifts slightly (> 6 px)
+/// but is still released inside the toolbar button's hit rect.
+pub fn toolbar_clicked(response: &egui::Response) -> bool {
+    response.clicked()
+        || (response.drag_stopped_by(egui::PointerButton::Primary)
+            && response
+                .ctx
+                .pointer_latest_pos()
+                .is_some_and(|pos| response.rect.contains(pos)))
+}
+
+fn toolbar_button_interact(ui: &mut egui::Ui, size: f32) -> (Rect, egui::Response) {
+    let (rect, slot) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    // Expand vertically inside the 44/52 pt toolbar so clicks near the top or
+    // bottom of a glyph still hit the button instead of `toolbar-chrome`, and
+    // sense `click_and_drag` so the drag background underneath never steals clicks.
+    let hit_rect = rect.expand2(egui::vec2(2.0, 6.0));
+    let response = ui
+        .interact(hit_rect, slot.id.with("btn"), Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    (rect, response)
+}
+
+fn show_toolbar_tooltip(response: egui::Response, tip: &str) -> egui::Response {
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    if !egui::Popup::is_any_open(&response.ctx) {
+        egui::Tooltip::for_enabled(&response).gap(6.0).show(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.add(egui::Label::new(egui::RichText::new(tip).size(12.0)));
+        });
+    }
+    response
+}
+
 pub fn icon_button(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -45,10 +79,103 @@ pub fn icon_button(
     response.on_hover_text(tip)
 }
 
+/// Grouped Back / Forward navigation pill for the top toolbar.
+///
+/// Moving history navigation into the toolbar keeps the table tab strip free
+/// for table names directly above the grid.
+pub fn toolbar_nav_cluster(ui: &mut egui::Ui) -> (bool, bool) {
+    let total = egui::vec2(52.0, theme::TOOLBAR_PILL_H);
+    let (rect, _) = ui.allocate_exact_size(total, Sense::hover());
+    let pal = colors(ui);
+    let radius = CornerRadius::same(4);
+    ui.painter().rect_filled(rect, radius, pal.button);
+
+    let mid_x = rect.center().x.round();
+    let left_rect = Rect::from_min_max(rect.min, egui::pos2(mid_x, rect.max.y));
+    let right_rect = Rect::from_min_max(egui::pos2(mid_x, rect.min.y), rect.max);
+
+    let left_hit = show_toolbar_tooltip(
+        ui.interact(
+            left_rect,
+            ui.scope_id().with("toolbar-nav-back"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand),
+        "Go back",
+    );
+    let right_hit = show_toolbar_tooltip(
+        ui.interact(
+            right_rect,
+            ui.scope_id().with("toolbar-nav-forward"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand),
+        "Go forward",
+    );
+
+    if toolbar_hot(&left_hit) {
+        ui.painter().rect_filled(
+            left_rect,
+            CornerRadius {
+                nw: 4,
+                ne: 0,
+                sw: 4,
+                se: 0,
+            },
+            pal.hover,
+        );
+    }
+    if toolbar_hot(&right_hit) {
+        ui.painter().rect_filled(
+            right_rect,
+            CornerRadius {
+                nw: 0,
+                ne: 4,
+                sw: 0,
+                se: 4,
+            },
+            pal.hover,
+        );
+    }
+
+    ui.painter()
+        .rect_stroke(rect, radius, Stroke::new(1.0, pal.separator), StrokeKind::Inside);
+    ui.painter().vline(
+        mid_x,
+        rect.y_range().shrink(4.0),
+        Stroke::new(1.0, pal.separator),
+    );
+
+    let glyph = egui::vec2(13.0, 13.0);
+    let left_color = if toolbar_hot(&left_hit) {
+        pal.text
+    } else {
+        pal.text_muted
+    };
+    let right_color = if toolbar_hot(&right_hit) {
+        pal.text
+    } else {
+        pal.text_muted
+    };
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(left_rect.center().round(), glyph),
+        Icon::ChevronLeft,
+        left_color,
+    );
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(right_rect.center().round(), glyph),
+        Icon::ChevronRight,
+        right_color,
+    );
+
+    (toolbar_clicked(&left_hit), toolbar_clicked(&right_hit))
+}
+
 /// TablePlus-style toolbar glyph: ~17 pt Lucide in a ~28 pt hit target.
 pub fn toolbar_icon(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> egui::Response {
-    let size = theme::TOOLBAR_ICON;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    let (rect, response) = toolbar_button_interact(ui, theme::TOOLBAR_ICON);
     toolbar_hit_background(ui, rect, &response);
     let pal = colors(ui);
     let color = if active {
@@ -62,13 +189,12 @@ pub fn toolbar_icon(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> e
     let glyph = theme::TOOLBAR_GLYPH;
     let icon_rect = Rect::from_center_size(rect.center().round(), egui::vec2(glyph, glyph));
     icons::paint(ui.painter(), icon_rect, icon, color);
-    response.on_hover_text(tip)
+    show_toolbar_tooltip(response, tip)
 }
 
 /// "SQL" is its own toolbar button: semibold text centered in the same 28 pt target.
 pub fn toolbar_sql(ui: &mut egui::Ui, tip: &str) -> egui::Response {
-    let size = theme::TOOLBAR_ICON;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    let (rect, response) = toolbar_button_interact(ui, theme::TOOLBAR_ICON);
     toolbar_hit_background(ui, rect, &response);
     let pal = colors(ui);
     let color = if toolbar_hot(&response) {
@@ -83,7 +209,7 @@ pub fn toolbar_sql(ui: &mut egui::Ui, tip: &str) -> egui::Response {
         theme::semi(theme::TOOLBAR_SQL_FONT),
         color,
     );
-    response.on_hover_text(tip)
+    show_toolbar_tooltip(response, tip)
 }
 
 fn toolbar_hot(response: &egui::Response) -> bool {
@@ -101,8 +227,7 @@ fn toolbar_hit_background(ui: &egui::Ui, rect: Rect, response: &egui::Response) 
 
 /// Panel toggles: outline glyphs only — accent when the panel is shown, muted when hidden.
 pub fn panel_toggle(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> egui::Response {
-    let size = theme::TOOLBAR_ICON;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    let (rect, response) = toolbar_button_interact(ui, theme::TOOLBAR_ICON);
     toolbar_hit_background(ui, rect, &response);
     let pal = colors(ui);
     let color = if active {
@@ -115,7 +240,7 @@ pub fn panel_toggle(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> e
     let glyph = theme::TOOLBAR_GLYPH;
     let icon_rect = Rect::from_center_size(rect.center().round(), egui::vec2(glyph, glyph));
     icons::paint(ui.painter(), icon_rect, icon, color);
-    response.on_hover_text(tip)
+    show_toolbar_tooltip(response, tip)
 }
 
 pub fn search_field(
@@ -536,5 +661,109 @@ mod tests {
         let mut full = ctx.run_ui(input, &mut paint);
         full.textures_delta.clear();
         assert_eq!(picked, "gt");
+    }
+
+    #[test]
+    fn toolbar_hover_shows_description_tooltip() {
+        let ctx = Context::default();
+        let mut center = Pos2::ZERO;
+        let mut first = screen();
+        first.time = Some(0.0);
+        let full = ctx.run_ui(first, |ui| {
+            let r = super::toolbar_icon(
+                ui,
+                crate::icons::Icon::Database,
+                "See all databases & schemas",
+                false,
+            );
+            center = r.rect.center();
+        });
+        full.drop_without_applying_deltas();
+
+        let mut move_in = screen();
+        move_in.time = Some(1.0);
+        move_in.events.push(Event::PointerMoved(center));
+        let full = ctx.run_ui(move_in, |ui| {
+            let _ = super::toolbar_icon(
+                ui,
+                crate::icons::Icon::Database,
+                "See all databases & schemas",
+                false,
+            );
+        });
+        full.drop_without_applying_deltas();
+
+        let mut settled = screen();
+        settled.time = Some(2.0);
+        let mut tooltip_open = false;
+        let full = ctx.run_ui(settled, |ui| {
+            let r = super::toolbar_icon(
+                ui,
+                crate::icons::Icon::Database,
+                "See all databases & schemas",
+                false,
+            );
+            tooltip_open = r.is_tooltip_open();
+        });
+        full.drop_without_applying_deltas();
+
+        assert!(tooltip_open, "toolbar icon should show its hover tooltip");
+    }
+
+    #[test]
+    fn panel_toggle_click_is_not_stolen_by_toolbar_drag_chrome() {
+        let ctx = Context::default();
+        let mut center = Pos2::ZERO;
+        let mut toggled = false;
+        let mut chrome_dragged = false;
+
+        let mut run_frame = |events: Vec<Event>| {
+            let mut input = screen();
+            input.events = events;
+            let full = ctx.run_ui(input, |ui| {
+                let bar = ui.max_rect();
+                let chrome = ui.interact(
+                    bar,
+                    ui.scope_id().with("toolbar-chrome"),
+                    egui::Sense::click_and_drag(),
+                );
+                let btn = super::panel_toggle(
+                    ui,
+                    crate::icons::Icon::SidebarRight,
+                    "Toggle right inspector",
+                    false,
+                );
+                center = btn.rect.center();
+                if super::toolbar_clicked(&btn) {
+                    toggled = true;
+                }
+                if chrome.drag_started_by(PointerButton::Primary)
+                    || chrome.dragged_by(PointerButton::Primary)
+                {
+                    chrome_dragged = true;
+                }
+            });
+            full.drop_without_applying_deltas();
+        };
+
+        run_frame(vec![]);
+        let drifted = center + Vec2::new(8.0, 2.0);
+        run_frame(vec![Event::PointerMoved(center)]);
+        run_frame(vec![Event::PointerButton {
+            pos: center,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        run_frame(vec![Event::PointerMoved(drifted)]);
+        run_frame(vec![Event::PointerButton {
+            pos: drifted,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+
+        assert!(toggled, "panel toggle should activate even with slight trackpad drift");
+        assert!(!chrome_dragged, "toolbar chrome must not steal drag from a panel toggle");
     }
 }

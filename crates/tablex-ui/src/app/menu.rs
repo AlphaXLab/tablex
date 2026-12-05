@@ -1642,6 +1642,7 @@ impl TableXApp {
             self.push_toast("Select a connection to reconnect.");
             return;
         };
+        self.live.remove(&id);
         self.disconnect_id(id);
         self.connect_id(id);
         self.push_toast("Reconnecting…");

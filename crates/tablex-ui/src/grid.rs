@@ -168,18 +168,24 @@ pub fn data_grid(
     // does not reuse Data widths when both results have the same column count.
     let width_id = ui.scope_id().with(("grid-widths", tab_id));
     let names_id = ui.scope_id().with(("grid-width-names", tab_id));
+    let auto_w_id = ui.scope_id().with(("grid-auto-width", tab_id));
     let mut widths = ui
         .data(|data| data.get_temp::<Vec<f32>>(width_id))
         .unwrap_or_default();
     let stored_names = ui.data(|data| data.get_temp::<Vec<String>>(names_id));
+    let mut auto_w = ui.data(|data| data.get_temp::<f32>(auto_w_id));
     let names: Vec<String> = result
         .columns
         .iter()
         .map(|column| column.name.clone())
         .collect();
     let names_changed = stored_names.as_ref().is_some_and(|prev| prev != &names);
-    if widths.len() != result.columns.len() || names_changed {
-        widths = default_widths(ui, result, column_meta);
+    let avail_w = area.width().round();
+    let needs_init = widths.len() != result.columns.len() || names_changed;
+    let needs_refit = auto_w.is_some_and(|prev_w| (prev_w - avail_w).abs() > 1.0);
+    if needs_init || needs_refit {
+        widths = default_widths_for_area(ui, result, column_meta, avail_w);
+        auto_w = Some(avail_w);
     }
 
     let mut selection = selected.to_vec();
@@ -283,7 +289,7 @@ pub fn data_grid(
         (output.state.clamped_offset().x - output.state.unclamped_offset().x).abs() < 0.5,
         "grid body overscrolled; rubber-band should be off"
     );
-    let header_clicked = paint_header(
+    let (header_clicked, header_resized, reset_fit) = paint_header(
         ui,
         header_rect,
         tab_id,
@@ -294,10 +300,21 @@ pub fn data_grid(
         pal,
         column_meta,
     );
+    if reset_fit {
+        widths = default_widths_for_area(ui, result, column_meta, avail_w);
+        auto_w = Some(avail_w);
+    } else if header_resized {
+        auto_w = None;
+    }
 
     ui.data_mut(|data| {
         data.insert_temp(width_id, widths);
         data.insert_temp(names_id, names);
+        if let Some(w) = auto_w {
+            data.insert_temp(auto_w_id, w);
+        } else {
+            data.remove_temp::<f32>(auto_w_id);
+        }
     });
     GridOutput {
         selected: selection,
@@ -395,7 +412,7 @@ fn paint_header(
     sort: Option<(&str, bool)>,
     pal: Palette,
     column_meta: &[crate::value_menu::ColumnMeta],
-) -> Option<String> {
+) -> (Option<String>, bool, bool) {
     let mut painter = ui.painter().clone();
     painter.shrink_clip_rect(header_rect);
     painter.rect_filled(header_rect, CornerRadius::ZERO, pal.header);
@@ -404,6 +421,8 @@ fn paint_header(
     painter.shrink_clip_rect(columns_clip);
     let mut x = (columns_clip.min.x - scroll_x).round();
     let mut header_clicked = None;
+    let mut manually_resized = false;
+    let mut reset_fit = false;
     for (index, column) in result.columns.iter().enumerate() {
         let width = widths.get(index).copied().unwrap_or(120.0).round();
         let rect = Rect::from_min_size(
@@ -442,6 +461,12 @@ fn paint_header(
         if response.clicked() {
             header_clicked = Some(column.name.clone());
         }
+        egui::Popup::context_menu(&response).show(|ui| {
+            if ui.button("Fit All Columns to Window").clicked() {
+                reset_fit = true;
+                ui.close();
+            }
+        });
         if !column.type_name.is_empty() {
             response.on_hover_text(&column.type_name);
         }
@@ -463,10 +488,12 @@ fn paint_header(
         if response.double_clicked() {
             if let Some(slot) = widths.get_mut(index) {
                 *slot = fit_width(ui, result, index, column_meta).round();
+                manually_resized = true;
             }
         } else if response.dragged() {
             if let Some(slot) = widths.get_mut(index) {
                 *slot = (*slot + response.drag_delta().x).round().clamp(COL_MIN, COL_DRAG_MAX);
+                manually_resized = true;
             }
         }
         if response.hovered() || response.dragged() {
@@ -491,7 +518,7 @@ fn paint_header(
     );
     ui.painter()
         .rect_filled(sep_rect, CornerRadius::ZERO, pal.separator);
-    header_clicked
+    (header_clicked, manually_resized, reset_fit)
 }
 
 /// Thin vertical rules at each column boundary (same x as the resize handles).
@@ -554,6 +581,85 @@ fn default_widths(
             )
         })
         .collect()
+}
+
+/// Auto-size columns and expand them to fill `available_width` when the grid
+/// would otherwise leave empty dead space on the right. Truncated columns
+/// (UUIDs, timestamps, long strings) absorb extra width first.
+fn default_widths_for_area(
+    ui: &egui::Ui,
+    result: &ResultSet,
+    column_meta: &[crate::value_menu::ColumnMeta],
+    available_width: f32,
+) -> Vec<f32> {
+    let mut widths = default_widths(ui, result, column_meta);
+    let natural: Vec<f32> = result
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            measure_column(
+                ui,
+                result,
+                column,
+                index,
+                COL_FIT_MAX,
+                false,
+                column_is_bool(column, column_meta.get(index)),
+            )
+        })
+        .collect();
+    expand_widths_to_fit(&mut widths, &natural, available_width);
+    widths
+}
+
+fn expand_widths_to_fit(widths: &mut [f32], natural: &[f32], available_width: f32) {
+    if widths.is_empty() || available_width <= 0.0 {
+        return;
+    }
+    let target = available_width.round();
+    let sum: f32 = widths.iter().sum();
+    if sum >= target {
+        return;
+    }
+
+    // Pass 1: give extra width to columns whose content was truncated first.
+    let mut extra = target - sum;
+    let total_deficit: f32 = widths
+        .iter()
+        .zip(natural.iter())
+        .map(|(w, n)| (n - w).max(0.0))
+        .sum();
+    if total_deficit > 0.5 {
+        let share = extra.min(total_deficit);
+        for (w, n) in widths.iter_mut().zip(natural.iter()) {
+            let deficit = (*n - *w).max(0.0);
+            if deficit > 0.0 {
+                let add = (share * (deficit / total_deficit)).min(deficit).floor();
+                *w += add;
+            }
+        }
+        extra = target - widths.iter().sum::<f32>();
+    }
+
+    // Pass 2: distribute any remaining space proportionally across all columns.
+    if extra > 0.5 {
+        let cur_sum: f32 = widths.iter().sum();
+        if cur_sum > 0.0 {
+            for w in widths.iter_mut() {
+                *w += (extra * (*w / cur_sum)).floor();
+            }
+        }
+    }
+
+    // Absorb integer rounding remainder into the last column so the row edge
+    // lands flush with the right edge of the grid.
+    let remainder = target - widths.iter().sum::<f32>();
+    if remainder > 0.0 {
+        if let Some(last) = widths.last_mut() {
+            *last += remainder;
+        }
+    }
 }
 
 fn fit_width(
@@ -695,6 +801,7 @@ fn body_rows(
     focused: Option<(usize, usize)>,
 ) -> RowPick {
     let total = widths.iter().sum::<f32>();
+    let row_w = total.max(viewport.width().round());
     let mut pick = RowPick {
         selected: selected.to_vec(),
         anchor,
@@ -747,7 +854,7 @@ fn body_rows(
     }
 
     if first_row > 0 {
-        ui.allocate_exact_size(egui::vec2(total, first_row as f32 * row_h), Sense::hover());
+        ui.allocate_exact_size(egui::vec2(row_w, first_row as f32 * row_h), Sense::hover());
     }
 
     let mods = ui.input(|input| input.modifiers);
@@ -791,7 +898,7 @@ fn body_rows(
         // on tiny tables (N_cols widgets × every frame while the pointer moves).
         // Not focusable. A focused row spends the first Escape on blur and the
         // boolean menu stays open until a second press.
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(total, row_h), Sense::CLICK);
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(row_w, row_h), Sense::CLICK);
         let on = selected_set.contains(&row_index);
         if on && inserted {
             response.scroll_to_me(Some(egui::Align::Center));
@@ -824,10 +931,9 @@ fn body_rows(
         );
         // TablePlus bounds the lowest content cells with a bottom border.
         if row_index + 1 == n_rows {
-            let total_cols: f32 = widths.iter().map(|w| w.round()).sum();
             let line_rect = Rect::from_min_max(
                 egui::pos2(rect.min.x.round(), (rect.max.y - 1.0).round()),
-                egui::pos2(rect.min.x.round() + total_cols, rect.max.y.round()),
+                egui::pos2(rect.max.x.round(), rect.max.y.round()),
             );
             ui.painter()
                 .rect_filled(line_rect, CornerRadius::ZERO, pal.grid_line);
@@ -1222,7 +1328,7 @@ fn body_rows(
 
     let after = n_rows.saturating_sub(last_row);
     if after > 0 {
-        ui.allocate_exact_size(egui::vec2(total, after as f32 * row_h), Sense::hover());
+        ui.allocate_exact_size(egui::vec2(row_w, after as f32 * row_h), Sense::hover());
     }
     pick
 }
@@ -3298,5 +3404,27 @@ mod tests {
             single_line_cell_text("{\n  \"a\": 1,\n\t\"b\": 2\n}", Some(40)),
             "{ \"a\": 1, \"b\": 2 }"
         );
+    }
+
+    #[test]
+    fn expand_widths_to_fit_fills_available_width_and_prioritizes_truncated_columns() {
+        let mut widths = vec![200.0, 200.0, 80.0];
+        let natural = vec![280.0, 240.0, 80.0];
+        expand_widths_to_fit(&mut widths, &natural, 600.0);
+        assert_eq!(widths.iter().sum::<f32>(), 600.0);
+        // Truncated UUID/timestamp columns get the extra space before short columns.
+        assert!(widths[0] > 200.0 && widths[1] > 200.0);
+        assert_eq!(widths[2], 80.0);
+
+        // When no column is truncated, leftover width spreads across all columns.
+        let mut short = vec![100.0, 100.0, 100.0];
+        expand_widths_to_fit(&mut short, &[100.0, 100.0, 100.0], 600.0);
+        assert_eq!(short.iter().sum::<f32>(), 600.0);
+        assert!(short.iter().all(|w| *w >= 200.0));
+
+        // Wide tables keep their natural widths for horizontal scrolling.
+        let mut wide = vec![200.0, 200.0, 200.0];
+        expand_widths_to_fit(&mut wide, &[200.0, 200.0, 200.0], 400.0);
+        assert_eq!(wide, vec![200.0, 200.0, 200.0]);
     }
 }

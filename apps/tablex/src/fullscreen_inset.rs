@@ -193,8 +193,16 @@ pub(crate) fn evaluate(inputs: &InsetInputs) -> InsetEvaluation {
         }
     }
 
+    let content_top_from_screen = (inputs.screen_frame.max_y() - inputs.main_frame.max_y())
+        .max(0.0)
+        + inputs.content_top_gap.max(0.0);
     let (inset_pt, reveal) = best
-        .map(|metrics| (metrics.menu_inset, metrics.reveal))
+        .map(|metrics| {
+            (
+                (metrics.menu_inset - content_top_from_screen).max(0.0),
+                metrics.reveal,
+            )
+        })
         .unwrap_or((0.0, 0.0));
     InsetEvaluation {
         inset_pt,
@@ -574,6 +582,43 @@ mod tests {
     fn full_display_overlay_is_not_a_title_bar() {
         let giant = toolbar("NSToolbarFullScreenWindow", 0.0, 1117.0);
         assert!(evaluate(&inputs(vec![giant])).inset_pt.abs() < 0.01);
+    }
+
+    #[test]
+    fn notch_window_starting_below_menu_bar_does_not_add_extra_spacer() {
+        // On notched displays (or when macOS keeps the menu bar permanently
+        // visible in full screen), `main_frame` starts below the 37 pt menu
+        // bar. `NSToolbarFullScreenWindow` sits immediately under that menu
+        // bar, so 0 pt of `main_frame` is covered and no spacer should push
+        // the toolbar below the traffic lights.
+        let screen = screen();
+        let menu_h = 37.0;
+        let shown = toolbar("NSToolbarFullScreenWindow", screen.max_y() - menu_h - 32.0, 32.0);
+        let mut snapshot = inputs(vec![shown]);
+        snapshot.main_frame.h = screen.h - menu_h;
+        let evaluation = evaluate(&snapshot);
+        assert!(
+            evaluation.inset_pt.abs() < 0.01,
+            "expected 0 spacer when main_frame already sits below menu bar, got {}",
+            evaluation.inset_pt
+        );
+        assert!((evaluation.reveal - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn content_top_gap_is_not_double_counted_in_reveal_spacer() {
+        let screen = screen();
+        let menu_h = 37.0;
+        let shown = toolbar("NSToolbarFullScreenWindow", screen.max_y() - menu_h - 32.0, 32.0);
+        let mut snapshot = inputs(vec![shown]);
+        snapshot.content_top_gap = menu_h;
+        let evaluation = evaluate(&snapshot);
+        assert!(
+            evaluation.inset_pt.abs() < 0.01,
+            "expected 0 spacer when content_top_gap already offsets contentView, got {}",
+            evaluation.inset_pt
+        );
+        assert!((evaluation.reveal - 1.0).abs() < 0.01);
     }
 
     #[test]

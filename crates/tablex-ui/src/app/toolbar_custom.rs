@@ -247,6 +247,8 @@ impl TableXApp {
         let mut open_anything = false;
         let mut metrics = false;
         let mut new_sql = false;
+        let mut back = false;
+        let mut forward = false;
         let mut overflow = OverflowAction::None;
         let mut sidebar = self.show_sidebar;
         let mut inspector = self.show_inspector;
@@ -322,6 +324,14 @@ impl TableXApp {
             if lights > 0.0 {
                 ui.add_space(lights);
             }
+            let (nav_back, nav_forward) = widgets::toolbar_nav_cluster(ui);
+            if nav_back {
+                back = true;
+            }
+            if nav_forward {
+                forward = true;
+            }
+            ui.add_space(theme::TOOLBAR_GROUP_EXTRA);
             for id in &left {
                 self.toolbar_hit(
                     ui,
@@ -351,17 +361,19 @@ impl TableXApp {
             if show_status {
                 ui.add_space(theme::toolbar_pill_leading());
                 let right_w = custom_right_width(right.len());
-                let pill_w = (ui.available_width() - right_w).max(theme::TOOLBAR_PILL_MIN);
+                let pill_w = (ui.available_width() - right_w).max(0.0);
                 let (pill_rect, _) = ui
                     .allocate_exact_size(egui::vec2(pill_w, theme::TOOLBAR_PILL_H), Sense::hover());
-                if let Some((text, environment)) = &pill {
-                    super::workspace::paint_status_pill(
-                        ui.painter(),
-                        pill_rect,
-                        text,
-                        *environment,
-                        ui.visuals().dark_mode,
-                    );
+                if pill_w >= 24.0 {
+                    if let Some((text, environment)) = &pill {
+                        super::workspace::paint_status_pill(
+                            ui.painter(),
+                            pill_rect,
+                            text,
+                            *environment,
+                            ui.visuals().dark_mode,
+                        );
+                    }
                 }
                 ui.add_space(theme::toolbar_pill_leading());
             }
@@ -392,17 +404,20 @@ impl TableXApp {
                 );
             }
         });
-        if chrome.double_clicked() {
+        if chrome.double_clicked_by(egui::PointerButton::Primary) {
             let maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-        } else if chrome.drag_started() || chrome.dragged() {
+        } else if chrome.drag_started_by(egui::PointerButton::Primary)
+            || chrome.dragged_by(egui::PointerButton::Primary)
+        {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         self.show_sidebar = sidebar;
         self.show_inspector = inspector;
         if (self.show_sidebar, self.show_inspector, self.show_log) != chrome_before {
             self.persist_chrome();
+            ui.ctx().request_repaint();
         }
         self.apply_toolbar_commands(super::workspace::ToolbarCommand {
             open_connections,
@@ -415,6 +430,8 @@ impl TableXApp {
             open_anything,
             metrics,
             new_sql,
+            back,
+            forward,
             overflow,
             schema_pick,
             database_pick,
@@ -449,37 +466,64 @@ impl TableXApp {
     ) {
         match id {
             ToolbarId::Plug => {
-                if widgets::toolbar_icon(ui, Icon::Plug, "Open a connection", false).clicked() {
+                if widgets::toolbar_clicked(&widgets::toolbar_icon(
+                    ui,
+                    Icon::Plug,
+                    "Open connection manager",
+                    false,
+                )) {
                     *open_connections = true;
                 }
             }
             ToolbarId::Disconnect => {
-                if widgets::toolbar_icon(ui, Icon::CircleX, "Disconnect", false).clicked() {
+                if widgets::toolbar_clicked(&widgets::toolbar_icon(
+                    ui,
+                    Icon::CircleX,
+                    "Disconnect from server",
+                    false,
+                )) {
                     *disconnect = true;
                 }
             }
             ToolbarId::QuickLook => {
-                if widgets::toolbar_icon(ui, Icon::Eye, "Quick Look", false).clicked() {
+                if widgets::toolbar_clicked(&widgets::toolbar_icon(
+                    ui,
+                    Icon::Eye,
+                    "Quick Look (preview table)",
+                    false,
+                )) {
                     *quick_look = true;
                 }
             }
             ToolbarId::Import => {
-                if widgets::toolbar_icon(ui, Icon::ListArrow, "Import data", false).clicked() {
+                if widgets::toolbar_clicked(&widgets::toolbar_icon(
+                    ui,
+                    Icon::ListArrow,
+                    "Import data (CSV, JSON, SQL)",
+                    false,
+                )) {
                     *open_import = true;
                 }
             }
             ToolbarId::ReadOnly => {
                 let lock_icon = if read_only { Icon::Lock } else { Icon::Unlock };
-                if widgets::toolbar_icon(ui, lock_icon, "Read-only", read_only).clicked() {
+                let lock_tip = if read_only {
+                    "Read-only mode is on (click to unlock)"
+                } else {
+                    "Enable read-only mode"
+                };
+                if widgets::toolbar_clicked(&widgets::toolbar_icon(
+                    ui, lock_icon, lock_tip, read_only,
+                )) {
                     *toggle_read_only = true;
                 }
             }
             ToolbarId::Schemas => {
                 let pal = theme::palette(ui.visuals().dark_mode);
                 let db_tip = if !databases.is_empty() {
-                    "Databases & Schemas"
+                    "See all databases & schemas"
                 } else {
-                    "Schemas"
+                    "See all schemas"
                 };
                 let db_button = widgets::toolbar_icon(
                     ui,
@@ -487,7 +531,7 @@ impl TableXApp {
                     db_tip,
                     self.schema_focus.is_some(),
                 );
-                egui::Popup::menu(&db_button).show(|ui| {
+                egui::Popup::menu(&db_button).gap(6.0).show(|ui| {
                     ui.set_min_width(200.0);
                     if !databases.is_empty() {
                         ui.label(widgets::faint("Database", pal));
@@ -523,28 +567,46 @@ impl TableXApp {
                 });
             }
             ToolbarId::Sql => {
-                if widgets::toolbar_sql(ui, super::workspace::new_sql_tip()).clicked() {
+                if widgets::toolbar_clicked(&widgets::toolbar_sql(
+                    ui,
+                    super::workspace::new_sql_tip(),
+                )) {
                     *new_sql = true;
                 }
             }
             ToolbarId::Status => {}
             ToolbarId::Metrics => {
-                if widgets::toolbar_icon(ui, Icon::BarChart, "Metrics", false).clicked() {
+                if widgets::toolbar_clicked(&widgets::toolbar_icon(
+                    ui,
+                    Icon::BarChart,
+                    "Server metrics & activity",
+                    false,
+                )) {
                     *metrics = true;
                 }
             }
             ToolbarId::Refresh => {
-                if widgets::toolbar_icon(ui, Icon::Refresh, "Refresh schemas", false).clicked() {
+                if widgets::toolbar_clicked(&widgets::toolbar_icon(
+                    ui,
+                    Icon::Refresh,
+                    "Refresh schemas & tables",
+                    false,
+                )) {
                     *refresh = true;
                 }
             }
             ToolbarId::Search => {
-                if widgets::toolbar_icon(ui, Icon::Search, "Open Anything", false).clicked() {
+                if widgets::toolbar_clicked(&widgets::toolbar_icon(
+                    ui,
+                    Icon::Search,
+                    super::workspace::open_anything_tip(),
+                    false,
+                )) {
                     *open_anything = true;
                 }
             }
             ToolbarId::More => {
-                let more = widgets::toolbar_icon(ui, Icon::More, "More", false);
+                let more = widgets::toolbar_icon(ui, Icon::More, "More actions & settings", false);
                 let theme_label = format!("Theme: {}", theme_now.label());
                 egui::Popup::menu(&more)
                     .align(egui::RectAlign::BOTTOM_END)
@@ -562,28 +624,32 @@ impl TableXApp {
                     });
             }
             ToolbarId::Sidebar => {
-                if widgets::panel_toggle(ui, Icon::SidebarLeft, "Toggle sidebar", *sidebar)
-                    .clicked()
-                {
+                if widgets::toolbar_clicked(&widgets::panel_toggle(
+                    ui,
+                    Icon::SidebarLeft,
+                    "Toggle left sidebar",
+                    *sidebar,
+                )) {
                     *sidebar = !*sidebar;
                 }
             }
             ToolbarId::Log => {
-                if widgets::panel_toggle(
+                if widgets::toolbar_clicked(&widgets::panel_toggle(
                     ui,
                     Icon::PanelBottom,
                     "Toggle statement log",
                     self.show_log,
-                )
-                .clicked()
-                {
+                )) {
                     self.show_log = !self.show_log;
                 }
             }
             ToolbarId::Inspector => {
-                if widgets::panel_toggle(ui, Icon::SidebarRight, "Toggle inspector", *inspector)
-                    .clicked()
-                {
+                if widgets::toolbar_clicked(&widgets::panel_toggle(
+                    ui,
+                    Icon::SidebarRight,
+                    "Toggle right inspector",
+                    *inspector,
+                )) {
                     *inspector = !*inspector;
                 }
             }

@@ -1452,8 +1452,13 @@ impl TableXApp {
                         },
                     );
                     self.status = format!("Connected in {elapsed_ms} ms");
-                    self.adopt_connection_schema(connection_id);
                     let open_demo = self.demo_pending == Some(connection_id);
+                    if (open_demo || self.screen != Screen::Import)
+                        && self.pending_restore.is_none()
+                    {
+                        self.focus_connection_workspace(connection_id);
+                    }
+                    self.adopt_connection_schema(connection_id);
                     self.import.note_connected(elapsed_ms);
                     if self.form.pending_connect && self.form.id == connection_id {
                         self.form.busy = false;
@@ -2267,6 +2272,65 @@ impl TableXApp {
         }
     }
 
+    /// Switch workspace focus to `id` when connecting to or activating another
+    /// connection. Keeps existing tabs if reconnecting the same connection or
+    /// if `id` already has an open tab; otherwise clears stale tabs from the
+    /// previous connection so `focus_id()` immediately tracks `id`.
+    fn focus_connection_workspace(&mut self, id: Uuid) {
+        self.selected = Some(id);
+        if self.pending_restore.is_some() {
+            return;
+        }
+        if self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.connection_id)
+            == Some(id)
+        {
+            return;
+        }
+        if let Some(index) = self.tabs.iter().position(|tab| tab.connection_id == Some(id)) {
+            self.active_tab = index;
+            if self.schema_focus_for != Some(id) {
+                self.schema_focus = None;
+                self.schema_focus_for = None;
+            }
+            return;
+        }
+        let pane_count = self.panes.len();
+        for pane_idx in 0..pane_count {
+            if pane_idx == self.panes.active() {
+                continue;
+            }
+            let (parked, _) = self.panes.parked_items(pane_idx);
+            if let Some(tab_idx) = parked.iter().position(|tab| tab.connection_id == Some(id)) {
+                self.panes
+                    .focus(pane_idx, &mut self.tabs, &mut self.active_tab);
+                self.active_tab = tab_idx;
+                if self.schema_focus_for != Some(id) {
+                    self.schema_focus = None;
+                    self.schema_focus_for = None;
+                }
+                return;
+            }
+        }
+        // Active tab belongs to a different connection — clear old connection's
+        // tabs so toolbar, sidebar, schema picker, and workspace switch cleanly.
+        if !self.tabs.is_empty() || self.panes.len() > 1 {
+            self.clear_workspace_tabs();
+        }
+        self.sidebar_selected.clear();
+        self.sidebar_anchor = None;
+        self.sidebar_connection = None;
+        self.item_filter.clear();
+        self.grid_edit = None;
+        self.field_editor = None;
+        if self.schema_focus_for != Some(id) {
+            self.schema_focus = None;
+            self.schema_focus_for = None;
+        }
+    }
+
     fn connect_id(&mut self, id: Uuid) {
         let Some(config) = self.store.get(id).cloned() else {
             return;
@@ -2276,8 +2340,14 @@ impl TableXApp {
         self.form.pending_connect = false;
         self.form.pending_test = false;
         self.form.busy = false;
-        self.selected = Some(id);
         self.note_recent(id);
+        self.focus_connection_workspace(id);
+        if self.is_connected(id) {
+            self.adopt_connection_schema(id);
+            self.screen = Screen::Workspace;
+            self.status = format!("Switched to {}", config.name);
+            return;
+        }
         self.live.insert(id, LiveConn::connecting());
         self.engine.connect(config);
         self.status = "Connecting…".into();
