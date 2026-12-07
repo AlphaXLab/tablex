@@ -45,6 +45,7 @@ pub(super) struct ExportTarget {
 }
 
 pub(super) struct ExportRun {
+    pub connection_id: uuid::Uuid,
     pub engine: EngineKind,
     pub format: ExportFileKind,
     pub header: bool,
@@ -53,6 +54,9 @@ pub(super) struct ExportRun {
     pub include_structure: bool,
     pub include_data: bool,
     pub pending: usize,
+    pub total: usize,
+    pub in_flight: usize,
+    pub queue: std::collections::VecDeque<(String, SideKind, u64)>,
     pub failed: Option<String>,
     pub targets: Vec<ExportTarget>,
 }
@@ -112,16 +116,6 @@ impl TableXApp {
             return;
         };
         let tables = self.export_picks(connection_id, preset.as_ref(), column_mode);
-        let name = preset
-            .as_ref()
-            .map(|(_, name)| name.clone())
-            .or_else(|| {
-                tables
-                    .iter()
-                    .find(|table| table.selected)
-                    .map(|table| table.name.clone())
-            })
-            .unwrap_or_else(|| "export".into());
         let mut dialog = ExportDialog {
             connection_id,
             engine,
@@ -135,7 +129,7 @@ impl TableXApp {
             null_as: "NULL".into(),
             include_structure: true,
             include_data: true,
-            output: default_output(&name, "csv"),
+            output: String::new(),
             busy: false,
             status: String::new(),
         };
@@ -217,54 +211,144 @@ impl TableXApp {
                     return;
                 };
                 let busy = dialog.busy;
-                ui.set_min_width(440.0);
-                ui.set_max_width(620.0);
-                ui.label(if dialog.column_mode {
-                    "Export this table"
-                } else {
-                    "Choose tables"
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("export-tables")
-                    .max_height(160.0)
-                    .show(ui, |ui| {
-                        for table in &mut dialog.tables {
-                            let label = if table.schema.is_empty()
-                                || table.schema.eq_ignore_ascii_case("main")
-                            {
-                                table.name.clone()
-                            } else {
-                                format!("{}.{}", table.schema, table.name)
-                            };
+                let pal = crate::theme::palette(ui.visuals().dark_mode);
+                ui.set_min_width(460.0);
+                ui.set_max_width(560.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                let list_frame = || {
+                    egui::Frame::new()
+                        .fill(pal.canvas)
+                        .stroke(egui::Stroke::new(1.0, pal.separator))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                };
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(if dialog.column_mode {
+                            "Table"
+                        } else {
+                            "Choose tables"
+                        })
+                        .font(crate::theme::semi(12.5))
+                        .color(pal.text_muted),
+                    );
+                    if !dialog.column_mode && !dialog.tables.is_empty() {
+                        let selected_count = dialog.tables.iter().filter(|t| t.selected).count();
+                        let total = dialog.tables.len();
+                        let mut select_all = selected_count == total;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_enabled_ui(!busy, |ui| {
-                                ui.checkbox(&mut table.selected, label);
+                                if ui
+                                    .checkbox(
+                                        &mut select_all,
+                                        format!("Select all ({selected_count}/{total})"),
+                                    )
+                                    .changed()
+                                {
+                                    for table in &mut dialog.tables {
+                                        table.selected = select_all;
+                                    }
+                                }
                             });
+                        });
+                    }
+                });
+                list_frame().show(ui, |ui| {
+                    if dialog.tables.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No tables are loaded yet.")
+                                .color(pal.text_faint)
+                                .size(12.5),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("export-tables")
+                            .max_height(168.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for table in &mut dialog.tables {
+                                    let label = if table.schema.is_empty()
+                                        || table.schema.eq_ignore_ascii_case("main")
+                                    {
+                                        table.name.clone()
+                                    } else {
+                                        format!("{}.{}", table.schema, table.name)
+                                    };
+                                    ui.add_enabled_ui(!busy, |ui| {
+                                        ui.checkbox(&mut table.selected, label);
+                                    });
+                                }
+                            });
+                    }
+                });
+
+                if dialog.column_mode {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Columns")
+                                .font(crate::theme::semi(12.5))
+                                .color(pal.text_muted),
+                        );
+                        if !dialog.columns.is_empty() {
+                            let selected_count =
+                                dialog.columns.iter().filter(|(_, on)| *on).count();
+                            let total = dialog.columns.len();
+                            let mut select_all = selected_count == total;
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_enabled_ui(!busy, |ui| {
+                                        if ui
+                                            .checkbox(
+                                                &mut select_all,
+                                                format!("Select all ({selected_count}/{total})"),
+                                            )
+                                            .changed()
+                                        {
+                                            for (_, on) in &mut dialog.columns {
+                                                *on = select_all;
+                                            }
+                                        }
+                                    });
+                                },
+                            );
                         }
                     });
-                if dialog.tables.is_empty() {
-                    ui.label("No tables are loaded yet.");
-                }
-                if dialog.column_mode {
-                    ui.add_space(6.0);
-                    ui.label("Columns");
-                    if !dialog.columns_ready {
-                        ui.label("Reading columns…");
-                    }
-                    egui::ScrollArea::vertical()
-                        .id_salt("export-columns")
-                        .max_height(140.0)
-                        .show(ui, |ui| {
-                            for (name, on) in &mut dialog.columns {
-                                ui.add_enabled_ui(!busy, |ui| {
-                                    ui.checkbox(on, name.as_str());
+                    list_frame().show(ui, |ui| {
+                        if !dialog.columns_ready {
+                            ui.label(
+                                egui::RichText::new("Reading columns…")
+                                    .color(pal.text_faint)
+                                    .size(12.5),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("export-columns")
+                                .max_height(136.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for (name, on) in &mut dialog.columns {
+                                        ui.add_enabled_ui(!busy, |ui| {
+                                            ui.checkbox(on, name.as_str());
+                                        });
+                                    }
                                 });
-                            }
-                        });
+                        }
+                    });
                 }
-                ui.add_space(8.0);
-                ui.label("Format");
+
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Format")
+                        .font(crate::theme::semi(12.5))
+                        .color(pal.text_muted),
+                );
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
                         if ui
                             .radio_value(&mut dialog.format, ExportFileKind::Csv, "CSV")
                             .changed()
@@ -291,32 +375,60 @@ impl TableXApp {
                         }
                     });
                 });
-                ui.add_space(6.0);
+
+                ui.add_space(2.0);
                 ui.add_enabled_ui(!busy, |ui| {
-                    ui.checkbox(&mut dialog.header, "Header row");
-                    ui.horizontal(|ui| {
-                        ui.label("Delimiter");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dialog.delimiter).desired_width(48.0),
-                        );
-                        ui.label("NULL as");
-                        ui.add(egui::TextEdit::singleline(&mut dialog.null_as).desired_width(80.0));
-                    });
-                    ui.checkbox(&mut dialog.include_structure, "Include structure");
-                    ui.checkbox(&mut dialog.include_data, "Include data");
+                    match dialog.format {
+                        ExportFileKind::Csv => {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut dialog.header, "Header row");
+                                ui.add_space(12.0);
+                                ui.label("Delimiter");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dialog.delimiter)
+                                        .desired_width(44.0),
+                                );
+                                ui.add_space(8.0);
+                                ui.label("NULL as");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dialog.null_as)
+                                        .desired_width(76.0),
+                                );
+                            });
+                        }
+                        ExportFileKind::Json => {
+                            ui.horizontal(|ui| {
+                                ui.label("NULL as");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dialog.null_as)
+                                        .desired_width(80.0),
+                                );
+                            });
+                        }
+                        ExportFileKind::Sql => {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 16.0;
+                                ui.checkbox(&mut dialog.include_structure, "Include structure");
+                                ui.checkbox(&mut dialog.include_data, "Include data");
+                            });
+                        }
+                        ExportFileKind::Excel => {}
+                    }
                 });
-                ui.add_space(6.0);
-                let selected = dialog.tables.iter().filter(|table| table.selected).count();
-                ui.label(if selected > 1 {
-                    "Output folder"
-                } else {
-                    "Output file"
-                });
+
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Output file")
+                        .font(crate::theme::semi(12.5))
+                        .color(pal.text_muted),
+                );
                 ui.horizontal(|ui| {
+                    let field_w = (ui.available_width() - 88.0).max(220.0);
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut dialog.output)
-                                .desired_width(320.0)
+                                .desired_width(field_w)
+                                .hint_text("Enter file path or click Browse…")
                                 .font(crate::theme::mono(12.0)),
                         );
                     });
@@ -328,19 +440,44 @@ impl TableXApp {
                     }
                 });
                 if !dialog.status.is_empty() {
-                    ui.add_space(6.0);
-                    ui.add(egui::Label::new(dialog.status.as_str()).wrap());
+                    ui.add_space(4.0);
+                    let in_progress = busy || dialog.status == "Reading columns…";
+                    if in_progress {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(dialog.status.as_str())
+                                    .size(12.5)
+                                    .color(pal.text_muted),
+                            );
+                        });
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(dialog.status.as_str())
+                                    .size(12.0)
+                                    .color(pal.danger),
+                            )
+                            .wrap(),
+                        );
+                    }
                 }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_label = if busy { "Exporting…" } else { "Export…" };
+                    let export_btn = egui::Button::new(
+                        egui::RichText::new(btn_label)
+                            .color(egui::Color32::WHITE)
+                            .font(crate::theme::semi(12.5)),
+                    )
+                    .fill(pal.accent);
+                    if ui.add_enabled(!busy, export_btn).clicked() {
+                        go = true;
+                    }
                     if ui.button("Cancel").clicked() {
                         close = true;
-                    }
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Export…"))
-                        .clicked()
-                    {
-                        go = true;
                     }
                 });
             });
@@ -365,11 +502,10 @@ impl TableXApp {
     }
 
     fn browse_export_output(&mut self) {
-        let Some(dialog) = self.export_dialog.as_ref() else {
+        if self.export_dialog.is_none() {
             return;
-        };
-        let folder = dialog.tables.iter().filter(|table| table.selected).count() > 1;
-        self.prompt_for(super::path_prompt::PathPurpose::ExportBrowse { folder });
+        }
+        self.prompt_for(super::path_prompt::PathPurpose::ExportBrowse { folder: false });
     }
 
     pub(super) fn begin_export(&mut self) {
@@ -409,27 +545,22 @@ impl TableXApp {
         } else {
             None
         };
-        let many = selected.len() > 1;
         let output = dialog.output.trim().to_string();
         if output.is_empty() {
-            self.prompt_for(super::path_prompt::PathPurpose::ExportThenGo { folder: many });
+            self.prompt_for(super::path_prompt::PathPurpose::ExportThenGo { folder: false });
             return;
         }
         let base = PathBuf::from(&output);
         let ext = ext_of(dialog.format);
+        let single_path = resolve_export_path(&output, &base, ext);
         let mut targets = Vec::new();
         for table in &selected {
-            let path = if many || base.is_dir() {
-                base.join(format!("{}.{}", safe_name(&table.name), ext))
-            } else {
-                base.clone()
-            };
             let need_data = dialog.include_data;
             let need_defs = dialog.format == ExportFileKind::Sql && dialog.include_structure;
             targets.push(ExportTarget {
                 schema: table.schema.clone(),
                 name: table.name.clone(),
-                path,
+                path: single_path.clone(),
                 columns: columns.clone(),
                 data: None,
                 defs: None,
@@ -441,7 +572,7 @@ impl TableXApp {
         let connection_id = dialog.connection_id;
         let engine = dialog.engine;
         let mut pending = 0usize;
-        let mut queued: Vec<(usize, String, SideKind, u64)> = Vec::new();
+        let mut queued = std::collections::VecDeque::new();
         for (index, target) in targets.iter().enumerate() {
             if target.need_data {
                 let sql = match select_export_sql(
@@ -456,7 +587,7 @@ impl TableXApp {
                         return;
                     }
                 };
-                queued.push((index, sql, SideKind::ExportData { index }, 100_000));
+                queued.push_back((sql, SideKind::ExportData { index }, 100_000));
                 pending += 1;
             }
             if target.need_defs {
@@ -467,11 +598,12 @@ impl TableXApp {
                         return;
                     }
                 };
-                queued.push((index, sql, SideKind::ExportCatalog { index }, 500));
+                queued.push_back((sql, SideKind::ExportCatalog { index }, 500));
                 pending += 1;
             }
         }
         self.export_run = Some(ExportRun {
+            connection_id,
             engine,
             format: dialog.format,
             header: dialog.header,
@@ -480,6 +612,9 @@ impl TableXApp {
             include_structure: dialog.include_structure,
             include_data: dialog.include_data,
             pending,
+            total: pending,
+            in_flight: 0,
+            queue: queued,
             failed: None,
             targets,
         });
@@ -489,13 +624,36 @@ impl TableXApp {
             dialog.status = if pending == 0 {
                 "Writing…".into()
             } else {
-                "Exporting…".into()
+                format!("Exporting… (0/{pending})")
             };
         }
-        for (_, sql, kind, max_rows) in queued {
+        self.pump_export_queue();
+        self.finish_export_if_ready();
+    }
+
+    fn pump_export_queue(&mut self) {
+        const MAX_CONCURRENT_EXPORT: usize = 2;
+        let mut to_run = Vec::new();
+        let connection_id = {
+            let Some(run) = &mut self.export_run else {
+                return;
+            };
+            if run.failed.is_some() {
+                run.queue.clear();
+                return;
+            }
+            while run.in_flight < MAX_CONCURRENT_EXPORT {
+                let Some(item) = run.queue.pop_front() else {
+                    break;
+                };
+                run.in_flight += 1;
+                to_run.push(item);
+            }
+            run.connection_id
+        };
+        for (sql, kind, max_rows) in to_run {
             self.run_side(connection_id, sql, kind, max_rows);
         }
-        self.finish_export_if_ready();
     }
 
     pub(super) fn note_export_columns(&mut self, result: Option<ResultSet>) {
@@ -528,8 +686,15 @@ impl TableXApp {
                 target.data = result;
                 target.need_data = false;
             }
+            run.in_flight = run.in_flight.saturating_sub(1);
             run.pending = run.pending.saturating_sub(1);
+            let done = run.total.saturating_sub(run.pending);
+            let total = run.total;
+            if let Some(dialog) = &mut self.export_dialog {
+                dialog.status = format!("Exporting… ({done}/{total})");
+            }
         }
+        self.pump_export_queue();
         self.finish_export_if_ready();
     }
 
@@ -550,8 +715,15 @@ impl TableXApp {
                 target.defs = Some(defs);
                 target.need_defs = false;
             }
+            run.in_flight = run.in_flight.saturating_sub(1);
             run.pending = run.pending.saturating_sub(1);
+            let done = run.total.saturating_sub(run.pending);
+            let total = run.total;
+            if let Some(dialog) = &mut self.export_dialog {
+                dialog.status = format!("Exporting… ({done}/{total})");
+            }
         }
+        self.pump_export_queue();
         self.finish_export_if_ready();
     }
 
@@ -560,7 +732,9 @@ impl TableXApp {
             if run.failed.is_none() {
                 run.failed = Some(message.to_string());
             }
+            run.in_flight = run.in_flight.saturating_sub(1);
             run.pending = run.pending.saturating_sub(1);
+            run.queue.clear();
         }
         self.finish_export_if_ready();
     }
@@ -577,37 +751,45 @@ impl TableXApp {
             self.stop_export_with_error(message);
             return;
         }
-        let mut written = Vec::new();
-        let mut truncated = false;
-        for target in &run.targets {
-            truncated |= target.truncated;
-            let body = match render_export(&run, target) {
-                Ok(body) => body,
-                Err(message) => {
-                    self.stop_export_with_error(message);
-                    return;
-                }
-            };
-            if let Some(parent) = target.path.parent() {
-                if let Err(err) = std::fs::create_dir_all(parent) {
-                    self.stop_export_with_error(format!("Export failed: {err}"));
-                    return;
-                }
+        let truncated = run.targets.iter().any(|t| t.truncated);
+        let out_path = match run.targets.first() {
+            Some(first) => first.path.clone(),
+            None => return,
+        };
+        let body = if run.targets.len() == 1 {
+            render_export(&run, &run.targets[0])
+        } else {
+            render_combined_export(&run)
+        };
+        let body = match body {
+            Ok(body) => body,
+            Err(message) => {
+                self.stop_export_with_error(message);
+                return;
             }
-            if let Err(err) = std::fs::write(&target.path, body) {
+        };
+        if let Some(parent) = out_path.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
                 self.stop_export_with_error(format!("Export failed: {err}"));
                 return;
             }
-            written.push(target.path.display().to_string());
+        }
+        if let Err(err) = std::fs::write(&out_path, body) {
+            self.stop_export_with_error(format!("Export failed: {err}"));
+            return;
         }
         self.export_dialog = None;
-        let where_to = if written.len() == 1 {
-            written[0].clone()
+        let count = run.targets.len();
+        let tables_note = if count > 1 {
+            format!(" ({count} tables)")
         } else {
-            format!("{} files", written.len())
+            String::new()
         };
         let truncated = if truncated { " (truncated)" } else { "" };
-        self.push_toast(format!("Exported to {where_to}{truncated}"));
+        self.push_toast(format!(
+            "Exported to {}{tables_note}{truncated}",
+            out_path.display()
+        ));
     }
 
     fn stop_export_with_error(&mut self, message: impl Into<String>) {
@@ -1037,7 +1219,7 @@ impl Clone for ExportPick {
     }
 }
 
-fn render_export(run: &ExportRun, target: &ExportTarget) -> Result<Vec<u8>, String> {
+fn target_columns_and_rows(target: &ExportTarget) -> (Vec<String>, Vec<Vec<tablex_core::CellValue>>) {
     let columns: Vec<String> = if let Some(set) = &target.data {
         set.columns
             .iter()
@@ -1055,6 +1237,11 @@ fn render_export(run: &ExportRun, target: &ExportTarget) -> Result<Vec<u8>, Stri
         .as_ref()
         .map(|set| set.rows.clone())
         .unwrap_or_default();
+    (columns, rows)
+}
+
+fn render_export(run: &ExportRun, target: &ExportTarget) -> Result<Vec<u8>, String> {
+    let (columns, rows) = target_columns_and_rows(target);
     match run.format {
         ExportFileKind::Csv => Ok(scripts::csv_export(
             &columns,
@@ -1089,6 +1276,67 @@ fn render_export(run: &ExportRun, target: &ExportTarget) -> Result<Vec<u8>, Stri
     }
 }
 
+fn render_combined_export(run: &ExportRun) -> Result<Vec<u8>, String> {
+    match run.format {
+        ExportFileKind::Csv => {
+            let mut out = String::new();
+            for (idx, target) in run.targets.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&format!("# Table: {}\n", target.name));
+                let bytes = render_export(run, target)?;
+                out.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            Ok(out.into_bytes())
+        }
+        ExportFileKind::Json => {
+            let mut out = String::from("{\n");
+            for (idx, target) in run.targets.iter().enumerate() {
+                let bytes = render_export(run, target)?;
+                let array = String::from_utf8_lossy(&bytes);
+                let escaped = target.name.replace('\\', "\\\\").replace('"', "\\\"");
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str(&format!("  \"{escaped}\": {}", array.trim()));
+            }
+            out.push_str("\n}\n");
+            Ok(out.into_bytes())
+        }
+        ExportFileKind::Excel => {
+            let data: Vec<(String, Vec<String>, Vec<Vec<tablex_core::CellValue>>)> = run
+                .targets
+                .iter()
+                .map(|target| {
+                    let (cols, rows) = target_columns_and_rows(target);
+                    (target.name.clone(), cols, rows)
+                })
+                .collect();
+            let refs: Vec<(&str, &[String], &[Vec<tablex_core::CellValue>])> = data
+                .iter()
+                .map(|(name, cols, rows)| (name.as_str(), cols.as_slice(), rows.as_slice()))
+                .collect();
+            tablex_core::excel_export_sheets(&refs).map_err(|e| e.to_string())
+        }
+        ExportFileKind::Sql => {
+            let mut out = String::new();
+            for (idx, target) in run.targets.iter().enumerate() {
+                let bytes = render_export(run, target)?;
+                let chunk = String::from_utf8_lossy(&bytes);
+                if !chunk.trim().is_empty() {
+                    if idx > 0 && !out.is_empty() {
+                        out.push_str("\n\n");
+                    }
+                    out.push_str(chunk.trim_end());
+                }
+            }
+            out.push('\n');
+            Ok(out.into_bytes())
+        }
+    }
+}
+
 fn select_export_sql(
     engine: EngineKind,
     schema: &str,
@@ -1115,25 +1363,20 @@ fn ext_of(format: ExportFileKind) -> &'static str {
     }
 }
 
-fn default_dir() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    format!("{home}/tablex-export")
-}
-
-fn default_output(name: &str, ext: &str) -> String {
-    format!("{}/{}.{}", default_dir(), safe_name(name), ext)
-}
-
-fn safe_name(name: &str) -> String {
-    name.chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
+fn resolve_export_path(raw: &str, base: &std::path::Path, ext: &str) -> PathBuf {
+    let trailing_sep = raw.ends_with('/') || raw.ends_with('\\');
+    if trailing_sep || base.is_dir() {
+        let stem = base
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("export");
+        base.join(format!("{stem}.{ext}"))
+    } else if base.extension().is_none() {
+        base.with_extension(ext)
+    } else {
+        base.to_path_buf()
+    }
 }
 
 fn swap_ext(path: &str, ext: &str) -> String {
@@ -1141,15 +1384,14 @@ fn swap_ext(path: &str, ext: &str) -> String {
     if trimmed.is_empty() {
         return trimmed.to_string();
     }
-    if let Some(stripped) = trimmed
-        .strip_suffix(".csv")
-        .or_else(|| trimmed.strip_suffix(".json"))
-        .or_else(|| trimmed.strip_suffix(".sql"))
-    {
-        format!("{stripped}.{ext}")
-    } else {
-        trimmed.to_string()
+    let lower = trimmed.to_ascii_lowercase();
+    for old in [".csv", ".json", ".xlsx", ".sql"] {
+        if lower.ends_with(old) {
+            let prefix = &trimmed[..trimmed.len() - old.len()];
+            return format!("{prefix}.{ext}");
+        }
     }
+    trimmed.to_string()
 }
 
 fn dump_manages_transaction(pieces: &[SqlPiece]) -> bool {

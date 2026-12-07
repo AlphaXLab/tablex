@@ -73,6 +73,7 @@ pub(super) enum MenuAction {
     OpenAnything,
     NewTab,
     CloseTab,
+    CloseAllTabs,
     ShowData,
     ShowStructure,
     NextPane,
@@ -156,6 +157,7 @@ impl MenuAction {
             Self::OpenAnything => "open-anything",
             Self::NewTab => "new-tab",
             Self::CloseTab => "close-tab",
+            Self::CloseAllTabs => "close-all-tabs",
             Self::ShowData => "show-data",
             Self::ShowStructure => "show-structure",
             Self::NextPane => "next-pane",
@@ -246,6 +248,7 @@ impl MenuAction {
             "open-anything" => Self::OpenAnything,
             "new-tab" => Self::NewTab,
             "close-tab" => Self::CloseTab,
+            "close-all-tabs" => Self::CloseAllTabs,
             "show-data" => Self::ShowData,
             "show-structure" => Self::ShowStructure,
             "next-pane" => Self::NextPane,
@@ -1028,6 +1031,13 @@ impl TableXApp {
                     self.close_tab(index);
                 }
             }
+            MenuAction::CloseAllTabs => {
+                if self.tabs.is_empty() {
+                    self.push_toast("No tabs to close.");
+                } else {
+                    self.close_all_tabs();
+                }
+            }
             MenuAction::ShowData => self.set_table_mode(TableMode::Data),
             MenuAction::ShowStructure => self.set_table_mode(TableMode::Structure),
             MenuAction::NextPane => self.cycle_pane(1),
@@ -1612,6 +1622,7 @@ impl TableXApp {
         };
         match self.tabs[index].kind {
             TabKind::Table => self.reload_table(index),
+            TabKind::Diagram => self.open_diagram(),
             TabKind::Query => self.run_query(index),
         }
     }

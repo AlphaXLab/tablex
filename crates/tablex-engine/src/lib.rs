@@ -630,12 +630,28 @@ fn worker(
 }
 
 /// Create a self-contained SQLite backup via `VACUUM INTO`, capturing all committed WAL frames.
+/// If `to` ends with `.gz`, the backup is gzip-compressed.
 pub fn backup_sqlite_file(from: &std::path::Path, to: &std::path::Path) -> tablex_core::Result<u64> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|err| tablex_core::Error::msg(format!("runtime init failed: {err}")))?;
+    if to.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz")) {
+        let tmp = std::env::temp_dir().join(format!("tablex-sqlite-{}.bak", uuid::Uuid::new_v4()));
+        let res = runtime.block_on(tablex_drivers::backup_sqlite(from, &tmp));
+        let out = res.and_then(|_| backup::gzip_file(&tmp, to));
+        let _ = std::fs::remove_file(&tmp);
+        return out;
+    }
     runtime.block_on(tablex_drivers::backup_sqlite(from, to))
+}
+
+/// Restore a SQLite backup (plain or `.gz`) to `db`.
+pub fn restore_sqlite_file(from: &std::path::Path, db: &std::path::Path) -> tablex_core::Result<u64> {
+    if from.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz")) {
+        return backup::gunzip_file(from, db);
+    }
+    std::fs::copy(from, db).map_err(|err| tablex_core::Error::msg(format!("{err}")))
 }
 
 pub fn schema_list_sql(engine: EngineKind) -> &'static str {

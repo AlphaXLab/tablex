@@ -227,8 +227,19 @@ impl TableXApp {
             return;
         };
         let chars: Vec<char> = tab.sql.chars().collect();
-        let start = start.min(chars.len());
-        let end = end.min(chars.len()).max(start);
+        let mut start = start.min(chars.len());
+        let mut end = end.min(chars.len()).max(start);
+        if start > 0 {
+            let prev = chars[start - 1];
+            if (prev == '"' && item.insert.starts_with('"'))
+                || (prev == '`' && item.insert.starts_with('`'))
+            {
+                start -= 1;
+                if end < chars.len() && chars[end] == prev {
+                    end += 1;
+                }
+            }
+        }
         let mut next = String::new();
         next.extend(chars[..start].iter());
         next.push_str(&item.insert);
@@ -240,6 +251,49 @@ impl TableXApp {
         self.complete_prefix = item.insert;
         self.complete_dismissed = true;
         self.complete_open = false;
+    }
+
+    fn quote_for_completion(&self, connection_id: uuid::Uuid, ident: &str) -> String {
+        let engine = self.store.get(connection_id).map(|c| c.engine);
+        match engine {
+            Some(EngineKind::Postgres) => {
+                let needs_quote = ident.is_empty()
+                    || ident
+                        .bytes()
+                        .any(|b| b.is_ascii_uppercase() || !(b.is_ascii_alphanumeric() || b == b'_'))
+                    || ident.bytes().next().is_some_and(|b| b.is_ascii_digit());
+                if needs_quote {
+                    format!("\"{}\"", ident.replace('"', "\"\""))
+                } else {
+                    ident.to_string()
+                }
+            }
+            Some(EngineKind::Mysql) => {
+                let needs_quote = ident.is_empty()
+                    || ident
+                        .bytes()
+                        .any(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+                    || ident.bytes().next().is_some_and(|b| b.is_ascii_digit());
+                if needs_quote {
+                    format!("`{}`", ident.replace('`', "``"))
+                } else {
+                    ident.to_string()
+                }
+            }
+            Some(e @ (EngineKind::Sqlite | EngineKind::SqlServer)) => {
+                let needs_quote = ident.is_empty()
+                    || ident
+                        .bytes()
+                        .any(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+                    || ident.bytes().next().is_some_and(|b| b.is_ascii_digit());
+                if needs_quote {
+                    tablex_core::quote_ident(e, ident).unwrap_or_else(|_| ident.to_string())
+                } else {
+                    ident.to_string()
+                }
+            }
+            _ => ident.to_string(),
+        }
     }
 
     fn schema_hits(&self, connection_id: Option<uuid::Uuid>, prefix: &str) -> Vec<Suggestion> {
@@ -254,7 +308,7 @@ impl TableXApp {
             .filter(|schema| starts_with_ignore(&schema.name, prefix))
             .map(|schema| Suggestion {
                 label: format!("{}  ·  schema", schema.name),
-                insert: schema.name.clone(),
+                insert: self.quote_for_completion(connection_id, &schema.name),
             })
             .collect()
     }
@@ -275,7 +329,7 @@ impl TableXApp {
                 if starts_with_ignore(&relation.name, prefix) {
                     items.push(Suggestion {
                         label: format!("{}  ·  {}", relation.name, relation.kind.label()),
-                        insert: relation.name.clone(),
+                        insert: self.quote_for_completion(connection_id, &relation.name),
                     });
                 }
             }
@@ -305,7 +359,7 @@ impl TableXApp {
                 if starts_with_ignore(&row.column, prefix) {
                     items.push(Suggestion {
                         label: format!("{}  ·  {}.{}", row.column, row.schema, row.table),
-                        insert: row.column.clone(),
+                        insert: self.quote_for_completion(connection_id, &row.column),
                     });
                 }
             }
@@ -324,7 +378,7 @@ impl TableXApp {
                     if starts_with_ignore(column, prefix) {
                         items.push(Suggestion {
                             label: format!("{column}  ·  {}", tab.table),
-                            insert: column.clone(),
+                            insert: self.quote_for_completion(connection_id, column),
                         });
                     }
                 }
@@ -356,7 +410,7 @@ impl TableXApp {
                         if starts_with_ignore(&relation.name, prefix) {
                             items.push(Suggestion {
                                 label: format!("{}  ·  {}", relation.name, schema.name),
-                                insert: relation.name.clone(),
+                                insert: self.quote_for_completion(connection_id, &relation.name),
                             });
                         }
                     }

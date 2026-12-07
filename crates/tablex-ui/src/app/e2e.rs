@@ -213,6 +213,7 @@ impl TableXApp {
                 kind: match tab.kind {
                     super::TabKind::Query => "query".into(),
                     super::TabKind::Table => "table".into(),
+                    super::TabKind::Diagram => "diagram".into(),
                 },
                 title: tab.title.clone(),
                 connection_id: tab.connection_id,

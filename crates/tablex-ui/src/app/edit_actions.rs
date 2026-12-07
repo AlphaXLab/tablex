@@ -162,12 +162,192 @@ impl TableXApp {
 
     pub(super) fn apply_row_context_action(&mut self, action: crate::grid::RowContextAction) {
         match action {
+            crate::grid::RowContextAction::QuickLookEditor(row, col) => {
+                if let Some(index) = self.active_table_index() {
+                    let tab_id = self.tabs[index].id;
+                    if let Some((columns, rows)) = materialize_grid(&self.tabs[index]) {
+                        if let (Some(col_name), Some(cell)) = (
+                            columns.get(col),
+                            rows.get(row).and_then(|r| r.get(col)),
+                        ) {
+                            let text = match cell {
+                                CellValue::Null => String::new(),
+                                CellValue::Text(s) => s.clone(),
+                            };
+                            let json_editor = self.tabs[index]
+                                .result
+                                .as_ref()
+                                .and_then(|r| r.columns.get(col))
+                                .is_some_and(|c| c.type_name.to_ascii_lowercase().contains("json"));
+                            self.field_editor = Some(super::FieldEditor {
+                                tab_id,
+                                row,
+                                column: col_name.clone(),
+                                text,
+                                json_editor,
+                                hex_view: false,
+                            });
+                            return;
+                        }
+                    }
+                }
+                self.show_inspector = true;
+                self.persist_chrome();
+            }
+            crate::grid::RowContextAction::Cut => self.cut_selection(),
             crate::grid::RowContextAction::CopyTsv => self.copy_selected_tsv(),
+            crate::grid::RowContextAction::Paste => self.paste_rows(),
+            crate::grid::RowContextAction::CopyCell(row, col) => self.copy_cell_at(row, col),
+            crate::grid::RowContextAction::CopyColumnValues(col) => {
+                self.copy_column_values_at(col);
+            }
             crate::grid::RowContextAction::CopyCsv => self.copy_selected_csv(),
             crate::grid::RowContextAction::CopyJson => self.copy_selected_json(),
             crate::grid::RowContextAction::CopySql => self.copy_selected_sql(),
-            crate::grid::RowContextAction::CopyCell(row, col) => self.copy_cell_at(row, col),
+            crate::grid::RowContextAction::QuickFilter(row, col, op) => {
+                self.apply_quick_filter(row, col, op);
+            }
+            crate::grid::RowContextAction::AutosizeColumns => {}
+            crate::grid::RowContextAction::DeleteRows(row) => {
+                self.ensure_row_selected(row);
+                self.stage_delete_selected();
+                if !self.read_only {
+                    self.push_toast("Delete staged. Click Commit (⌘S) to apply.");
+                }
+            }
+            crate::grid::RowContextAction::DuplicateRows(row) => {
+                self.ensure_row_selected(row);
+                self.duplicate_selected_rows();
+            }
+            crate::grid::RowContextAction::SetCellNull(row, col) => {
+                let Some(index) = self.active_table_index() else {
+                    return;
+                };
+                let tab_id = self.tabs[index].id;
+                let col_name = self.tabs[index]
+                    .result
+                    .as_ref()
+                    .and_then(|set| set.columns.get(col))
+                    .map(|c| c.name.clone());
+                if let Some(name) = col_name {
+                    let mut rows = self
+                        .selected_rows
+                        .get(&tab_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !rows.contains(&row) {
+                        rows = vec![row];
+                    }
+                    self.write_rows(index, &rows, &name, table_sql::PendingValue::Null);
+                }
+            }
+            crate::grid::RowContextAction::ExportPage => {
+                self.open_export_from_menu(false);
+            }
+            crate::grid::RowContextAction::RemoveSort => {
+                self.remove_table_sort();
+            }
         }
+    }
+
+    fn ensure_row_selected(&mut self, row: usize) {
+        let Some(index) = self.active_grid_index() else {
+            return;
+        };
+        let tab_id = self.tabs[index].id;
+        let selected = self.selected_rows.entry(tab_id).or_default();
+        if selected.is_empty() {
+            selected.push(row);
+            self.selection_anchor.insert(tab_id, row);
+        }
+    }
+
+    fn copy_column_values_at(&mut self, col: usize) {
+        let Some(index) = self.active_grid_index() else {
+            return;
+        };
+        let Some((_, rows)) = materialize_grid(&self.tabs[index]) else {
+            return;
+        };
+        let mut lines = Vec::with_capacity(rows.len());
+        for row in &rows {
+            if let Some(cell) = row.get(col) {
+                lines.push(match cell {
+                    CellValue::Null => "NULL".to_string(),
+                    CellValue::Text(s) => s.clone(),
+                });
+            }
+        }
+        if lines.is_empty() {
+            self.push_toast("No values to copy.");
+            return;
+        }
+        let count = lines.len();
+        self.ctx.copy_text(lines.join("\n"));
+        self.push_toast(format!(
+            "Copied {count} value{}.",
+            if count == 1 { "" } else { "s" }
+        ));
+    }
+
+    fn apply_quick_filter(&mut self, row: usize, col: usize, op: crate::grid::QuickFilterOp) {
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Quick Filter works in a table tab.");
+            return;
+        };
+        let Some((columns, rows)) = materialize_grid(&self.tabs[index]) else {
+            return;
+        };
+        let Some(col_name) = columns.get(col).cloned() else {
+            return;
+        };
+        let cell = rows.get(row).and_then(|r| r.get(col));
+        let (filter_op, value) = match op {
+            crate::grid::QuickFilterOp::IsNull => (table_sql::FilterOp::IsNull, String::new()),
+            crate::grid::QuickFilterOp::IsNotNull => {
+                (table_sql::FilterOp::IsNotNull, String::new())
+            }
+            crate::grid::QuickFilterOp::Eq => match cell {
+                Some(CellValue::Null) | None => (table_sql::FilterOp::IsNull, String::new()),
+                Some(CellValue::Text(s)) => (table_sql::FilterOp::Eq, s.clone()),
+            },
+            crate::grid::QuickFilterOp::Ne => match cell {
+                Some(CellValue::Null) | None => (table_sql::FilterOp::IsNotNull, String::new()),
+                Some(CellValue::Text(s)) => (table_sql::FilterOp::Ne, s.clone()),
+            },
+            crate::grid::QuickFilterOp::Contains => match cell {
+                Some(CellValue::Null) | None => (table_sql::FilterOp::IsNull, String::new()),
+                Some(CellValue::Text(s)) => (table_sql::FilterOp::Contains, s.clone()),
+            },
+        };
+        let filter = table_sql::RowFilter {
+            on: true,
+            column: col_name,
+            op: filter_op,
+            value,
+        };
+        let tab = &mut self.tabs[index];
+        tab.filters_open = true;
+        tab.filters.push(filter.clone());
+        tab.applied_filters.push(filter);
+        tab.offset = 0;
+        self.reload_table(index);
+    }
+
+    fn remove_table_sort(&mut self) {
+        let Some(index) = self.active_table_index() else {
+            self.push_toast("Remove sort works in a table tab.");
+            return;
+        };
+        if self.tabs[index].sort_column.is_none() {
+            self.push_toast("No sort is active.");
+            return;
+        }
+        self.tabs[index].sort_column = None;
+        self.tabs[index].sort_desc = true;
+        self.tabs[index].offset = 0;
+        self.reload_table(index);
+        self.push_toast("Sort removed.");
     }
 
     fn copy_grid(&mut self, kind: GridCopy) {

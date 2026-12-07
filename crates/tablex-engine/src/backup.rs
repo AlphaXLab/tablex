@@ -6,17 +6,90 @@
 //! [`DatabaseSession`] when client binaries are absent or the connection tunnels over SSH.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::{BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use tablex_core::{
     qualified_name, quote_ident, split_sql_dump, CellValue, ColumnInfo, ConnectionConfig,
     DatabaseSession, EngineKind, Error, RelationKind, Result, SslMode,
 };
 
+fn is_gzip_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn temp_sql_path(prefix: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("{prefix}-{}.sql", uuid::Uuid::new_v4()))
+}
+
+pub(crate) fn gzip_file(src: &Path, dst: &Path) -> Result<u64> {
+    let mut reader = BufReader::new(
+        File::open(src).map_err(|err| Error::msg(format!("Could not read {}: {err}", src.display())))?,
+    );
+    let out_file = File::create(dst)
+        .map_err(|err| Error::msg(format!("Could not create {}: {err}", dst.display())))?;
+    let mut encoder = GzEncoder::new(BufWriter::new(out_file), Compression::default());
+    std::io::copy(&mut reader, &mut encoder)
+        .map_err(|err| Error::msg(format!("Could not compress {}: {err}", dst.display())))?;
+    let writer = encoder
+        .finish()
+        .map_err(|err| Error::msg(format!("Could not finish {}: {err}", dst.display())))?;
+    let mut file = writer
+        .into_inner()
+        .map_err(|err| Error::msg(format!("Could not flush {}: {err}", dst.display())))?;
+    file.flush()
+        .map_err(|err| Error::msg(format!("Could not flush {}: {err}", dst.display())))?;
+    Ok(std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0))
+}
+
+pub(crate) fn gunzip_file(src: &Path, dst: &Path) -> Result<u64> {
+    let in_file = File::open(src)
+        .map_err(|err| Error::msg(format!("Could not open {}: {err}", src.display())))?;
+    let mut decoder = GzDecoder::new(BufReader::new(in_file));
+    let mut writer = BufWriter::new(
+        File::create(dst)
+            .map_err(|err| Error::msg(format!("Could not create {}: {err}", dst.display())))?,
+    );
+    std::io::copy(&mut decoder, &mut writer)
+        .map_err(|err| Error::msg(format!("Could not decompress {}: {err}", src.display())))?;
+    writer
+        .flush()
+        .map_err(|err| Error::msg(format!("Could not flush {}: {err}", dst.display())))?;
+    Ok(std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0))
+}
+
 /// Back up a server database to `output`, returning `(bytes_written, method)`.
 pub async fn backup_server(
+    config: &ConnectionConfig,
+    session: Option<&dyn DatabaseSession>,
+    output: &Path,
+) -> Result<(u64, String)> {
+    let gzip = is_gzip_path(output);
+    let temp = gzip.then(|| TempFileGuard(temp_sql_path("tablex-backup")));
+    let target = temp.as_ref().map(|g| g.0.as_path()).unwrap_or(output);
+
+    let (bytes, method) = backup_server_plain(config, session, target).await?;
+    if gzip {
+        let compressed = gzip_file(target, output)?;
+        return Ok((compressed, format!("{method} + gzip")));
+    }
+    Ok((bytes, method))
+}
+
+async fn backup_server_plain(
     config: &ConnectionConfig,
     session: Option<&dyn DatabaseSession>,
     output: &Path,
@@ -62,17 +135,27 @@ pub async fn restore_server(
             input.display()
         )));
     }
+    let gzip = is_gzip_path(input);
+    let temp = if gzip {
+        let guard = TempFileGuard(temp_sql_path("tablex-restore"));
+        gunzip_file(input, &guard.0)?;
+        Some(guard)
+    } else {
+        None
+    };
+    let source = temp.as_ref().map(|g| g.0.as_path()).unwrap_or(input);
+
     if !config.over_ssh {
         match config.engine {
             EngineKind::Postgres => {
                 if let Some(bin) = find_binary(&["psql"]) {
-                    run_psql_restore(&bin, config, input)?;
+                    run_psql_restore(&bin, config, source)?;
                     return Ok(format!("Restored {} via psql", input.display()));
                 }
             }
             EngineKind::Mysql => {
                 if let Some(bin) = find_binary(&["mysql", "mariadb"]) {
-                    run_mysql_restore(&bin, config, input)?;
+                    run_mysql_restore(&bin, config, source)?;
                     return Ok(format!("Restored {} via {bin}", input.display()));
                 }
             }
@@ -85,7 +168,7 @@ pub async fn restore_server(
             "Connect to the database before restoring (or install psql / mysql).",
         ));
     };
-    let count = restore_session_from_sql(session, input).await?;
+    let count = restore_session_from_sql(session, source).await?;
     Ok(format!(
         "Restored {count} statement{} from {}",
         if count == 1 { "" } else { "s" },

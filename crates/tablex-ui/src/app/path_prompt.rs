@@ -307,7 +307,7 @@ impl TableXApp {
                             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
                             .collect();
                         let stem = if stem.is_empty() { "database" } else { &stem };
-                        format!("{}/{stem}_backup.sql", default_export_dir())
+                        format!("{}/{stem}_backup.sql.gz", default_export_dir())
                     }
                 })
                 .unwrap_or_default(),
@@ -510,14 +510,26 @@ impl TableXApp {
         if backup {
             match tablex_engine::backup_sqlite_file(&db, path) {
                 Ok(bytes) => {
-                    let message = format!("Backed up {bytes} bytes to {}", path.display());
-                    self.status = message.clone();
-                    self.push_toast(message);
+                    let size = super::format_byte_size(bytes);
+                    let message = format!(
+                        "Backed up {size} ({bytes} bytes) to {}",
+                        path.display()
+                    );
+                    self.status = format!("Backed up {size} to {}", path.display());
+                    self.notice_dialog = Some(super::NoticeDialog {
+                        title: "Backup Succeeded".into(),
+                        message,
+                        is_error: false,
+                    });
                 }
                 Err(err) => {
                     let message = format!("Backup failed: {err}");
                     self.status = message.clone();
-                    self.push_toast(message);
+                    self.notice_dialog = Some(super::NoticeDialog {
+                        title: "Backup Failed".into(),
+                        message: err.to_string(),
+                        is_error: true,
+                    });
                 }
             }
             return;
@@ -530,16 +542,28 @@ impl TableXApp {
             sidecar.push(suffix);
             let _ = std::fs::remove_file(PathBuf::from(sidecar));
         }
-        match std::fs::copy(path, &db) {
+        match tablex_engine::restore_sqlite_file(path, &db) {
             Ok(bytes) => {
-                let message = format!("Restored {bytes} bytes to {}", db.display());
-                self.status = message.clone();
-                self.push_toast(message);
+                let size = super::format_byte_size(bytes);
+                let message = format!(
+                    "Restored {size} ({bytes} bytes) to {}",
+                    db.display()
+                );
+                self.status = format!("Restored {size} to {}", db.display());
+                self.notice_dialog = Some(super::NoticeDialog {
+                    title: "Restore Succeeded".into(),
+                    message,
+                    is_error: false,
+                });
             }
             Err(err) => {
                 let message = format!("Restore failed: {err}");
                 self.status = message.clone();
-                self.push_toast(message);
+                self.notice_dialog = Some(super::NoticeDialog {
+                    title: "Restore Failed".into(),
+                    message: err.to_string(),
+                    is_error: true,
+                });
             }
         }
     }

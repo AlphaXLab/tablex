@@ -32,7 +32,8 @@ pub use import::{
 pub use import_csv::{parse_csv_text, CsvReader};
 pub use import_files::{excel_sheet_names, preview_source, FileCursor};
 pub use import_out::{
-    default_output_name, excel_export, import_jobs_dir, load_import_job, output_file_name, save_import_job,
+    default_output_name, excel_export, excel_export_sheets, import_jobs_dir, load_import_job,
+    output_file_name, save_import_job,
     FileSink, ImportJobDocument, OutputFormat, SavedImportSource, SavedTarget,
 };
 pub use import_plan::{

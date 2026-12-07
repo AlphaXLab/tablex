@@ -298,39 +298,69 @@ impl FileSink {
 }
 
 pub fn excel_export(columns: &[String], rows: &[Vec<CellValue>]) -> Result<Vec<u8>> {
+    excel_export_sheets(&[("data", columns, rows)])
+}
+
+pub fn excel_export_sheets(sheets: &[(&str, &[String], &[Vec<CellValue>])]) -> Result<Vec<u8>> {
     let mut book = rust_xlsxwriter::Workbook::new();
-    let sheet = book
-        .add_worksheet()
-        .set_name("data")
-        .map_err(|err| Error::msg(err.to_string()))?;
-    for (col_idx, name) in columns.iter().enumerate() {
-        sheet
-            .write_string(0, col_idx as u16, name)
-            .map_err(|err| Error::msg(err.to_string()))?;
-    }
-    for (row_idx, row) in rows.iter().enumerate() {
-        let r = (row_idx + 1) as u32;
-        for (col_idx, cell) in row.iter().enumerate() {
-            if col_idx >= columns.len() {
-                continue;
-            }
-            let c = col_idx as u16;
-            match cell {
-                CellValue::Text(text) => {
-                    let trimmed = text.trim();
-                    if let Ok(num) = trimmed.parse::<f64>() {
-                        if !trimmed.starts_with('0') || trimmed.len() == 1 || trimmed.starts_with("0.") {
-                            sheet
-                                .write_number(r, c, num)
-                                .map_err(|err| Error::msg(err.to_string()))?;
-                            continue;
-                        }
-                    }
-                    sheet
-                        .write_string(r, c, text)
-                        .map_err(|err| Error::msg(err.to_string()))?;
+    let mut used_names = std::collections::HashSet::new();
+    for (sheet_idx, (raw_name, columns, rows)) in sheets.iter().enumerate() {
+        let mut clean: String = raw_name
+            .chars()
+            .map(|c| {
+                if matches!(c, '\\' | '/' | ':' | '*' | '?' | '[' | ']') {
+                    '_'
+                } else {
+                    c
                 }
-                CellValue::Null => {}
+            })
+            .take(31)
+            .collect();
+        if clean.is_empty() {
+            clean = format!("Sheet{}", sheet_idx + 1);
+        }
+        if !used_names.insert(clean.to_ascii_lowercase()) {
+            let suffix = format!("_{}", sheet_idx + 1);
+            let stem: String = clean.chars().take(31 - suffix.len()).collect();
+            clean = format!("{stem}{suffix}");
+            used_names.insert(clean.to_ascii_lowercase());
+        }
+        let sheet = book
+            .add_worksheet()
+            .set_name(&clean)
+            .map_err(|err| Error::msg(err.to_string()))?;
+        for (col_idx, name) in columns.iter().enumerate() {
+            sheet
+                .write_string(0, col_idx as u16, name)
+                .map_err(|err| Error::msg(err.to_string()))?;
+        }
+        for (row_idx, row) in rows.iter().enumerate() {
+            let r = (row_idx + 1) as u32;
+            for (col_idx, cell) in row.iter().enumerate() {
+                if col_idx >= columns.len() {
+                    continue;
+                }
+                let c = col_idx as u16;
+                match cell {
+                    CellValue::Text(text) => {
+                        let trimmed = text.trim();
+                        if let Ok(num) = trimmed.parse::<f64>() {
+                            if !trimmed.starts_with('0')
+                                || trimmed.len() == 1
+                                || trimmed.starts_with("0.")
+                            {
+                                sheet
+                                    .write_number(r, c, num)
+                                    .map_err(|err| Error::msg(err.to_string()))?;
+                                continue;
+                            }
+                        }
+                        sheet
+                            .write_string(r, c, text)
+                            .map_err(|err| Error::msg(err.to_string()))?;
+                    }
+                    CellValue::Null => {}
+                }
             }
         }
     }

@@ -353,6 +353,7 @@ pub(super) fn workspace_menu(
                 item("Open Anything", Some(cmd(Key::P)), MenuAction::OpenAnything),
                 item("New Tab", Some(cmd(Key::T)), MenuAction::NewTab),
                 item("Close Tab", Some(cmd(Key::W)), MenuAction::CloseTab),
+                item("Close All Tabs", None, MenuAction::CloseAllTabs),
                 MenuNode::Separator,
                 item(
                     "Show Table Data",

@@ -152,6 +152,7 @@ impl TableXApp {
                     let kind = match tab.kind {
                         TabKind::Query => "query",
                         TabKind::Table => "table",
+                        TabKind::Diagram => return None,
                     };
                     let mode = match tab.mode {
                         TableMode::Data => "data",

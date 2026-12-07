@@ -155,6 +155,28 @@ impl<T> PaneMemory<T> {
         }
     }
 
+    /// Retain only items satisfying `keep` across all panes, collapsing emptied panes.
+    pub(super) fn retain_where(
+        &mut self,
+        live: &mut Vec<T>,
+        live_active: &mut usize,
+        keep: impl Fn(&T) -> bool,
+    ) {
+        std::mem::swap(live, &mut self.parked[self.active].items);
+        self.parked[self.active].active_item = *live_active;
+        for slot in &mut self.parked {
+            slot.items.retain(&keep);
+            if !slot.items.is_empty() && slot.active_item >= slot.items.len() {
+                slot.active_item = slot.items.len() - 1;
+            } else if slot.items.is_empty() {
+                slot.active_item = 0;
+            }
+        }
+        std::mem::swap(live, &mut self.parked[self.active].items);
+        *live_active = self.parked[self.active].active_item;
+        self.collapse_empty(live, live_active);
+    }
+
     /// Take every tab and leave a single empty pane.
     pub(super) fn take_all(&mut self, live: &mut Vec<T>) -> Vec<T> {
         std::mem::swap(live, &mut self.parked[self.active].items);
@@ -234,6 +256,9 @@ impl super::TableXApp {
                             tab.title = title;
                         }
                     }
+                }
+                super::TabKind::Diagram => {
+                    self.open_diagram();
                 }
             }
         }

@@ -71,14 +71,35 @@ pub fn cell_value_menu(
     crate::value_menu::items(spec)
 }
 
+/// Quick-filter operator triggered from the row right-click menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickFilterOp {
+    Eq,
+    Ne,
+    Contains,
+    IsNull,
+    IsNotNull,
+}
+
 /// Action chosen from the row right-click context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowContextAction {
+    QuickLookEditor(usize, usize),
+    Cut,
     CopyTsv,
+    Paste,
+    CopyCell(usize, usize),
+    CopyColumnValues(usize),
     CopyCsv,
     CopyJson,
     CopySql,
-    CopyCell(usize, usize),
+    QuickFilter(usize, usize, QuickFilterOp),
+    AutosizeColumns,
+    DeleteRows(usize),
+    DuplicateRows(usize),
+    SetCellNull(usize, usize),
+    ExportPage,
+    RemoveSort,
 }
 
 pub struct GridOutput {
@@ -300,7 +321,7 @@ pub fn data_grid(
         pal,
         column_meta,
     );
-    if reset_fit {
+    if reset_fit || matches!(row_action, Some(RowContextAction::AutosizeColumns)) {
         widths = default_widths_for_area(ui, result, column_meta, avail_w);
         auto_w = Some(avail_w);
     } else if header_resized {
@@ -609,11 +630,31 @@ fn default_widths_for_area(
             )
         })
         .collect();
-    expand_widths_to_fit(&mut widths, &natural, available_width);
+    let compact_kind: Vec<bool> = result
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let is_bool = column_is_bool(column, column_meta.get(index));
+            is_bool || is_numeric(&column.type_name)
+        })
+        .collect();
+    expand_widths_to_fit_with_kinds(&mut widths, &natural, &compact_kind, available_width);
     widths
 }
 
+#[cfg(test)]
 fn expand_widths_to_fit(widths: &mut [f32], natural: &[f32], available_width: f32) {
+    let compact = vec![false; widths.len()];
+    expand_widths_to_fit_with_kinds(widths, natural, &compact, available_width);
+}
+
+fn expand_widths_to_fit_with_kinds(
+    widths: &mut [f32],
+    natural: &[f32],
+    compact: &[bool],
+    available_width: f32,
+) {
     if widths.is_empty() || available_width <= 0.0 {
         return;
     }
@@ -642,23 +683,44 @@ fn expand_widths_to_fit(widths: &mut [f32], natural: &[f32], available_width: f3
         extra = target - widths.iter().sum::<f32>();
     }
 
-    // Pass 2: distribute any remaining space proportionally across all columns.
+    // Pass 2: distribute remaining space preferentially to non-compact (text /
+    // timestamp / UUID) columns so small numeric/boolean columns don't get huge
+    // empty gaps. Fall back to all columns if every column is compact.
     if extra > 0.5 {
-        let cur_sum: f32 = widths.iter().sum();
-        if cur_sum > 0.0 {
-            for w in widths.iter_mut() {
-                *w += (extra * (*w / cur_sum)).floor();
+        let flex_sum: f32 = widths
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !compact.get(*i).copied().unwrap_or(false))
+            .map(|(_, w)| *w)
+            .sum();
+        if flex_sum > 0.0 {
+            for (i, w) in widths.iter_mut().enumerate() {
+                if !compact.get(i).copied().unwrap_or(false) {
+                    *w += (extra * (*w / flex_sum)).floor();
+                }
+            }
+        } else {
+            let cur_sum: f32 = widths.iter().sum();
+            if cur_sum > 0.0 {
+                for w in widths.iter_mut() {
+                    *w += (extra * (*w / cur_sum)).floor();
+                }
             }
         }
     }
 
-    // Absorb integer rounding remainder into the last column so the row edge
-    // lands flush with the right edge of the grid.
+    // Absorb integer rounding remainder into the last flexible column (or last
+    // column) so the row edge lands flush with the right edge of the grid.
     let remainder = target - widths.iter().sum::<f32>();
     if remainder > 0.0 {
-        if let Some(last) = widths.last_mut() {
-            *last += remainder;
-        }
+        let recipient = widths
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(i, _)| !compact.get(*i).copied().unwrap_or(false))
+            .map(|(i, _)| i)
+            .unwrap_or(widths.len() - 1);
+        widths[recipient] += remainder;
     }
 }
 
@@ -1274,29 +1336,173 @@ fn body_rows(
             format!("{copy_count} Rows")
         };
         egui::Popup::context_menu(&response).show(|ui| {
-            ui.set_min_width(180.0);
-            if ui.button(format!("Copy {row_noun}")).clicked() {
+            ui.set_min_width(210.0);
+            let target_col = ctx_col.unwrap_or(0);
+            let has_col = target_col < result.columns.len();
+            if ui
+                .add_enabled(has_col, egui::Button::new("Quick Look Editor"))
+                .clicked()
+            {
+                pick.row_action = Some(RowContextAction::QuickLookEditor(row_index, target_col));
+                ui.close();
+            }
+            if ui
+                .add_enabled(editable, egui::Button::new("Cut"))
+                .clicked()
+            {
+                pick.row_action = Some(RowContextAction::Cut);
+                ui.close();
+            }
+            if ui.button("Copy").clicked() {
                 pick.row_action = Some(RowContextAction::CopyTsv);
                 ui.close();
             }
-            if ui.button(format!("Copy {row_noun} as CSV")).clicked() {
-                pick.row_action = Some(RowContextAction::CopyCsv);
+            if ui
+                .add_enabled(editable, egui::Button::new("Paste"))
+                .clicked()
+            {
+                pick.row_action = Some(RowContextAction::Paste);
                 ui.close();
             }
-            if ui.button(format!("Copy {row_noun} as JSON")).clicked() {
-                pick.row_action = Some(RowContextAction::CopyJson);
-                ui.close();
-            }
-            if ui.button(format!("Copy {row_noun} as SQL INSERT")).clicked() {
-                pick.row_action = Some(RowContextAction::CopySql);
-                ui.close();
-            }
-            if let Some(col) = ctx_col {
-                ui.separator();
-                if ui.button("Copy Cell").clicked() {
+            ui.separator();
+            if ui
+                .add_enabled(ctx_col.is_some(), egui::Button::new("Copy Cell Value"))
+                .clicked()
+            {
+                if let Some(col) = ctx_col {
                     pick.row_action = Some(RowContextAction::CopyCell(row_index, col));
+                }
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    ctx_col.is_some(),
+                    egui::Button::new("Copy All Column Values"),
+                )
+                .clicked()
+            {
+                if let Some(col) = ctx_col {
+                    pick.row_action = Some(RowContextAction::CopyColumnValues(col));
+                }
+                ui.close();
+            }
+            ui.menu_button("Copy Rows As", |ui| {
+                if ui.button(format!("Copy {row_noun} as TSV")).clicked() {
+                    pick.row_action = Some(RowContextAction::CopyTsv);
                     ui.close();
                 }
+                if ui.button(format!("Copy {row_noun} as CSV")).clicked() {
+                    pick.row_action = Some(RowContextAction::CopyCsv);
+                    ui.close();
+                }
+                if ui.button(format!("Copy {row_noun} as JSON")).clicked() {
+                    pick.row_action = Some(RowContextAction::CopyJson);
+                    ui.close();
+                }
+                if ui.button(format!("Copy {row_noun} as SQL INSERT")).clicked() {
+                    pick.row_action = Some(RowContextAction::CopySql);
+                    ui.close();
+                }
+            });
+            ui.add_enabled_ui(ctx_col.is_some(), |ui| {
+                ui.menu_button("Quick Filter", |ui| {
+                    if let Some(col) = ctx_col {
+                        if ui.button("Equals").clicked() {
+                            pick.row_action = Some(RowContextAction::QuickFilter(
+                                row_index,
+                                col,
+                                QuickFilterOp::Eq,
+                            ));
+                            ui.close();
+                        }
+                        if ui.button("Not Equals").clicked() {
+                            pick.row_action = Some(RowContextAction::QuickFilter(
+                                row_index,
+                                col,
+                                QuickFilterOp::Ne,
+                            ));
+                            ui.close();
+                        }
+                        if ui.button("Contains").clicked() {
+                            pick.row_action = Some(RowContextAction::QuickFilter(
+                                row_index,
+                                col,
+                                QuickFilterOp::Contains,
+                            ));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Is NULL").clicked() {
+                            pick.row_action = Some(RowContextAction::QuickFilter(
+                                row_index,
+                                col,
+                                QuickFilterOp::IsNull,
+                            ));
+                            ui.close();
+                        }
+                        if ui.button("Is NOT NULL").clicked() {
+                            pick.row_action = Some(RowContextAction::QuickFilter(
+                                row_index,
+                                col,
+                                QuickFilterOp::IsNotNull,
+                            ));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            if ui.button("Autosize column widths").clicked() {
+                pick.row_action = Some(RowContextAction::AutosizeColumns);
+                ui.close();
+            }
+            ui.separator();
+            let delete_label = if editable {
+                egui::RichText::new("Delete").color(pal.danger)
+            } else {
+                egui::RichText::new("Delete")
+            };
+            if ui
+                .add_enabled(editable, egui::Button::new(delete_label))
+                .clicked()
+            {
+                pick.row_action = Some(RowContextAction::DeleteRows(row_index));
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(editable, egui::Button::new("Duplicate"))
+                .clicked()
+            {
+                pick.row_action = Some(RowContextAction::DuplicateRows(row_index));
+                ui.close();
+            }
+            ui.separator();
+            let nullable = ctx_col
+                .and_then(|col| column_meta.get(col))
+                .map(|m| m.nullable)
+                .unwrap_or(true);
+            if ui
+                .add_enabled(
+                    editable && ctx_col.is_some() && nullable,
+                    egui::Button::new("Set NULL"),
+                )
+                .clicked()
+            {
+                if let Some(col) = ctx_col {
+                    pick.row_action = Some(RowContextAction::SetCellNull(row_index, col));
+                }
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Export current page").clicked() {
+                pick.row_action = Some(RowContextAction::ExportPage);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Remove sort").clicked() {
+                pick.row_action = Some(RowContextAction::RemoveSort);
+                ui.close();
             }
         });
 

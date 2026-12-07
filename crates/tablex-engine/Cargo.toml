@@ -11,6 +11,7 @@ tablex-core = { path = "../tablex-core" }
 tablex-drivers = { path = "../tablex-drivers" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
+flate2 = "1"
 
 [dev-dependencies]
 rust_xlsxwriter = "0.79"

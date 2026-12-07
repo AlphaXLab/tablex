@@ -235,6 +235,8 @@ pub struct TableXApp {
     encoding_null: bool,
     encoding_focus: Option<(u64, usize, usize)>,
     diagram: Option<diagram::Session>,
+    notice_dialog: Option<NoticeDialog>,
+    snippet_prompt: Option<SnippetPrompt>,
     users: Option<users::Session>,
     table_designer: Option<edit_actions::TableDesigner>,
     toolbar_custom_open: bool,
@@ -472,6 +474,7 @@ impl SchemaNode {
 enum TabKind {
     Query,
     Table,
+    Diagram,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -589,6 +592,37 @@ impl Default for TableMeta {
             total_size: None,
             comment: String::new(),
         }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct SnippetPrompt {
+    pub name: String,
+    pub sql: String,
+    pub tab_id: Option<u64>,
+    pub focus: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct NoticeDialog {
+    pub title: String,
+    pub message: String,
+    pub is_error: bool,
+}
+
+pub(super) fn format_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -908,6 +942,8 @@ impl TableXApp {
             encoding_null: false,
             encoding_focus: None,
             diagram: None,
+            notice_dialog: None,
+            snippet_prompt: None,
             users: None,
             table_designer: None,
             toolbar_custom_open: false,
@@ -1108,6 +1144,8 @@ impl TableXApp {
             encoding_null: false,
             encoding_focus: None,
             diagram: None,
+            notice_dialog: None,
+            snippet_prompt: None,
             users: None,
             table_designer: None,
             toolbar_custom_open: false,
@@ -1451,6 +1489,8 @@ impl TableXApp {
                             startup,
                         },
                     );
+                    self.column_cache.remove(&connection_id);
+                    self.columns_requested.remove(&connection_id);
                     self.status = format!("Connected in {elapsed_ms} ms");
                     let open_demo = self.demo_pending == Some(connection_id);
                     if (open_demo || self.screen != Screen::Import)
@@ -1504,11 +1544,22 @@ impl TableXApp {
                             .map(|schema| SchemaNode::new(schema.name))
                             .collect();
                     }
+                    self.column_cache.remove(&connection_id);
+                    self.columns_requested.remove(&connection_id);
                     self.schema_picks.remove(&connection_id);
                     if self.schema_focus_for == Some(connection_id) {
                         self.schema_focus = None;
                         self.schema_focus_for = None;
                     }
+                    // Close table tabs from the previous database across all panes so stale
+                    // data from the old database cannot remain on screen.
+                    self.close_tabs_matching(|tab| {
+                        tab.kind == TabKind::Table && tab.connection_id == Some(connection_id)
+                    });
+                    self.sidebar_selected.clear();
+                    self.sidebar_anchor = None;
+                    self.grid_edit = None;
+                    self.field_editor = None;
                     self.adopt_connection_schema(connection_id);
                     let msg = format!("Switched to database {database} in {elapsed_ms} ms");
                     self.status = msg.clone();
@@ -1987,9 +2038,14 @@ impl TableXApp {
                     bytes,
                     method,
                 } => {
-                    let message = format!("Backed up {bytes} bytes to {path} ({method})");
-                    self.status = message.clone();
-                    self.push_toast(message);
+                    let size = format_byte_size(bytes);
+                    let message = format!("Backed up {size} ({bytes} bytes) to {path}\nMethod: {method}");
+                    self.status = format!("Backed up {size} to {path}");
+                    self.notice_dialog = Some(NoticeDialog {
+                        title: "Backup Succeeded".into(),
+                        message,
+                        is_error: false,
+                    });
                 }
                 EngineEvent::BackupFailed {
                     connection_id: _,
@@ -1997,14 +2053,22 @@ impl TableXApp {
                 } => {
                     let text = format!("Backup failed: {message}");
                     self.status = text.clone();
-                    self.push_toast(text);
+                    self.notice_dialog = Some(NoticeDialog {
+                        title: "Backup Failed".into(),
+                        message,
+                        is_error: true,
+                    });
                 }
                 EngineEvent::RestoreFinished {
                     connection_id,
                     message,
                 } => {
                     self.status = message.clone();
-                    self.push_toast(message);
+                    self.notice_dialog = Some(NoticeDialog {
+                        title: "Restore Succeeded".into(),
+                        message,
+                        is_error: false,
+                    });
                     if self.is_connected(connection_id) {
                         self.engine.refresh_schemas(connection_id);
                     }
@@ -2015,7 +2079,11 @@ impl TableXApp {
                 } => {
                     let text = format!("Restore failed: {message}");
                     self.status = text.clone();
-                    self.push_toast(text);
+                    self.notice_dialog = Some(NoticeDialog {
+                        title: "Restore Failed".into(),
+                        message,
+                        is_error: true,
+                    });
                 }
             }
         }
@@ -2059,6 +2127,37 @@ impl TableXApp {
             stored.password = config.password.clone();
             stored.ssh_password = config.ssh_password.clone();
             stored.ssh_passphrase = config.ssh_passphrase.clone();
+        }
+        let target_changed = self.store.get(id).is_some_and(|prev| {
+            prev.engine != stored.engine
+                || prev.host != stored.host
+                || prev.port != stored.port
+                || prev.database != stored.database
+                || prev.username != stored.username
+                || prev.file_path != stored.file_path
+                || prev.ssl_mode != stored.ssl_mode
+                || prev.over_ssh != stored.over_ssh
+                || prev.ssh_host != stored.ssh_host
+                || prev.ssh_port != stored.ssh_port
+        });
+        if target_changed {
+            self.disconnect_id(id);
+            self.live.remove(&id);
+            self.column_cache.remove(&id);
+            self.columns_requested.remove(&id);
+            self.schema_picks.remove(&id);
+            if self.schema_focus_for == Some(id) {
+                self.schema_focus = None;
+                self.schema_focus_for = None;
+            }
+            self.close_tabs_matching(|tab| tab.connection_id == Some(id));
+            if self.sidebar_connection == Some(id) {
+                self.sidebar_selected.clear();
+                self.sidebar_anchor = None;
+                self.sidebar_connection = None;
+            }
+            self.grid_edit = None;
+            self.field_editor = None;
         }
         self.store.upsert(stored);
         if let Err(err) = self.store.save() {
@@ -2342,11 +2441,25 @@ impl TableXApp {
         self.form.busy = false;
         self.note_recent(id);
         self.focus_connection_workspace(id);
-        if self.is_connected(id) {
+        let same_database = config.database.trim().is_empty()
+            || self
+                .live
+                .get(&id)
+                .and_then(|live| live.active_database.as_deref())
+                == Some(config.database.trim());
+        if self.is_connected(id) && same_database {
             self.adopt_connection_schema(id);
             self.screen = Screen::Workspace;
             self.status = format!("Switched to {}", config.name);
             return;
+        }
+        if !same_database {
+            self.close_tabs_matching(|tab| {
+                tab.kind == TabKind::Table && tab.connection_id == Some(id)
+            });
+            self.column_cache.remove(&id);
+            self.columns_requested.remove(&id);
+            self.schema_picks.remove(&id);
         }
         self.live.insert(id, LiveConn::connecting());
         self.engine.connect(config);
@@ -3250,6 +3363,13 @@ impl TableXApp {
         }
         let id = self.tabs[index].id;
         self.selected_rows.remove(&id);
+        self.selection_anchor.remove(&id);
+        if self.grid_edit.as_ref().is_some_and(|e| e.tab_id == id) {
+            self.grid_edit = None;
+        }
+        if self.field_editor.as_ref().is_some_and(|e| e.tab_id == id) {
+            self.field_editor = None;
+        }
         self.tabs.remove(index);
         if self.active_tab > index {
             self.active_tab -= 1;
@@ -3264,6 +3384,67 @@ impl TableXApp {
         // (or this same frame's paint) indexes `self.tabs`.
         self.panes
             .collapse_empty(&mut self.tabs, &mut self.active_tab);
+        if !self.tabs.iter().any(|t| t.kind == TabKind::Diagram) {
+            self.diagram = None;
+        }
+    }
+
+    pub(super) fn close_other_tabs(&mut self, keep: usize) {
+        if keep >= self.tabs.len() || self.tabs.len() <= 1 {
+            return;
+        }
+        let mut idx = self.tabs.len();
+        while idx > 0 {
+            idx -= 1;
+            if idx != keep {
+                self.close_tab(idx);
+            }
+        }
+    }
+
+    pub(super) fn close_tabs_to_right(&mut self, index: usize) {
+        while self.tabs.len() > index + 1 {
+            let last = self.tabs.len() - 1;
+            self.close_tab(last);
+        }
+    }
+
+    pub(super) fn close_all_tabs(&mut self) {
+        while !self.tabs.is_empty() {
+            let last = self.tabs.len() - 1;
+            self.close_tab(last);
+        }
+    }
+
+    fn close_tabs_matching(&mut self, predicate: impl Fn(&Tab) -> bool) {
+        let mut removed_ids = Vec::new();
+        for tab in &self.tabs {
+            if predicate(tab) {
+                removed_ids.push(tab.id);
+            }
+        }
+        for pane_idx in 0..self.panes.len() {
+            if pane_idx == self.panes.active() {
+                continue;
+            }
+            for tab in self.panes.parked_items(pane_idx).0 {
+                if predicate(tab) {
+                    removed_ids.push(tab.id);
+                }
+            }
+        }
+        for id in &removed_ids {
+            self.selected_rows.remove(id);
+            self.selection_anchor.remove(id);
+            if self.grid_edit.as_ref().is_some_and(|e| e.tab_id == *id) {
+                self.grid_edit = None;
+            }
+            if self.field_editor.as_ref().is_some_and(|e| e.tab_id == *id) {
+                self.field_editor = None;
+            }
+        }
+        self.panes
+            .retain_where(&mut self.tabs, &mut self.active_tab, |tab| !predicate(tab));
     }
 
     fn commit_table_edits(&mut self) {
@@ -4150,7 +4331,6 @@ impl TableXApp {
             || self.confirm_query.is_some()
             || self.field_editor.is_some()
             || self.users.is_some()
-            || self.diagram.is_some()
             || self.open_anything.is_some()
             || self.encoding_open
             || self.rename_dialog.is_some()
@@ -4160,6 +4340,8 @@ impl TableXApp {
             || self.workspace_prompt
             || self.toolbar_custom_open
             || self.show_shortcuts
+            || self.notice_dialog.is_some()
+            || self.snippet_prompt.is_some()
     }
 }
 

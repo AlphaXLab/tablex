@@ -5385,6 +5385,7 @@ dependencies = [
 name = "tablex-engine"
 version = "0.0.1"
 dependencies = [
+ "flate2",
  "rust_xlsxwriter",
  "tablex-core",
  "tablex-drivers",

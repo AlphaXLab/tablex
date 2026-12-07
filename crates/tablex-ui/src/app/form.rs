@@ -36,6 +36,8 @@ impl TableXApp {
         self.show_settings_dialog();
         self.show_save_as_dialog();
         self.show_path_prompt();
+        self.show_notice_dialog();
+        self.show_snippet_prompt();
         if self.show_form {
             if super::menu::consume_escape(&self.ctx) {
                 self.show_form = false;
@@ -653,6 +655,173 @@ impl TableXApp {
         });
         if let Some(purpose) = picked {
             self.prompt_for(purpose);
+        }
+    }
+}
+
+impl TableXApp {
+    fn show_notice_dialog(&mut self) {
+        let Some(notice) = self.notice_dialog.clone() else {
+            return;
+        };
+        if super::menu::consume_escape(&self.ctx) {
+            self.notice_dialog = None;
+            return;
+        }
+        let mut close = false;
+        let mut open = true;
+        let ctx = self.ctx.clone();
+        egui::Window::new(notice.title)
+            .id(egui::Id::unique("notice-dialog"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(egui::vec2(CONFIRM_DIALOG_WIDTH, 140.0))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(&ctx, |ui| {
+                let pal = theme::palette(ui.visuals().dark_mode);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (badge, color) = if notice.is_error {
+                        ("!", pal.danger)
+                    } else {
+                        ("✓", pal.ok)
+                    };
+                    ui.label(RichText::new(badge).size(18.0).strong().color(color));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&notice.message).size(13.0).color(pal.text));
+                });
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("OK").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close || !open {
+            self.notice_dialog = None;
+        }
+    }
+
+    pub(super) fn open_save_snippet(&mut self) {
+        let (default_name, sql, tab_id) = if let Some(tab) = self.tabs.get(self.active_tab) {
+            if !tab.sql.trim().is_empty() {
+                let name = if !tab.title.trim().is_empty() && !tab.title.starts_with("Query") {
+                    tab.title.clone()
+                } else {
+                    tab.sql
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("Saved Query")
+                        .chars()
+                        .take(40)
+                        .collect()
+                };
+                (name, tab.sql.clone(), Some(tab.id))
+            } else {
+                (
+                    "New Query".to_string(),
+                    "-- Write SQL here\n".to_string(),
+                    Some(tab.id),
+                )
+            }
+        } else {
+            (
+                "New Query".to_string(),
+                "-- Write SQL here\n".to_string(),
+                None,
+            )
+        };
+        self.snippet_prompt = Some(super::SnippetPrompt {
+            name: default_name,
+            sql,
+            tab_id,
+            focus: true,
+        });
+    }
+
+    fn show_snippet_prompt(&mut self) {
+        if self.snippet_prompt.is_none() {
+            return;
+        }
+        if super::menu::consume_escape(&self.ctx) {
+            self.snippet_prompt = None;
+            return;
+        }
+        let mut save = false;
+        let mut close = false;
+        let mut open = true;
+        let ctx = self.ctx.clone();
+        egui::Window::new("Save SQL Query")
+            .id(egui::Id::unique("save-sql-query"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(egui::vec2(CONFIRM_DIALOG_WIDTH, 148.0))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(&ctx, |ui| {
+                let Some(prompt) = self.snippet_prompt.as_mut() else {
+                    return;
+                };
+                let pal = theme::palette(ui.visuals().dark_mode);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Query name")
+                        .size(12.5)
+                        .color(pal.text_muted),
+                );
+                let resp = text_line(
+                    ui,
+                    "snippet-name",
+                    &mut prompt.name,
+                    "e.g. 01.2.26 testing sql",
+                    CONFIRM_DIALOG_WIDTH - 28.0,
+                );
+                if prompt.focus {
+                    resp.request_focus();
+                    prompt.focus = false;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    save = true;
+                }
+                let lines = prompt.sql.lines().count().max(1);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("{lines} line{} of SQL", if lines == 1 { "" } else { "s" }))
+                        .size(11.5)
+                        .color(pal.text_faint),
+                );
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_save = !prompt.name.trim().is_empty();
+                    if ui.add_enabled(can_save, egui::Button::new("Save")).clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if save {
+            if let Some(prompt) = self.snippet_prompt.take() {
+                let name = prompt.name.trim().to_string();
+                if !name.is_empty() {
+                    self.store.add_saved_query(name.clone(), prompt.sql);
+                    if let Err(err) = self.store.save() {
+                        self.push_toast(format!("Could not save query: {err}"));
+                    } else {
+                        if let Some(tab_id) = prompt.tab_id {
+                            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.title = name.clone();
+                            }
+                        }
+                        self.sidebar_tab = super::SidebarTab::Queries;
+                        self.push_toast(format!("Saved query \"{name}\"."));
+                    }
+                }
+            }
+        } else if close || !open {
+            self.snippet_prompt = None;
         }
     }
 }

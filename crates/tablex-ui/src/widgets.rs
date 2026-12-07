@@ -24,7 +24,7 @@ fn toolbar_button_interact(ui: &mut egui::Ui, size: f32) -> (Rect, egui::Respons
     // Expand vertically inside the 44/52 pt toolbar so clicks near the top or
     // bottom of a glyph still hit the button instead of `toolbar-chrome`, and
     // sense `click_and_drag` so the drag background underneath never steals clicks.
-    let hit_rect = rect.expand2(egui::vec2(2.0, 6.0));
+    let hit_rect = rect.expand2(egui::vec2(4.0, 8.0));
     let response = ui
         .interact(hit_rect, slot.id.with("btn"), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -194,10 +194,21 @@ pub fn toolbar_icon(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool) -> e
 
 /// "SQL" is its own toolbar button: semibold text centered in the same 28 pt target.
 pub fn toolbar_sql(ui: &mut egui::Ui, tip: &str) -> egui::Response {
+    toolbar_label(ui, "SQL", tip, false)
+}
+
+/// "ERD" opens the ER Diagram tab for the active schema.
+pub fn toolbar_erd(ui: &mut egui::Ui, tip: &str, active: bool) -> egui::Response {
+    toolbar_label(ui, "ERD", tip, active)
+}
+
+fn toolbar_label(ui: &mut egui::Ui, label: &str, tip: &str, active: bool) -> egui::Response {
     let (rect, response) = toolbar_button_interact(ui, theme::TOOLBAR_ICON);
     toolbar_hit_background(ui, rect, &response);
     let pal = colors(ui);
-    let color = if toolbar_hot(&response) {
+    let color = if active {
+        pal.accent
+    } else if toolbar_hot(&response) {
         pal.text
     } else {
         pal.text_faint
@@ -205,7 +216,7 @@ pub fn toolbar_sql(ui: &mut egui::Ui, tip: &str) -> egui::Response {
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
-        "SQL",
+        label,
         theme::semi(theme::TOOLBAR_SQL_FONT),
         color,
     );
